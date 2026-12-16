@@ -51,6 +51,8 @@ jobs:
           sha256sum -c SHA256SUMS
           cd ..
           tar -xzf "web-release/operagram-web-client-$VERSION.tar.gz" -C internal/webclient/dist
+          test -s internal/webclient/dist/index.html
+          test "$(cat internal/webclient/dist/version)" = "${VERSION#v}"
       - name: Build release archives
         env:
           VERSION: ${{ inputs.version }}
