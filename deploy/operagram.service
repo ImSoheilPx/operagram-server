@@ -1,0 +1,24 @@
+[Unit]
+Description=OperaGram server and administration panel
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=operagram
+Group=operagram
+WorkingDirectory=/opt/operagram
+ExecStart=/opt/operagram/operagram-ctl -root /opt/operagram run
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/operagram
+
+[Install]
+WantedBy=multi-user.target
