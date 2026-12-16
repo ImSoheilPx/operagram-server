@@ -33,9 +33,9 @@ func TestGifBotRanksMatchesAndReturnsPlayableDocuments(t *testing.T) {
 	}
 }
 
-func TestGifBotFailsFastOnMissingDocument(t *testing.T) {
+func TestGifBotSkipsMissingDocument(t *testing.T) {
 	svc := NewService(nil, nil, nil, WithGifCatalogSource(gifCatalogTestSource{entries: []domain.GifCatalogEntry{{ID: 1, Title: "Missing", DocumentID: 99}}}))
-	if _, handled, err := svc.OnInlineQuery(context.Background(), domain.GifBotUserID, 42, "", ""); !handled || err == nil {
-		t.Fatalf("handled=%v err=%v", handled, err)
+	if result, handled, err := svc.OnInlineQuery(context.Background(), domain.GifBotUserID, 42, "", ""); !handled || err != nil || len(result.Results) != 0 {
+		t.Fatalf("result=%+v handled=%v err=%v", result, handled, err)
 	}
 }
