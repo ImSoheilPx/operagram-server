@@ -16,10 +16,10 @@ func TestPhoneChangeStoreUpdatesUserWithoutPTSPostgres(t *testing.T) {
 	users := NewUserStore(pool)
 	changes := NewPhoneChangeStore(pool)
 	events := NewUpdateEventStore(pool)
-	suffix := time.Now().UnixNano() % 1_000_000_000
-	oldPhone := fmt.Sprintf("1661%d01", suffix)
-	occupiedPhone := fmt.Sprintf("1661%d02", suffix)
-	newPhone := fmt.Sprintf("1661%d03", suffix)
+	suffix := time.Now().UnixNano() % 100_000
+	oldPhone := fmt.Sprintf("1661%05d01", suffix)
+	occupiedPhone := fmt.Sprintf("1661%05d02", suffix)
+	newPhone := fmt.Sprintf("1661%05d03", suffix)
 	u1, err := users.Create(ctx, domain.User{AccessHash: 301, Phone: oldPhone, FirstName: "PhoneOne"})
 	if err != nil {
 		t.Fatalf("create user1: %v", err)
