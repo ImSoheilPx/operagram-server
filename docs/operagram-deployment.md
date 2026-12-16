@@ -10,8 +10,8 @@ Native clients use the encrypted MTProto transport on TCP port 2398. Public HTTP
 
 ## First installation
 
-1. Install `git`, `curl`, `nginx`, `certbot`, `python3-certbot-nginx`, `postgresql`, `postgresql-contrib` and `ffmpeg`.
-2. Create the `operagram` system user and an `operagram` PostgreSQL database owned by a dedicated `operagram` database role.
+1. Install `git`, `curl`, `nginx`, `certbot`, `python3-certbot-nginx` and `ffmpeg`. Install PostgreSQL 17 from the signed official PostgreSQL APT repository; Ubuntu 22.04's default PostgreSQL 14 is too old for the migrations.
+2. Create the `operagram` system user and an `operagram` PostgreSQL database owned by a dedicated `operagram` database role. Keep PostgreSQL on loopback. As the database administrator, create the `pg_trgm` extension in that database and run `GRANT SET ON PARAMETER session_replication_role TO operagram;` for migration imports. The application role does not need superuser access. Ensure the PostgreSQL 17 cluster listens on the port in the private DSN; stop any unused default cluster first.
 3. Copy `deploy/operagram.env.example` to `/etc/operagram/operagram.env`. Replace every placeholder with private values. The phone-code provider is temporarily `development`; keep its fixed login code private. Never commit the filled file.
 4. Put the matching private RSA key in `/opt/operagram/data/server_rsa.pem`, readable only by the `operagram` service user. The public half is pinned in the clients. Do not regenerate this key after releasing the clients.
 5. Install `deploy/nginx-operagram.conf` under `/etc/nginx/sites-available/operagram`, enable that site, and run `nginx -t`.
