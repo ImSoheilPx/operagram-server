@@ -67,7 +67,7 @@ func TestPhoneChangeStoreUpdatesUserWithoutPTSPostgres(t *testing.T) {
 	if err != nil || retry.Changed || retry.User.Phone != newPhone {
 		t.Fatalf("idempotent retry = %+v err=%v", retry, err)
 	}
-	if pts, err := events.MaxContiguousPts(ctx, u1.ID); err != nil || pts != 1 {
+	if pts, err := events.MaxContiguousPts(ctx, u1.ID); err != nil || pts != 0 {
 		t.Fatalf("pts after retry = %d err=%v", pts, err)
 	}
 
