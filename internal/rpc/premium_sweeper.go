@@ -7,6 +7,7 @@ import (
 	"github.com/owpengram/owpengram-td/tg"
 	"go.uber.org/zap"
 
+	"telesrv/internal/app/readmodel"
 	"telesrv/internal/domain"
 )
 
@@ -82,6 +83,7 @@ func (r *Router) NotifyUserChanged(ctx context.Context, u domain.User) error {
 	if r == nil || u.ID == 0 {
 		return nil
 	}
+	readmodel.InvalidateCollectiblePhoneFact(r.deps.UserProjectionFacts, u.ID)
 	r.invalidateRPCProjectionForUser(u.ID)
 	r.pushPremiumStatusUpdate(ctx, u)
 	return nil
@@ -103,6 +105,7 @@ func (r *Router) NotifyUserModerationFlagsChanged(ctx context.Context, u domain.
 	if r == nil || u.ID == 0 {
 		return nil
 	}
+	readmodel.InvalidateCollectiblePhoneFact(r.deps.UserProjectionFacts, u.ID)
 	r.invalidateRPCProjectionForUser(u.ID)
 	if r.deps.Users == nil {
 		return nil

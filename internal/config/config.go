@@ -1147,11 +1147,11 @@ func Load() (Config, error) {
 		BlobBackendKind:                   strings.ToLower(strings.TrimSpace(envOr("TELESRV_BLOB_BACKEND", ""))),
 		BlobDir:                           envOr("TELESRV_BLOB_DIR", "data/blobs"),
 		BlobStagingDir:                    envOr("TELESRV_BLOB_STAGING_DIR", "data/blob-staging"),
-		S3Endpoint:                        envOr("TELESRV_S3_ENDPOINT", "127.0.0.1:9000"), // 同理避开 localhost→IPv6 回退延迟
+		S3Endpoint:                        envAllowEmptyOr("TELESRV_S3_ENDPOINT", "127.0.0.1:9000"), // 同理避开 localhost→IPv6 回退延迟
 		S3Region:                          envOr("TELESRV_S3_REGION", "us-east-1"),
-		S3Bucket:                          envOr("TELESRV_S3_BUCKET", "operagram-media"),
-		S3AccessKeyID:                     envOr("TELESRV_S3_ACCESS_KEY_ID", "operagram"),
-		S3SecretAccessKey:                 envOr("TELESRV_S3_SECRET_ACCESS_KEY", "operagram123"),
+		S3Bucket:                          envAllowEmptyOr("TELESRV_S3_BUCKET", "operagram-media"),
+		S3AccessKeyID:                     envAllowEmptyOr("TELESRV_S3_ACCESS_KEY_ID", "operagram"),
+		S3SecretAccessKey:                 envAllowEmptyOr("TELESRV_S3_SECRET_ACCESS_KEY", "operagram123"),
 		S3UseSSL:                          envBoolOr("TELESRV_S3_USE_SSL", false),
 		S3PathStyle:                       envBoolOr("TELESRV_S3_PATH_STYLE", true),
 		S3CreateBucket:                    envBoolOr("TELESRV_S3_CREATE_BUCKET", false),
@@ -1386,7 +1386,7 @@ func Load() (Config, error) {
 		cfg.PostgresDSN = embeddedpg.DSN(cfg.EmbeddedPostgresPort)
 	}
 	if cfg.BlobBackendKind == "" {
-		if strings.TrimSpace(envOr("TELESRV_S3_ENDPOINT", "")) != "" {
+		if strings.TrimSpace(envAllowEmptyOr("TELESRV_S3_ENDPOINT", "")) != "" {
 			cfg.BlobBackendKind = "s3"
 		} else {
 			cfg.BlobBackendKind = "localfs"

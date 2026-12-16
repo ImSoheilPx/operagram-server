@@ -13,7 +13,7 @@ func TestSameOrigin(t *testing.T) {
 	}{
 		{"http://127.0.0.1:2398", "127.0.0.1:2398", true},
 		{"https://me.operagram.nightwolf.shop", "me.operagram.nightwolf.shop", true},
-		{"HTTP://Me.Operagram.Org", "me.operagram.nightwolf.shop", true},
+		{"HTTP://Me.Operagram.Nightwolf.Shop", "me.operagram.nightwolf.shop", true},
 		{"http://127.0.0.1:8080", "127.0.0.1:2398", false}, // another port is another origin
 		{"http://evil.example", "127.0.0.1:2398", false},
 		{"http://127.0.0.1:2398.evil.example", "127.0.0.1:2398", false},

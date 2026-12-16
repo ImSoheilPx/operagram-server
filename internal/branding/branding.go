@@ -45,7 +45,7 @@ var (
 		WebKAppName:     "OperaGram Web K",
 		PremiumName:     "OperaGram Premium",
 		StarsName:       "OperaGram Stars",
-		PublicBaseURL:   links.DefaultDownloadURL,
+		PublicBaseURL:   links.DefaultPublicBaseURL,
 	}
 	configured atomic.Pointer[Config]
 )

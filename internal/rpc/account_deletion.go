@@ -9,6 +9,7 @@ import (
 	"github.com/owpengram/owpengram-td/tg"
 	"github.com/owpengram/owpengram-td/tgerr"
 
+	"telesrv/internal/app/readmodel"
 	"telesrv/internal/domain"
 	"telesrv/internal/postresponse"
 )
@@ -170,6 +171,7 @@ func (r *Router) invalidateDeletedUserProjectionFacts(userID int64) {
 		return
 	}
 	r.deps.UserProjectionFacts.InvalidateAccountFreezeFact(userID)
+	readmodel.InvalidateCollectiblePhoneFact(r.deps.UserProjectionFacts, userID)
 }
 
 func accountDeletionErr(err error) error {

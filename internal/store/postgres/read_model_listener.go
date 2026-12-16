@@ -7,6 +7,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"telesrv/internal/app/readmodel"
 	"telesrv/internal/domain"
 	"telesrv/internal/store"
 )
@@ -435,6 +436,7 @@ func (l *ReadModelChangeListener) handlePayload(payload string) {
 			// caches until unrelated LRU pressure removes them.
 			if l.caches.UserProjectionFacts != nil {
 				l.caches.UserProjectionFacts.InvalidateAccountFreezeFact(evt.PeerID)
+				readmodel.InvalidateCollectiblePhoneFact(l.caches.UserProjectionFacts, evt.PeerID)
 			}
 			if l.caches.PeerIdentities != nil {
 				l.caches.PeerIdentities.InvalidatePeerIdentityReadModel(domain.Peer{Type: domain.PeerTypeUser, ID: evt.PeerID})
@@ -459,6 +461,13 @@ func (l *ReadModelChangeListener) handlePayload(payload string) {
 			}
 			if cache, ok := l.caches.Privacy.(PrivacyViewerFactsReadModelCache); ok {
 				cache.InvalidateViewerFacts(evt.PeerID)
+			}
+		}
+	case "user_collectible_phone":
+		if evt.PeerType == "user" && evt.PeerID != 0 {
+			readmodel.InvalidateCollectiblePhoneFact(l.caches.UserProjectionFacts, evt.PeerID)
+			if l.caches.RPCProjections != nil {
+				l.caches.RPCProjections.InvalidateRPCProjectionReadModelForUser(evt.PeerID)
 			}
 		}
 	case "user_visibility":
