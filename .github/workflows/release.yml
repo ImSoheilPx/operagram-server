@@ -5,7 +5,7 @@ on:
       version:
         description: Release tag
         required: true
-        default: v0.1.0
+        default: v0.1.1
 permissions:
   contents: read
 concurrency:
@@ -85,4 +85,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ github.sha }}
-        run: gh release create "$VERSION" release/* --target "$COMMIT" --title "OperaGram $VERSION" --notes 'Initial OperaGram server release with the matching web client and admin panel.'
+        run: gh release create "$VERSION" release/* --target "$COMMIT" --title "OperaGram $VERSION" --notes 'OperaGram server with the matching web client and admin panel. Includes corrected public links and same-origin web assets.'
