@@ -1129,6 +1129,11 @@ func starGiftLifecycleErr(err error) error {
 		return tgerr.New(400, "STARGIFT_WITHDRAWAL_UNAVAILABLE")
 	case errors.Is(err, domain.ErrStarGiftCraftUnavailable):
 		return tgerr.New(400, "STARGIFT_CRAFT_UNAVAILABLE")
+	case errors.Is(err, domain.ErrStarGiftUserLimit):
+		// limited_per_user cap reached: a distinct, client-localizable code
+		// instead of the generic STARGIFT_INVALID (web/Android map it to a
+		// proper "you already bought the maximum" message).
+		return tgerr.New(400, "STARGIFT_USER_LIMIT")
 	case errors.Is(err, domain.ErrStarGiftNotFound), errors.Is(err, domain.ErrStarGiftResaleUnavailable),
 		errors.Is(err, domain.ErrStarGiftTransferUnavailable), errors.Is(err, domain.ErrStarGiftOfferInvalid),
 		errors.Is(err, domain.ErrStarGiftAuctionUnavailable),

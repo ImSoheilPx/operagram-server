@@ -302,7 +302,10 @@ ON CONFLICT(user_id,gift_id) DO UPDATE SET purchased_count=star_gift_user_purcha
 WHERE NOT $3 OR star_gift_user_purchases.purchased_count<$4 RETURNING purchased_count`, req.BuyerUserID, gift.ID,
 		gift.LimitedPerUser, gift.PerUserTotal).Scan(&purchased); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.StarGift{}, domain.SavedStarGift{}, domain.StarsBalance{}, domain.ErrStarGiftUnavailable
+			// The WHERE clause only drops the upsert when limited_per_user is
+			// set and the buyer already holds per_user_total copies -- report
+			// that precisely instead of the generic unavailable error.
+			return domain.StarGift{}, domain.SavedStarGift{}, domain.StarsBalance{}, domain.ErrStarGiftUserLimit
 		}
 		return domain.StarGift{}, domain.SavedStarGift{}, domain.StarsBalance{}, err
 	}
