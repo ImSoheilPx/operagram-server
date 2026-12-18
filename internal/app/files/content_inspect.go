@@ -706,7 +706,15 @@ func inspectRAR5(head []byte) inspection {
 	}
 	end := 4 + n + int(hsize)
 	if end > len(p) {
-		return inspection{} // header beyond sample: cannot verify, do not guess
+		// A real RAR5 archive starts with a tiny main-archive header (well
+		// under 100 bytes), so a declared first header running past a full
+		// sample means the magic is fake or the file is corrupt — ciphertext
+		// hidden behind a stolen magic byte must not pass inspection. Only a
+		// sample too small to even hold the preamble stays unjudged.
+		if len(p) < 64 {
+			return inspection{} // header beyond sample: cannot verify, do not guess
+		}
+		return invalid("rar5 header exceeds sample")
 	}
 	if crc32.ChecksumIEEE(p[4:end]) != crc {
 		return invalid("rar5 header crc")
@@ -737,7 +745,12 @@ func inspectRAR4(head []byte) inspection {
 		return invalid("rar4 main header")
 	}
 	if off+hsize > len(head) {
-		return inspection{}
+		// Same rule as RAR5: a main header declaring itself past a full-size
+		// sample is fake or corrupt; only a tiny sample stays unjudged.
+		if len(head) < off+64 {
+			return inspection{} // header beyond sample: cannot verify, do not guess
+		}
+		return invalid("rar4 header exceeds sample")
 	}
 	if uint16(crc32.ChecksumIEEE(head[off+2:off+hsize])) != crc {
 		return invalid("rar4 main header crc")
@@ -928,7 +941,13 @@ func inspectJPEG(src contentSource, head []byte, depth int) inspection {
 	end, ok := jpegEnd(newBufioReader(src))
 	if !ok {
 		// Truncated or exotic JPEG: no trailer to analyze, decoder accepted
-		// the header. Do not guess.
+		// the header. A truncated real JPEG keeps codec-shaped entropy data,
+		// which is never indistinguishable from ciphertext, so only a body of
+		// random bytes (a stolen SOI marker over ciphertext) is judged
+		// abusive; real files still pass.
+		if samplesLookRandom(src, int64(min(len(head), 64))) {
+			return invalid("jpeg body is random data")
+		}
 		return inspection{}
 	}
 	return analyzeTrailer(src, end, depth)
