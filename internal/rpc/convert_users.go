@@ -266,7 +266,7 @@ func tgUserProfilePhoto(u domain.User) tg.UserProfilePhotoClass {
 	if u.PhotoID == 0 {
 		return nil
 	}
-	photo := &tg.UserProfilePhoto{PhotoID: u.PhotoID, DCID: u.PhotoDCID, Personal: u.PhotoPersonal}
+	photo := &tg.UserProfilePhoto{PhotoID: u.PhotoID, DCID: wireMediaDCID(u.PhotoDCID), Personal: u.PhotoPersonal}
 	if u.PhotoHasVideo {
 		photo.SetHasVideo(true)
 	}

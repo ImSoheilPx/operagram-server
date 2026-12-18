@@ -304,6 +304,7 @@ func New(cfg Config, deps Deps, log *zap.Logger, clk clock.Clock) *Router {
 	r.selfPhotoEchoPushDelay = defaultSelfPhotoEchoPushDelay
 	if cfg.DC > 0 {
 		groupCallStreamDCID = cfg.DC
+		mediaWireDCID = cfg.DC
 	}
 	d := tlprofile.NewDispatcher()
 	if err := registerLayerRPCAdmissionFieldPreflights(d); err != nil {

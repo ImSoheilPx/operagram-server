@@ -595,7 +595,7 @@ func (r *Router) photosPhotoForUserWithPersonalPhoto(ctx context.Context, viewer
 	if !ok || user == nil {
 		return out
 	}
-	user.Photo = &tg.UserProfilePhoto{PhotoID: photo.ID, DCID: photo.DCID, Personal: true}
+	user.Photo = &tg.UserProfilePhoto{PhotoID: photo.ID, DCID: wireMediaDCID(photo.DCID), Personal: true}
 	if domain.PhotoHasVideo(photo.Sizes) {
 		user.Photo.(*tg.UserProfilePhoto).SetHasVideo(true)
 	}

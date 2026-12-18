@@ -10,6 +10,25 @@ import (
 
 const mimeApplicationXTGSticker = "application/x-tgsticker"
 
+// mediaWireDCID is the data center id this deployment advertises to clients
+// (Router.New seeds it from Config.DC). Every dc_id the server has ever handed
+// out aliases the same physical process, but stored media rows keep the dc_id
+// of whichever deployment wrote them. A client that trusts a stale stored
+// dc_id opens a second media connection for it; that connection's fresh auth
+// key is never registered (clients do not run auth.importAuthorization
+// against this server), so every upload.getFile on it fails with
+// AUTH_KEY_UNREGISTERED and the download never completes. Projecting the
+// advertised DC makes clients download through their authorized home session.
+var mediaWireDCID int
+
+// wireMediaDCID projects a stored media dc_id onto the advertised one.
+func wireMediaDCID(stored int) int {
+	if mediaWireDCID > 0 {
+		return mediaWireDCID
+	}
+	return stored
+}
+
 // 本文件集中 domain media 值对象 → tg.* 的转换；tg.* 只在 rpc 层出现。
 // 供 reaction / sticker 资源 RPC 与消息 media 共用。
 
@@ -241,7 +260,7 @@ func tgChatPhoto(ch domain.Channel) tg.ChatPhotoClass {
 	if ch.PhotoID == 0 {
 		return &tg.ChatPhotoEmpty{}
 	}
-	p := &tg.ChatPhoto{PhotoID: ch.PhotoID, DCID: ch.PhotoDCID}
+	p := &tg.ChatPhoto{PhotoID: ch.PhotoID, DCID: wireMediaDCID(ch.PhotoDCID)}
 	if len(ch.PhotoStripped) > 0 {
 		p.SetStrippedThumb(ch.PhotoStripped)
 	}
@@ -254,7 +273,7 @@ func tgChannelChatPhotoFull(ch domain.Channel) tg.PhotoClass {
 	if ch.PhotoID == 0 {
 		return &tg.PhotoEmpty{}
 	}
-	photo := &tg.Photo{ID: ch.PhotoID, DCID: ch.PhotoDCID, Sizes: syntheticAvatarSizes()}
+	photo := &tg.Photo{ID: ch.PhotoID, DCID: wireMediaDCID(ch.PhotoDCID), Sizes: syntheticAvatarSizes()}
 	if len(ch.PhotoStripped) > 0 {
 		photo.Sizes = append([]tg.PhotoSizeClass{&tg.PhotoStrippedSize{Type: "i", Bytes: ch.PhotoStripped}}, photo.Sizes...)
 	}
@@ -284,7 +303,7 @@ func tgPhoto(p domain.Photo) tg.PhotoClass {
 		Date:          p.Date,
 		Sizes:         sizes,
 		VideoSizes:    tgPhotoVideoSizes(p.Sizes),
-		DCID:          p.DCID,
+		DCID:          wireMediaDCID(p.DCID),
 		HasStickers:   p.HasStickers,
 	}
 }
@@ -302,7 +321,7 @@ func tgDocument(d domain.Document) tg.DocumentClass {
 		MimeType:      d.MimeType,
 		Size:          d.Size,
 		Thumbs:        withAnimatedStickerPlaceholder(d.MimeType, tgDocumentThumbs(d.Thumbs)),
-		DCID:          d.DCID,
+		DCID:          wireMediaDCID(d.DCID),
 		Attributes:    tgDocumentAttributes(d.MimeType, d.Attributes),
 	}
 }
@@ -691,7 +710,7 @@ func tgStickerSet(set domain.StickerSet) tg.StickerSet {
 	}
 	if thumbs := tgStickerSetThumbs(set.Thumbs); len(thumbs) > 0 {
 		out.SetThumbs(thumbs)
-		out.SetThumbDCID(set.ThumbDCID)
+		out.SetThumbDCID(wireMediaDCID(set.ThumbDCID))
 		out.SetThumbVersion(set.ThumbVersion)
 	}
 	if set.ThumbDocumentID != 0 {

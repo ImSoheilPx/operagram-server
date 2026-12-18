@@ -52,7 +52,7 @@ func tgEncryptedFile(ref *domain.EncryptedFileRef) tg.EncryptedFileClass {
 		ID:             ref.ID,
 		AccessHash:     ref.AccessHash,
 		Size:           ref.Size,
-		DCID:           ref.DCID,
+		DCID:           wireMediaDCID(ref.DCID),
 		KeyFingerprint: ref.KeyFingerprint,
 	}
 }

@@ -10,7 +10,7 @@ func tgCommunityPhoto(c domain.Community) tg.ChatPhotoClass {
 	if c.PhotoID == 0 {
 		return &tg.ChatPhotoEmpty{}
 	}
-	out := &tg.ChatPhoto{PhotoID: c.PhotoID, DCID: c.PhotoDCID}
+	out := &tg.ChatPhoto{PhotoID: c.PhotoID, DCID: wireMediaDCID(c.PhotoDCID)}
 	if len(c.PhotoStripped) > 0 {
 		out.SetStrippedThumb(c.PhotoStripped)
 	}
@@ -25,7 +25,7 @@ func tgCommunityFullPhoto(c domain.Community) tg.PhotoClass {
 	if len(c.PhotoStripped) > 0 {
 		sizes = append([]tg.PhotoSizeClass{&tg.PhotoStrippedSize{Type: "i", Bytes: c.PhotoStripped}}, sizes...)
 	}
-	return &tg.Photo{ID: c.PhotoID, DCID: c.PhotoDCID, Sizes: sizes}
+	return &tg.Photo{ID: c.PhotoID, DCID: wireMediaDCID(c.PhotoDCID), Sizes: sizes}
 }
 
 func tgCommunityChat(view domain.CommunityView) tg.ChatClass {
