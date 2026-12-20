@@ -85,4 +85,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ github.sha }}
-        run: gh release create "$VERSION" release/* --target "$COMMIT" --title "OperaGram $VERSION" --notes 'OperaGram Server update: photo previews now fetch a real small thumbnail instead of the full image, including photos uploaded before this release; the latest web client is embedded. Verified build and release assets.'
+        run: gh release create "$VERSION" release/* --target "$COMMIT" --title "OperaGram $VERSION" --notes 'OperaGram Server update — photo previews now fetch a real small thumbnail instead of the full image, including photos uploaded before this release; the latest web client is embedded. Verified build and release assets.'
