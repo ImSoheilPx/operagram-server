@@ -818,6 +818,68 @@ func (s *Service) createAvatarPhoto(ctx context.Context, data []byte, ownerUserI
 }
 
 func (s *Service) putPhotoStaticSizes(ctx context.Context, photoID int64, data []byte, specs []photoSizeSpec) ([]domain.PhotoSize, error) {
+	src, format, decodeErr := image.Decode(bytes.NewReader(data))
+	if decodeErr != nil || src.Bounds().Dx() <= 0 || src.Bounds().Dy() <= 0 {
+		return s.putPhotoStaticSharedSizes(ctx, photoID, data, specs)
+	}
+	srcW, srcH := src.Bounds().Dx(), src.Bounds().Dy()
+	originalMime := imageMimeType(data)
+	originalKey := ""
+	originalStored := false
+	sizes := make([]domain.PhotoSize, 0, len(specs))
+	for _, spec := range specs {
+		rendition := data
+		mimeType := originalMime
+		resized := false
+		if spec.W > 0 && spec.H > 0 && (spec.W < srcW || spec.H < srcH) {
+			if rendered, changed, err := renderPhotoThumbnail(data, src, format, spec.W, spec.H); err == nil && changed {
+				rendition = rendered
+				mimeType = imageMimeType(rendered)
+				resized = true
+			}
+		}
+		var objectKey string
+		if resized {
+			key, err := s.blobs.Put(ctx, rendition)
+			if err != nil {
+				return nil, err
+			}
+			objectKey = key
+		} else {
+			if !originalStored {
+				key, err := s.blobs.Put(ctx, data)
+				if err != nil {
+					return nil, err
+				}
+				originalKey = key
+				originalStored = true
+			}
+			objectKey = originalKey
+		}
+		locationKey := fmt.Sprintf("photo:%d:%s", photoID, spec.Type)
+		blob := domain.FileBlob{
+			LocationKey: locationKey,
+			Backend:     domain.MediaBackend(s.blobs.Name()),
+			ObjectKey:   objectKey,
+			Size:        int64(len(rendition)),
+			MimeType:    mimeType,
+		}
+		if err := s.media.PutFileBlob(ctx, blob); err != nil {
+			return nil, err
+		}
+		s.blobCache.put(locationKey, blob)
+		s.prewarmSmallBlob(objectKey, rendition)
+		if spec.Type == photoThumbType {
+			s.markPhotoThumbFresh(locationKey, objectKey)
+		}
+		sizes = append(sizes, domain.PhotoSize{Kind: domain.PhotoSizeKindDefault, Type: spec.Type, W: spec.W, H: spec.H, Size: len(rendition)})
+	}
+	return sizes, nil
+}
+
+// putPhotoStaticSharedSizes 是无法解码的源（无 Go 解码器的格式）时的回退：与旧实现
+// 一致，所有尺寸共享同一个原图 blob。
+func (s *Service) putPhotoStaticSharedSizes(ctx context.Context, photoID int64, data []byte, specs []photoSizeSpec) ([]domain.PhotoSize, error) {
 	objectKey, err := s.blobs.Put(ctx, data)
 	if err != nil {
 		return nil, err

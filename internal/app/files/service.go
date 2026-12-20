@@ -68,6 +68,10 @@ type Service struct {
 	// 一发 PG GetFileBlob + backend GetRange(热门贴纸/reaction/头像被大量用户同时拉时尤甚)。
 	blobMetaSF         singleflight.Group
 	blobBytesSF        singleflight.Group
+	// photoThumbSF 合并同一历史图片 'm' 缩略图的并发惰性回填；photoThumbFresh
+	// 记录已验证无需回填的 location_key→object_key（见 photo_thumbs.go）。
+	photoThumbSF    singleflight.Group
+	photoThumbFresh *photoThumbFreshCache
 	stickerSetCache    *stickerSetFullCache
 	stickerSetNegCache *stickerSetNegativeCache
 	uploadQuota        domain.UploadPartQuota
@@ -285,6 +289,7 @@ func NewService(media store.MediaStore, blobs BlobBackend, dc int, opts ...Optio
 		log:                zap.NewNop(),
 		blobCache:          newBlobMetaCache(blobMetaCacheCapacity),
 		byteCache:          newBlobBytesCache(blobBytesCacheMaxBytes),
+		photoThumbFresh:    newPhotoThumbFreshCache(),
 		stickerSetCache:    newStickerSetFullCache(),
 		stickerSetNegCache: newStickerSetNegativeCache(stickerSetNegativeCacheTTL),
 		uploadQuota: domain.UploadPartQuota{
@@ -541,6 +546,7 @@ func (s *Service) GetFile(ctx context.Context, req domain.FileDownloadRequest) (
 		}
 		blob = res.blob
 	}
+	blob = s.maybeBackfillPhotoThumb(ctx, req.LocationKey, blob)
 	backend, err := s.backendFor(blob.Backend)
 	if err != nil {
 		return domain.FileChunk{}, false, err
