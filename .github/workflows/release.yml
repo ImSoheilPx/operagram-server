@@ -5,7 +5,7 @@ on:
       version:
         description: Release tag
         required: true
-        default: v0.1.4
+        default: v0.1.5
 permissions:
   contents: read
 concurrency:
@@ -85,4 +85,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ github.sha }}
-        run: gh release create "$VERSION" release/* --target "$COMMIT" --title "OperaGram $VERSION" --notes 'OperaGram server with the matching web client and admin panel. Media downloads no longer stall — every photo, document and avatar now carries the data center the server actually advertises.'
+        run: gh release create "$VERSION" release/* --target "$COMMIT" --title "OperaGram $VERSION" --notes 'OperaGram Server update: photo previews now fetch a real small thumbnail instead of the full image, including photos uploaded before this release; the latest web client is embedded. Verified build and release assets.'
