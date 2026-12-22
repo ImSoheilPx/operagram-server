@@ -78,7 +78,9 @@ func newGroupCallFixture(t *testing.T) *groupCallFixture {
 	}, zaptest.NewLogger(t), clk)
 	f := &groupCallFixture{t: t, ctx: ctx, router: router, sessions: sessions, clk: clk}
 	mk := func(hash int64, phone, name string) domain.User {
-		u, err := userStore.Create(ctx, domain.User{AccessHash: hash, Phone: phone, FirstName: name})
+		u, err := userStore.Create(ctx, domain.User{
+			AccessHash: hash, Phone: phone, FirstName: name, About: "Bio for " + name,
+		})
 		if err != nil {
 			t.Fatalf("create user %s: %v", name, err)
 		}
@@ -282,6 +284,9 @@ func TestGroupCallM0Lifecycle(t *testing.T) {
 	if !joinParts.Participants[0].Self || joinParts.Participants[0].Source != -100200300 {
 		t.Fatalf("join self participant = %+v", joinParts.Participants[0])
 	}
+	if bio, ok := joinParts.Participants[0].GetAbout(); !ok || bio != f.owner.About {
+		t.Fatalf("join self participant bio = %q, present = %v", bio, ok)
+	}
 	f.sessions.reset()
 
 	// --- member join：在线成员收到 version=3 增量 ---
@@ -305,6 +310,9 @@ func TestGroupCallM0Lifecycle(t *testing.T) {
 				}
 				if parts.Participants[0].Self {
 					t.Fatalf("member row pushed to owner must not be self-flagged")
+				}
+				if bio, ok := parts.Participants[0].GetAbout(); ok {
+					t.Fatalf("member bio was sent to another viewer: %q", bio)
 				}
 				sawParticipants = true
 			}
@@ -333,6 +341,11 @@ func TestGroupCallM0Lifecycle(t *testing.T) {
 	})
 	if err != nil || parts.Count != 2 || parts.Version != 3 {
 		t.Fatalf("getGroupParticipants = %+v err=%v", parts, err)
+	}
+	for _, participant := range parts.Participants {
+		if bio, ok := participant.GetAbout(); ok != participant.Self || (ok && bio != f.member.About) {
+			t.Fatalf("participant bio %q, present = %v, self = %v", bio, ok, participant.Self)
+		}
 	}
 
 	// --- 自我静音（M0 self-edit）---
