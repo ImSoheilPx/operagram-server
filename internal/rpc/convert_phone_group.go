@@ -340,8 +340,9 @@ func buildGroupCallConnectionParams(answer sfu.ServerAnswer, endpoint string) (s
 	}
 	params := map[string]any{
 		"transport": map[string]any{
-			"ufrag": answer.Ufrag,
-			"pwd":   answer.Pwd,
+			"ufrag":    answer.Ufrag,
+			"pwd":      answer.Pwd,
+			"rtcp-mux": true,
 			"fingerprints": []map[string]any{{
 				"hash":        "sha-256",
 				"fingerprint": answer.FingerprintSHA256,

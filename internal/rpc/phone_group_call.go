@@ -502,9 +502,11 @@ func (r *Router) onPhoneGetGroupCall(ctx context.Context, req *tg.PhoneGetGroupC
 	}
 	// 定时通话：回填 viewer 自己的开播提醒订阅（客户端 reload 全量重建本地状态）。
 	call := r.applyScheduleSubscription(ctx, scope.call, scope.userID)
+	participants := tgGroupCallParticipants(page.Participants, scope.userID)
+	r.fillOwnGroupCallBio(ctx, scope.userID, participants)
 	return &tg.PhoneGroupCall{
 		Call:                   tgGroupCall(call, scope.userID, scope.canManage(), r.cfg.PublicBaseURL),
-		Participants:           tgGroupCallParticipants(page.Participants, scope.userID),
+		Participants:           participants,
 		ParticipantsNextOffset: page.NextOffset,
 		Chats:                  chats,
 		Users:                  r.tgUsersForIDs(ctx, scope.userID, userIDs),
@@ -536,9 +538,11 @@ func (r *Router) onPhoneGetGroupParticipants(ctx context.Context, req *tg.PhoneG
 	if !scope.call.Conference() {
 		chats = append(chats, tgChannel(scope.userID, scope.channel, &scope.member))
 	}
+	participants := tgGroupCallParticipants(page.Participants, scope.userID)
+	r.fillOwnGroupCallBio(ctx, scope.userID, participants)
 	return &tg.PhoneGroupParticipants{
 		Count:        page.Count,
-		Participants: tgGroupCallParticipants(page.Participants, scope.userID),
+		Participants: participants,
 		NextOffset:   page.NextOffset,
 		Chats:        chats,
 		Users:        r.tgUsersForIDs(ctx, scope.userID, userIDs),

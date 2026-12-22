@@ -249,6 +249,7 @@ func TestGroupCallM0Lifecycle(t *testing.T) {
 		Transport struct {
 			Ufrag        string `json:"ufrag"`
 			Pwd          string `json:"pwd"`
+			RTCPMux      bool   `json:"rtcp-mux"`
 			Fingerprints []struct {
 				Hash  string `json:"hash"`
 				Setup string `json:"setup"`
@@ -259,6 +260,9 @@ func TestGroupCallM0Lifecycle(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(conn.Params.Data), &params); err != nil {
 		t.Fatalf("connection params not parseable: %v\n%s", err, conn.Params.Data)
+	}
+	if !params.Transport.RTCPMux {
+		t.Fatal("group call answer must advertise multiplexed RTCP for browser clients")
 	}
 	// ⚠ P2-6：M0 下发的 transport JSON 必须语法完备（合法 ufrag/pwd/sha-256 指纹 + 空 candidates）。
 	if params.Transport.Ufrag == "" || params.Transport.Pwd == "" ||

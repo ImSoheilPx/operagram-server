@@ -39,6 +39,9 @@ func (r *Router) groupCallOnlineRecipients(ctx context.Context, channelID int64)
 
 // groupCallUpdateContainer 把单条 update 包进 viewer 视角的 Updates 容器。
 func (r *Router) groupCallUpdateContainer(ctx context.Context, viewerUserID int64, channel domain.Channel, update tg.UpdateClass, userIDs []int64) *tg.Updates {
+	if participants, ok := update.(*tg.UpdateGroupCallParticipants); ok {
+		r.fillOwnGroupCallBio(ctx, viewerUserID, participants.Participants)
+	}
 	chats := []tg.ChatClass{}
 	if channel.ID != 0 {
 		chats = append(chats, tgChannel(viewerUserID, channel, nil))
@@ -49,6 +52,23 @@ func (r *Router) groupCallUpdateContainer(ctx context.Context, viewerUserID int6
 		Chats:   chats,
 		Date:    int(r.clock.Now().Unix()),
 		Seq:     0,
+	}
+}
+
+// Include the viewer's own profile bio whenever a full self participant is
+// sent. Identity chosen as a channel has its own description and no user bio.
+func (r *Router) fillOwnGroupCallBio(ctx context.Context, viewerID int64, rows []tg.GroupCallParticipant) {
+	for i := range rows {
+		row := &rows[i]
+		peer, ok := row.Peer.(*tg.PeerUser)
+		if !ok || peer.UserID != viewerID || !row.Self || row.Left || row.Min || r.deps.Users == nil {
+			continue
+		}
+		users, err := r.deps.Users.ByIDs(ctx, viewerID, []int64{viewerID})
+		if err == nil && len(users) == 1 && users[0].ID == viewerID {
+			row.SetAbout(users[0].About)
+		}
+		return
 	}
 }
 
