@@ -206,6 +206,8 @@ func newHandler(cfg Config, logger *zap.Logger) (http.Handler, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.healthz)
 	mux.HandleFunc("GET /_public/assets/logo.png", h.brandLogo)
+	mux.HandleFunc("GET /favicon.ico", h.brandLogo)
+	mux.HandleFunc("GET /_public/desktop-release", desktopReleaseFeed())
 	mux.HandleFunc("GET /_public/server-icon", h.serverIcon)
 	// The root is this server's own page; see serverlanding.go.
 	mux.HandleFunc("GET /{$}", h.serverLanding)

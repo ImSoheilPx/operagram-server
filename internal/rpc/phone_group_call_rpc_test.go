@@ -248,6 +248,12 @@ func TestGroupCallM0Lifecycle(t *testing.T) {
 	}
 	conn := findUpdate[*tg.UpdateGroupCallConnection](t, joinRes)
 	var params struct {
+		Audio struct {
+			PayloadTypes []struct {
+				ID   int    `json:"id"`
+				Name string `json:"name"`
+			} `json:"payload-types"`
+		} `json:"audio"`
 		Transport struct {
 			Ufrag        string `json:"ufrag"`
 			Pwd          string `json:"pwd"`
@@ -265,6 +271,9 @@ func TestGroupCallM0Lifecycle(t *testing.T) {
 	}
 	if !params.Transport.RTCPMux {
 		t.Fatal("group call answer must advertise multiplexed RTCP for browser clients")
+	}
+	if len(params.Audio.PayloadTypes) != 1 || params.Audio.PayloadTypes[0].ID != 111 || params.Audio.PayloadTypes[0].Name != "opus" {
+		t.Fatalf("group call Opus mapping missing: %+v", params.Audio)
 	}
 	// ⚠ P2-6：M0 下发的 transport JSON 必须语法完备（合法 ufrag/pwd/sha-256 指纹 + 空 candidates）。
 	if params.Transport.Ufrag == "" || params.Transport.Pwd == "" ||

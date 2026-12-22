@@ -350,6 +350,14 @@ func buildGroupCallConnectionParams(answer sfu.ServerAnswer, endpoint string) (s
 			}},
 			"candidates": candidates,
 		},
+		"audio": map[string]any{
+			"payload-types": []map[string]any{
+				{"id": 111, "name": "opus", "clockrate": 48000, "channels": 2},
+			},
+			"rtp-hdrexts": []map[string]any{
+				{"id": 1, "uri": "urn:ietf:params:rtp-hdrext:ssrc-audio-level"},
+			},
+		},
 		"video": map[string]any{
 			"endpoint": endpoint,
 			"payload-types": []map[string]any{

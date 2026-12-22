@@ -5,7 +5,7 @@ on:
       version:
         description: Release tag
         required: true
-        default: v0.1.6
+        default: v0.1.7
 permissions:
   contents: read
 concurrency:
@@ -85,4 +85,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ github.sha }}
-        run: gh release create "$VERSION" release/* --target "$COMMIT" --title "OperaGram $VERSION" --notes 'Advertise RTCP multiplexing, include the viewer’s own group-call bio, and embed the updated web client.'
+        run: gh release create "$VERSION" release/* --target "$COMMIT" --title "OperaGram $VERSION" --notes 'Advertise group-call Opus audio, embed the matching web client, and provide a cached desktop release feed.'
