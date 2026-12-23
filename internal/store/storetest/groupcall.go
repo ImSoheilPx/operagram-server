@@ -240,6 +240,14 @@ func contractJoinMuted(t *testing.T, factory GroupCallStoreFactory) {
 	st, channelID := factory(t)
 	ctx := context.Background()
 	call := newContractCall(t, st, channelID, channelID*100+1)
+	for _, muted := range []bool{true, false} {
+		mut, err := st.JoinGroupCall(ctx, domain.JoinGroupCallRequest{
+			CallID: call.ID, UserID: 203, SSRC: 8003, Muted: muted, Now: baseNow(),
+		})
+		if err != nil || mut.Participant.Muted != muted || mut.Participant.MutedByAdmin {
+			t.Fatalf("requested join mute %v = %+v err=%v", muted, mut.Participant, err)
+		}
+	}
 	if _, _, err := st.SetGroupCallJoinMuted(ctx, call.ID, true); err != nil {
 		t.Fatalf("set join muted: %v", err)
 	}

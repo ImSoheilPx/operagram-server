@@ -187,6 +187,7 @@ func (s *GroupCallStore) JoinGroupCall(_ context.Context, req domain.JoinGroupCa
 		JoinDate:        req.Now,
 		ActiveDate:      req.Now,
 		LastCheckDate:   req.Now,
+		Muted:           req.Muted,
 		// VideoJSON 整体替换、PresentationJSON 随全新行清空（rejoin 后客户端
 		// 会重发 joinGroupCallPresentation，旧屏幕登记必须作废）。
 		VideoJSON: append([]byte(nil), req.VideoJSON...),

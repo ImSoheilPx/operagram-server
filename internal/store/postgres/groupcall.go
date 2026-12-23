@@ -306,6 +306,7 @@ func (s *GroupCallStore) JoinGroupCall(ctx context.Context, req domain.JoinGroup
 		JoinDate:        req.Now,
 		ActiveDate:      req.Now,
 		LastCheckDate:   req.Now,
+		Muted:           req.Muted,
 		PublicKey:       append([]byte(nil), req.PublicKey...),
 		JoinBlock:       append([]byte(nil), req.JoinBlock...),
 	}
