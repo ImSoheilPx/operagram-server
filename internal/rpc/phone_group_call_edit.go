@@ -110,13 +110,18 @@ func (r *Router) editSelfParticipant(ctx context.Context, scope *groupCallScope,
 		}
 		return nil, groupCallErr(err)
 	}
-	if !changed {
+	// A repeated self mute/unmute still confirms the requested state. Clients
+	// wait for this acknowledgment before enabling local microphone capture.
+	if !changed && !req.Flags.Has(0) {
 		if videoEdit {
 			return tgEmptyUpdates(int(r.clock.Now().Unix())), nil
 		}
 		return nil, groupCallNotModifiedErr()
 	}
-	channel := r.groupCallMutationFanout(ctx, scope.channel, mut)
+	channel := scope.channel
+	if changed {
+		channel = r.groupCallMutationFanout(ctx, scope.channel, mut)
+	}
 	return r.groupCallUpdateContainer(ctx, scope.userID, channel,
 		&tg.UpdateGroupCallParticipants{
 			Call:         &tg.InputGroupCall{ID: mut.Call.ID, AccessHash: mut.Call.AccessHash},

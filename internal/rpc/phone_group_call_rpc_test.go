@@ -613,6 +613,18 @@ func TestGroupCallM2MuteMatrix(t *testing.T) {
 	if _, err := f.router.onPhoneEditGroupCallParticipant(memberCtx, selfUnmute); err != nil {
 		t.Fatalf("self unmute after allow: %v", err)
 	}
+	f.sessions.reset()
+	first, err := f.router.onPhoneEditGroupCallParticipant(memberCtx, selfUnmute)
+	if err != nil {
+		t.Fatalf("repeated self unmute: %v", err)
+	}
+	repeated := findUpdate[*tg.UpdateGroupCallParticipants](t, first)
+	if len(repeated.Participants) != 1 || repeated.Participants[0].Muted || !repeated.Participants[0].CanSelfUnmute {
+		t.Fatalf("idempotent self unmute must return the authoritative open state: %+v", repeated)
+	}
+	if len(f.sessions.records()) != 0 {
+		t.Fatal("idempotent self unmute must not fan out a new participant version")
+	}
 
 	// --- admin 设全局音量 ---
 	vol := &tg.PhoneEditGroupCallParticipantRequest{Call: &inputCall, Participant: memberPeer}
