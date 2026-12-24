@@ -9,7 +9,7 @@
   var h = ui.h;
   var API = '../api/premium/';
   var body = document.body;
-  var PRODUCT = body.getAttribute('data-product') || 'OwpenGram';
+  var PRODUCT = body.getAttribute('data-product') || 'OperaGram';
   var PREMIUM = body.getAttribute('data-premium') || (PRODUCT + ' Premium');
   var STARS = body.getAttribute('data-stars') || 'Stars';
   var BOT = body.getAttribute('data-bot-username') || 'premiumbot';
