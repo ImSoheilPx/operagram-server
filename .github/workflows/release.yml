@@ -5,7 +5,7 @@ on:
       version:
         description: Release tag
         required: true
-        default: v0.1.11
+        default: v0.1.12
 permissions:
   contents: read
 concurrency:
@@ -103,4 +103,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ github.sha }}
-        run: gh release create "$VERSION" release/* --target "$COMMIT" --title "OperaGram $VERSION" --notes 'Update API layer support, payments, Premium limits, news feeds, packs, AI services, and Bot API compatibility.'
+        run: gh release create "$VERSION" release/* --target "$COMMIT" --title "OperaGram $VERSION" --notes 'Rebuild the admin panel bundle for base-path support and finish the platform update details.'
