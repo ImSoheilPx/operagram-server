@@ -875,9 +875,10 @@ func (s *UserStore) UpdateEmojiStatusWithEvent(ctx context.Context, userID int64
 }
 
 func updateEmojiStatusRow(ctx context.Context, db sqlcgen.DBTX, q *sqlcgen.Queries, userID int64, status domain.UserEmojiStatus, params sqlcgen.UpdateUserEmojiStatusParams) (sqlcgen.User, error) {
-	// telesrv has no collectible-gift ownership left to verify against, so a
-	// collectible emoji status can never be legitimately set.
-	if !status.Collectible.Empty() {
+	// A collectible status snapshot is validated (complete, renderable) and
+	// its ownership was proven at the RPC boundary; the row keeps the whole
+	// snapshot so every projection renders the same gift without a lookup.
+	if !status.Collectible.Empty() && !status.Collectible.Valid() {
 		return sqlcgen.User{}, domain.ErrEmojiStatusCollectibleInvalid
 	}
 	return q.UpdateUserEmojiStatus(ctx, params)

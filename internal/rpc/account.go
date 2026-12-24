@@ -1880,17 +1880,50 @@ func (r *Router) domainUserEmojiStatus(ctx context.Context, userID int64, input 
 		}
 		return value, nil
 	case *tg.InputEmojiStatusCollectible:
-		// telesrv has no Star Gifts, so no account can ever own the collectible
-		// this would reference.
-		return domain.UserEmojiStatus{}, tgerr400("COLLECTIBLE_INVALID")
+		return r.resolveCollectibleEmojiStatus(ctx, userID, status)
 	default:
 		return domain.UserEmojiStatus{}, inputConstructorInvalidErr()
 	}
 }
 
+// resolveCollectibleEmojiStatus accepts inputEmojiStatusCollectible for the
+// caller's own unique Star Gift (the "wear this gift as status" action the
+// clients offer once a gift is upgraded). Mirrors resolveAccountColor: the
+// gift has to exist, be unburned and be owned (or, for an exported gift, be
+// hosted) by the actor, and the immutable snapshot must be renderable.
+func (r *Router) resolveCollectibleEmojiStatus(ctx context.Context, userID int64, selected *tg.InputEmojiStatusCollectible) (domain.UserEmojiStatus, error) {
+	if selected == nil || selected.CollectibleID <= 0 || r.deps.Gifts == nil {
+		return domain.UserEmojiStatus{}, tgerr400("COLLECTIBLE_INVALID")
+	}
+	gift, found, err := r.deps.Gifts.UniqueByID(ctx, selected.CollectibleID)
+	if err != nil {
+		return domain.UserEmojiStatus{}, internalErr()
+	}
+	owner := domain.Peer{Type: domain.PeerTypeUser, ID: userID}
+	if !found || gift.Burned || (gift.OwnerAddress == "" && gift.Owner != owner) || (gift.OwnerAddress != "" && gift.Host != owner) {
+		return domain.UserEmojiStatus{}, tgerr400("COLLECTIBLE_INVALID")
+	}
+	collectible, ok := domain.CollectibleEmojiStatus(gift)
+	if !ok {
+		return domain.UserEmojiStatus{}, tgerr400("COLLECTIBLE_INVALID")
+	}
+	until := 0
+	if value, has := selected.GetUntil(); has {
+		if value < 0 {
+			return domain.UserEmojiStatus{}, tgerr400("COLLECTIBLE_INVALID")
+		}
+		until = value
+	}
+	status := domain.UserEmojiStatus{DocumentID: collectible.DocumentID, Until: until, Collectible: collectible}
+	if !status.Valid() {
+		return domain.UserEmojiStatus{}, tgerr400("COLLECTIBLE_INVALID")
+	}
+	return status, nil
+}
+
 // onAccountUpdateColor 持久化当前用户的消息 accent 或资料页背景色。
 // 普通 peerColor 可清除（color flag absent）、可显式设置 color=0；collectible
-// 颜色依赖礼物资产模型，当前阶段按范围外能力拒绝并记录在兼容矩阵。
+// 颜色通过 resolveAccountColor 校验归属后保存完整调色板。
 func (r *Router) onAccountUpdateColor(ctx context.Context, req *tg.AccountUpdateColorRequest) (bool, error) {
 	if req == nil {
 		return false, inputConstructorInvalidErr()
@@ -2031,11 +2064,39 @@ func (r *Router) onAccountGetDefaultEmojiStatuses(ctx context.Context, hash int6
 // owned unique gifts as complete emojiStatusCollectible values. The bounded
 // list order and hash are stable, so Android can safely reuse its cache.
 func (r *Router) onAccountGetCollectibleEmojiStatuses(ctx context.Context, hash int64) (tg.AccountEmojiStatusesClass, error) {
-	if _, _, err := r.currentUserID(ctx); err != nil {
+	userID, _, err := r.currentUserID(ctx)
+	if err != nil {
 		return nil, internalErr()
 	}
-	// telesrv has no Star Gifts, so no account ever owns a collectible to list.
-	return tdesktop.CollectibleEmojiStatuses(), nil
+	if r.deps.Gifts == nil {
+		return tdesktop.CollectibleEmojiStatuses(), nil
+	}
+	gifts, err := r.deps.Gifts.ListUniqueByOwner(ctx, domain.Peer{Type: domain.PeerTypeUser, ID: userID}, 100)
+	if err != nil {
+		return nil, internalErr()
+	}
+	statuses := make([]tg.EmojiStatusClass, 0, len(gifts))
+	ids := make([]int64, 0, len(gifts))
+	for _, gift := range gifts {
+		if gift.Burned {
+			continue
+		}
+		collectible, ok := domain.CollectibleEmojiStatus(gift)
+		if !ok {
+			continue
+		}
+		value := domain.UserEmojiStatus{DocumentID: collectible.DocumentID, Collectible: collectible}
+		statuses = append(statuses, tgUserEmojiStatusValue(value))
+		ids = append(ids, collectible.CollectibleID)
+	}
+	if len(statuses) == 0 {
+		return tdesktop.CollectibleEmojiStatuses(), nil
+	}
+	catalogHash := mediaCatalogHash(ids)
+	if hash != 0 && hash == catalogHash {
+		return &tg.AccountEmojiStatusesNotModified{}, nil
+	}
+	return &tg.AccountEmojiStatuses{Hash: catalogHash, Statuses: statuses}, nil
 }
 
 func (r *Router) pushUsernameUpdate(ctx context.Context, u domain.User) *tg.User {
