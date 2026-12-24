@@ -45,9 +45,10 @@ func (r *Router) registerPayments(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.PaymentsSendStarsFormRequest](d, tlprofile.SemanticMethodPaymentsSendStarsForm, func(ctx context.Context, req *tg.PaymentsSendStarsFormRequest) (any, error) {
 		return r.onPaymentsSendStarsForm(ctx, req)
 	})
-	// payments.sendPaymentForm settles a bot's XTR invoice and the crypto
-	// Top Up / gift checkout (payments_crypto_topup.go); the dev Stars
-	// provider (onPaymentsSendPaymentForm) stays unregistered.
+	// payments.sendPaymentForm settles a bot's XTR invoice, the crypto Top Up
+	// / gift checkout (payments_crypto_topup.go) and, while the crypto
+	// checkout has no provider switched on, the dev Stars provider
+	// (onPaymentsSendPaymentForm).
 	registerRPC[*tg.PaymentsSendPaymentFormRequest](d, tlprofile.SemanticMethodPaymentsSendPaymentForm, func(ctx context.Context, req *tg.PaymentsSendPaymentFormRequest) (any, error) {
 		return r.onPaymentsSendPaymentFormDispatch(ctx, req)
 	})

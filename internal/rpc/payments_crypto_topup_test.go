@@ -226,12 +226,17 @@ func TestCryptoTopupFormAndSubmit(t *testing.T) {
 		t.Fatal("gift checkout accepted as a top-up")
 	}
 
-	// Crypto off: no options, and the form is refused.
+	// Crypto off (no provider switched on — OperaGram's default self-hosted
+	// setup): the built-in dev packages take over instead of an empty list,
+	// and the top-up form no longer goes through the crypto checkout.
 	crypto.enabled = false
-	if opts, err := router.onPaymentsGetStarsTopupOptions(uctx); err != nil || len(opts) != 0 {
+	if opts, err := router.onPaymentsGetStarsTopupOptions(uctx); err != nil || len(opts) != len(devStarsTopupOptions()) {
 		t.Fatalf("disabled options: %+v %v", opts, err)
 	}
-	if _, err := router.onPaymentsGetPaymentForm(uctx, &tg.PaymentsGetPaymentFormRequest{Invoice: topup}); tgErrType(err) != "PAYMENT_UNSUPPORTED" {
+	if opts, err := router.onPaymentsGetStarsGiftOptions(uctx, &tg.PaymentsGetStarsGiftOptionsRequest{}); err != nil || len(opts) != len(devStarsGiftOptions()) {
+		t.Fatalf("disabled gift options: %+v %v", opts, err)
+	}
+	if _, err := router.onPaymentsGetPaymentForm(uctx, &tg.PaymentsGetPaymentFormRequest{Invoice: topup}); err == nil || tgErrType(err) == "PAYMENT_UNSUPPORTED" {
 		t.Fatalf("disabled form: %v", err)
 	}
 }

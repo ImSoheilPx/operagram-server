@@ -267,7 +267,15 @@ func newHandler(cfg Config, logger *zap.Logger) (http.Handler, error) {
 	}
 	mux.HandleFunc("GET /{username}", h.usernameLink)
 	mux.HandleFunc("GET /{username}/{$}", h.usernameLink)
-	return prefixRoute(miniAppsRoute(publicSecurityHeaders(mux), cfg.MiniApps), "/pay/", cfg.CryptoCheckout), nil
+	// The dev Stars checkout hand-off (rpc's dev payment form URL) is framed
+	// by the web client and talks to the apps' WebView bridge, so it lives
+	// outside publicSecurityHeaders like the crypto checkout under /pay/.
+	paymentsMux := http.NewServeMux()
+	paymentsMux.HandleFunc("GET /payments/dev-stars", h.devStarsPage)
+	root := miniAppsRoute(publicSecurityHeaders(mux), cfg.MiniApps)
+	root = prefixRoute(root, "/pay/", cfg.CryptoCheckout)
+	root = prefixRoute(root, "/payments/", paymentsMux)
+	return root, nil
 }
 
 // prefixRoute sends paths under prefix (which ends in "/") to h and

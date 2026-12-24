@@ -55,7 +55,10 @@ func TestCryptoStarsAppConfigOverlay(t *testing.T) {
 
 	off := withCryptoStarsAppConfig(base, &fakeCryptoTopup{enabled: false})
 	values = appConfigValues(t, off)
-	if _, ok := values["stars_usd_sell_rate_x1000"]; ok || string(values["stars_gifts_enabled"]) != "false" {
+	// A wired crypto service without a provider switched on keeps the
+	// built-in dev packages (see cryptoTopupActive): their cheapest price is
+	// 199 cents per 2500 Stars = 80 cents per 1000, and gifting stays on.
+	if string(values["stars_usd_sell_rate_x1000"]) != "80" || string(values["stars_gifts_enabled"]) != "true" {
 		t.Fatalf("crypto off: %s", off.JSON)
 	}
 

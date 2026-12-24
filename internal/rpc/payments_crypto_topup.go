@@ -68,6 +68,20 @@ func (r *Router) cryptoTopup() CryptoTopupService {
 	return r.deps.CryptoPay
 }
 
+// cryptoTopupActive is cryptoTopup only while the service can actually take
+// payments (at least one provider is switched on and ready). OperaGram wires
+// the service on every server, but a server with no NOWPayments configuration
+// (the default for self-hosted installs) must keep the built-in dev Stars
+// packages and checkout instead of answering with empty package lists and
+// PAYMENT_UNSUPPORTED.
+func (r *Router) cryptoTopupActive() CryptoTopupService {
+	svc := r.cryptoTopup()
+	if svc == nil || !svc.Enabled() {
+		return nil
+	}
+	return svc
+}
+
 func cryptoTopupOptions(svc CryptoTopupService) []tg.StarsTopupOption {
 	out := []tg.StarsTopupOption{}
 	if svc == nil || !svc.Enabled() {
@@ -95,7 +109,7 @@ func (r *Router) onPaymentsGetStarsTopupOptions(ctx context.Context) ([]tg.Stars
 	if _, _, err := r.currentUserID(ctx); err != nil {
 		return nil, internalErr()
 	}
-	if svc := r.cryptoTopup(); svc != nil {
+	if svc := r.cryptoTopupActive(); svc != nil {
 		return cryptoTopupOptions(svc), nil
 	}
 	return devStarsTopupOptions(), nil
@@ -231,7 +245,7 @@ func userDisplayName(u domain.User) string {
 
 // cryptoStarsForm handles getPaymentForm for a top-up or gift purpose.
 func (r *Router) cryptoStarsForm(ctx context.Context, userID int64, inv *tg.InputInvoiceStars) (tg.PaymentsPaymentFormClass, bool, error) {
-	svc := r.cryptoTopup()
+	svc := r.cryptoTopupActive()
 	if svc == nil {
 		return nil, false, nil
 	}
@@ -260,7 +274,7 @@ func (r *Router) cryptoStarsForm(ctx context.Context, userID int64, inv *tg.Inpu
 
 // cryptoValidateRequestedInfo is validateRequestedInfo for crypto purposes.
 func (r *Router) cryptoValidateRequestedInfo(ctx context.Context, userID int64, inv *tg.InputInvoiceStars) (bool, error) {
-	svc := r.cryptoTopup()
+	svc := r.cryptoTopupActive()
 	if svc == nil {
 		return false, nil
 	}
@@ -287,16 +301,20 @@ type cryptoCredentials struct {
 }
 
 // onPaymentsSendPaymentFormDispatch is the registered sendPaymentForm: a
-// crypto Top Up / gift form is settled here, everything else is a bot's
-// XTR invoice.
+// crypto Top Up / gift form is settled through the crypto checkout while a
+// provider is switched on; with none on (OperaGram's self-hosted default) the
+// built-in dev Stars provider settles the same Top Up / gift forms; everything
+// else is a bot's XTR invoice.
 func (r *Router) onPaymentsSendPaymentFormDispatch(ctx context.Context, req *tg.PaymentsSendPaymentFormRequest) (tg.PaymentsPaymentResultClass, error) {
-	if req != nil && r.cryptoTopup() != nil {
+	if req != nil {
 		if inv, ok := req.Invoice.(*tg.InputInvoiceStars); ok && inv != nil {
-			if _, gift := starsGiftPurpose(inv); gift {
-				return r.sendCryptoStarsForm(ctx, req, inv)
-			}
-			if _, topup := starsTopupPurpose(inv); topup {
-				return r.sendCryptoStarsForm(ctx, req, inv)
+			_, gift := starsGiftPurpose(inv)
+			_, topup := starsTopupPurpose(inv)
+			if gift || topup {
+				if r.cryptoTopupActive() != nil {
+					return r.sendCryptoStarsForm(ctx, req, inv)
+				}
+				return r.onPaymentsSendPaymentForm(ctx, req)
 			}
 		}
 	}

@@ -167,7 +167,7 @@ func (r *Router) onPaymentsGetStarsGiftOptions(ctx context.Context, req *tg.Paym
 			}
 		}
 	}
-	if svc := r.cryptoTopup(); svc != nil {
+	if svc := r.cryptoTopupActive(); svc != nil {
 		return cryptoGiftOptions(svc), nil
 	}
 	return devStarsGiftOptions(), nil
