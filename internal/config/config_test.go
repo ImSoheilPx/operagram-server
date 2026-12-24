@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/links"
 )
 
 func TestLoadDefaultsAdvertiseIPToLoopback(t *testing.T) {
@@ -1232,6 +1233,38 @@ func TestLoadNormalizesLocalPublicBaseURL(t *testing.T) {
 	}
 	if cfg.PublicBaseURL != "http://127.0.0.1:2401" {
 		t.Fatalf("PublicBaseURL = %q, want http://127.0.0.1:2401", cfg.PublicBaseURL)
+	}
+}
+
+// OperaGram's code default public address is its own live domain, so the
+// config has to remember whether TELESRV_PUBLIC_BASE_URL was actually set:
+// the built-in mini apps, map tiles, terms pages and lang-pack web client
+// treat the bare code default as "not configured".
+func TestLoadTracksExplicitPublicBaseAndWebBase(t *testing.T) {
+	disableDefaultConfigFile(t)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load (unset): %v", err)
+	}
+	if cfg.PublicBaseURL != links.DefaultPublicBaseURL || cfg.PublicBaseURLExplicit {
+		t.Fatalf("unset base = %q explicit=%v, want default %q explicit=false", cfg.PublicBaseURL, cfg.PublicBaseURLExplicit, links.DefaultPublicBaseURL)
+	}
+	if cfg.PublicWebBaseURL != links.DefaultWebBaseURL || cfg.PublicWebBaseURLExplicit {
+		t.Fatalf("unset web base = %q explicit=%v, want default %q explicit=false", cfg.PublicWebBaseURL, cfg.PublicWebBaseURLExplicit, links.DefaultWebBaseURL)
+	}
+
+	t.Setenv("TELESRV_PUBLIC_BASE_URL", links.DefaultPublicBaseURL)
+	t.Setenv("TELESRV_PUBLIC_WEB_BASE_URL", links.DefaultWebBaseURL)
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load (explicit): %v", err)
+	}
+	if cfg.PublicBaseURL != links.DefaultPublicBaseURL || !cfg.PublicBaseURLExplicit {
+		t.Fatalf("explicit base = %q explicit=%v, want %q explicit=true", cfg.PublicBaseURL, cfg.PublicBaseURLExplicit, links.DefaultPublicBaseURL)
+	}
+	if cfg.PublicWebBaseURL != links.DefaultWebBaseURL || !cfg.PublicWebBaseURLExplicit {
+		t.Fatalf("explicit web base = %q explicit=%v, want %q explicit=true", cfg.PublicWebBaseURL, cfg.PublicWebBaseURLExplicit, links.DefaultWebBaseURL)
 	}
 }
 

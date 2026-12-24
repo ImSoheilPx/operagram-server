@@ -416,7 +416,7 @@ func newMapTiles(cfg config.Config, logger *zap.Logger) (*maptiles.Source, http.
 		return nil, maptiles.NewHandler(maptiles.HandlerConfig{Enabled: false}), nil
 	}
 	referer := ""
-	if cfg.PublicBaseURL != links.DefaultPublicBaseURL {
+	if !publicBaseIsDefault(cfg) {
 		referer = strings.TrimRight(cfg.PublicBaseURL, "/") + "/"
 	}
 	source, err := maptiles.NewSource(maptiles.Config{
@@ -449,8 +449,28 @@ func mapTilePublicURL(cfg config.Config) string {
 		Override:             cfg.MapTilePublicURL,
 		PublicBaseURL:        cfg.PublicBaseURL,
 		PublicWebServed:      strings.TrimSpace(cfg.PublicLinkWebAddr) != "",
-		DefaultPublicBaseURL: links.DefaultPublicBaseURL,
+		DefaultPublicBaseURL: publicBaseDefault(cfg),
 	})
+}
+
+// publicBaseIsDefault reports whether cfg.PublicBaseURL is only the code
+// default, i.e. TELESRV_PUBLIC_BASE_URL was not set by the operator.
+// OperaGram's code default is its own live domain, so the value matching the
+// default while being set explicitly still counts as configured; otherwise
+// the built-in mini apps, map tiles and terms pages would switch themselves
+// off on OperaGram's own installation.
+func publicBaseIsDefault(cfg config.Config) bool {
+	return !cfg.PublicBaseURLExplicit && cfg.PublicBaseURL == links.DefaultPublicBaseURL
+}
+
+// publicBaseDefault is the "code default" sentinel for the public-URL rules
+// that treat it as "not configured": "" once the operator set the base, so an
+// explicitly configured address that equals the code default is accepted.
+func publicBaseDefault(cfg config.Config) string {
+	if publicBaseIsDefault(cfg) {
+		return links.DefaultPublicBaseURL
+	}
+	return ""
 }
 
 // termsPublicBaseURL is the base this server's own terms pages
@@ -460,7 +480,7 @@ func termsPublicBaseURL(cfg config.Config) string {
 	return terms.PublicBaseURL(terms.PublicURLInput{
 		PublicBaseURL:        cfg.PublicBaseURL,
 		PublicWebServed:      strings.TrimSpace(cfg.PublicLinkWebAddr) != "",
-		DefaultPublicBaseURL: links.DefaultPublicBaseURL,
+		DefaultPublicBaseURL: publicBaseDefault(cfg),
 	})
 }
 
@@ -470,7 +490,12 @@ func termsPublicBaseURL(cfg config.Config) string {
 // server).
 func langPackWebClientURL(cfg config.Config) string {
 	value := strings.TrimRight(strings.TrimSpace(cfg.PublicWebBaseURL), "/")
-	if value == strings.TrimRight(links.DefaultWebBaseURL, "/") {
+	if value == "" {
+		return ""
+	}
+	// Same "code default means unset" rule as publicBaseIsDefault: OperaGram's
+	// default web client origin is its own live web address.
+	if !cfg.PublicWebBaseURLExplicit && value == strings.TrimRight(links.DefaultWebBaseURL, "/") {
 		return ""
 	}
 	return value
@@ -489,7 +514,7 @@ func miniAppsPublicBaseURL(cfg config.Config) string {
 		Enabled:              cfg.BuiltinMiniAppsEnabled,
 		PublicBaseURL:        cfg.PublicBaseURL,
 		PublicWebServed:      strings.TrimSpace(cfg.PublicLinkWebAddr) != "",
-		DefaultPublicBaseURL: links.DefaultPublicBaseURL,
+		DefaultPublicBaseURL: publicBaseDefault(cfg),
 	})
 }
 
@@ -1737,8 +1762,8 @@ func run(logger *zap.Logger) error {
 			domain.MustParseCollectibleUsernamePrices(cfg.CollectibleUsernamePrices)),
 		// "Open app" in the @premiumbot menu: only for a real public address
 		// this installation serves (same rule as mapTilePublicURL).
-		botsapp.WithPremiumMiniAppURL(botsapp.PremiumMiniAppURL(cfg.PublicBaseURL,
-			strings.TrimSpace(cfg.PublicLinkWebAddr) != "", cfg.BuiltinMiniAppsEnabled)),
+		botsapp.WithPremiumMiniAppURL(botsapp.PremiumMiniAppURLWithDefault(cfg.PublicBaseURL,
+			strings.TrimSpace(cfg.PublicLinkWebAddr) != "", cfg.BuiltinMiniAppsEnabled, publicBaseDefault(cfg))),
 		botsapp.WithTermsURLs(termsPublicURLs(cfg).Stars, termsPublicURLs(cfg).Premium))
 	// The built-in ChatBot, StickersBot and PremiumBot are seeded with the
 	// default product name (and, for PremiumBot, "Telegram Stars" --

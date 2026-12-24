@@ -132,6 +132,13 @@ type Config struct {
 	// PublicBaseURL 是所有客户端可见 telesrv 链接的公开根 URL。
 	// 生产默认 https://operagram.nightwolf.shop；本地可设为 http://127.0.0.1:2401。
 	PublicBaseURL string
+	// PublicBaseURLExplicit is true when the operator set
+	// TELESRV_PUBLIC_BASE_URL (process environment or config file) instead of
+	// falling back to the code default. OperaGram's own domain is both the
+	// code default and this installation's public address, so the "code
+	// default means unset" rule used by the built-in mini apps, map tiles and
+	// terms pages must only apply when the value was not set explicitly.
+	PublicBaseURLExplicit bool
 	// PublicSiteURL is the server's website (TELESRV_PUBLIC_SITE_URL): the
 	// language packs point Telegram's website links (terms, privacy policy,
 	// FAQ, blog) at it. Empty keeps https://telegram.org.
@@ -156,6 +163,10 @@ type Config struct {
 	PublicAppLinkBase string
 	// PublicWebBaseURL 是公开 username 页面“Open in Web”按钮指向的 Web 客户端根 URL。
 	PublicWebBaseURL string
+	// PublicWebBaseURLExplicit is true when the operator set
+	// TELESRV_PUBLIC_WEB_BASE_URL (process environment or config file), even
+	// to the code default. See PublicBaseURLExplicit.
+	PublicWebBaseURLExplicit bool
 	// PublicAppName 是公开落地页展示的产品名，不参与协议路由。
 	PublicAppName string
 	// PublicDownloadURL 是公开落地页头部“Download”按钮指向的产品官网/下载页 URL。
@@ -1271,6 +1282,7 @@ func loadFromEnv(fileEnv envSource) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("TELESRV_PUBLIC_BASE_URL: %w", err)
 	}
+	publicBaseURLExplicit := fileEnv.envSet("TELESRV_PUBLIC_BASE_URL")
 	publicSiteURL := strings.TrimSpace(envAllowEmptyOr("TELESRV_PUBLIC_SITE_URL", ""))
 	if publicSiteURL != "" {
 		publicSiteURL, err = links.ValidateBaseURL(publicSiteURL)
@@ -1304,6 +1316,7 @@ func loadFromEnv(fileEnv envSource) (Config, error) {
 	// the "Open in Web" button on public landing pages instead of falling back
 	// to the default telesrv Web client URL.
 	publicWebBaseURL := envAllowEmptyOr("TELESRV_PUBLIC_WEB_BASE_URL", links.DefaultWebBaseURL)
+	publicWebBaseURLExplicit := fileEnv.envSet("TELESRV_PUBLIC_WEB_BASE_URL")
 	if publicWebBaseURL != "" {
 		if publicWebBaseURL, err = links.ValidateBaseURL(publicWebBaseURL); err != nil {
 			return Config{}, fmt.Errorf("TELESRV_PUBLIC_WEB_BASE_URL: %w", err)
@@ -1412,6 +1425,7 @@ func loadFromEnv(fileEnv envSource) (Config, error) {
 		AdminAPIAddr:                         envAllowEmptyOr("TELESRV_ADMIN_API_ADDR", ""),
 		AdminAPIToken:                        envOr("TELESRV_ADMIN_API_TOKEN", ""),
 		PublicBaseURL:                        publicBaseURL,
+		PublicBaseURLExplicit:                publicBaseURLExplicit,
 		PublicSiteURL:                        publicSiteURL,
 		TermsContact:                         strings.TrimSpace(envAllowEmptyOr("TELESRV_TERMS_CONTACT", "")),
 		UpdatePublicURL:                      updatePublicURL,
@@ -1420,6 +1434,7 @@ func loadFromEnv(fileEnv envSource) (Config, error) {
 		PublicAppScheme:                      publicAppScheme,
 		PublicAppLinkBase:                    publicAppLinkBase,
 		PublicWebBaseURL:                     publicWebBaseURL,
+		PublicWebBaseURLExplicit:             publicWebBaseURLExplicit,
 		PublicAppName:                        publicAppName,
 		PublicDownloadURL:                    publicDownloadURL,
 		ScamWarning:                          envAllowEmptyOr("TELESRV_SCAM_WARNING", ""),
@@ -2834,6 +2849,18 @@ func (e envSource) envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// envSet reports whether key carries a non-empty value from the process
+// environment or the config file. Masked keys count as unset.
+func (e envSource) envSet(key string) bool {
+	if e.masked(key) {
+		return false
+	}
+	if strings.TrimSpace(os.Getenv(key)) != "" {
+		return true
+	}
+	return strings.TrimSpace(e[key]) != ""
 }
 
 // envAllowEmptyOr is for nullable settings where an explicitly empty process

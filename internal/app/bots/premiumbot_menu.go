@@ -91,11 +91,22 @@ func premiumTermsNote(t *premiumText, label, termsURL string) {
 // Web listener is on) and not the project-website default. A web_app button
 // also needs https. enabled is TELESRV_BUILTIN_MINIAPPS_ENABLED.
 func PremiumMiniAppURL(publicBaseURL string, publicWebServed, enabled bool) string {
+	return PremiumMiniAppURLWithDefault(publicBaseURL, publicWebServed, enabled, links.DefaultPublicBaseURL)
+}
+
+// PremiumMiniAppURLWithDefault is PremiumMiniAppURL with the "code default
+// means unset" sentinel made explicit: defaultPublicBaseURL "" accepts any
+// https base, which is what an explicitly configured TELESRV_PUBLIC_BASE_URL
+// equal to the code default needs (OperaGram's default is its own domain).
+func PremiumMiniAppURLWithDefault(publicBaseURL string, publicWebServed, enabled bool, defaultPublicBaseURL string) string {
 	if !enabled || !publicWebServed {
 		return ""
 	}
 	base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
-	if base == "" || strings.EqualFold(base, strings.TrimRight(links.DefaultPublicBaseURL, "/")) {
+	if base == "" {
+		return ""
+	}
+	if def := strings.TrimRight(strings.TrimSpace(defaultPublicBaseURL), "/"); def != "" && strings.EqualFold(base, def) {
 		return ""
 	}
 	u, err := url.Parse(base)
