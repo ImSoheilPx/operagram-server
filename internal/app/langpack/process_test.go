@@ -748,8 +748,8 @@ func TestFillWebClientURL(t *testing.T) {
 		site, web, want string
 	}{
 		{"", "", "https://web.telegram.org/|web.telegram.org|getdesktop.telegram.org|https://telegram.org/#faq"},
-		{"https://operagram.nightwolf.shop", "", "https://operagram.nightwolf.shop/|owpengram.org|owpengram.org|https://operagram.nightwolf.shop/#faq"},
-		{"https://operagram.nightwolf.shop", "https://operaweb.nightwolf.shop/", "https://operaweb.nightwolf.shop/|web.owpengram.org|owpengram.org|https://operagram.nightwolf.shop/#faq"},
+		{"https://operagram.nightwolf.shop", "", "https://operagram.nightwolf.shop/|operagram.nightwolf.shop|operagram.nightwolf.shop|https://operagram.nightwolf.shop/#faq"},
+		{"https://operagram.nightwolf.shop", "https://operaweb.nightwolf.shop/", "https://operaweb.nightwolf.shop/|operaweb.nightwolf.shop|operagram.nightwolf.shop|https://operagram.nightwolf.shop/#faq"},
 		{"", "https://chat.example:8443", "https://chat.example:8443/|chat.example:8443|getdesktop.telegram.org|https://telegram.org/#faq"},
 		{"", "not a url", "https://web.telegram.org/|web.telegram.org|getdesktop.telegram.org|https://telegram.org/#faq"},
 	} {

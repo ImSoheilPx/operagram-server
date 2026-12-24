@@ -7080,7 +7080,7 @@
 "P2PNobody" = "Ei kukaan";
 "P2PNobodyPlus" = "Ei kukaan (+%1$d)";
 "Page1Message" = "Maailman **nopein** pikaviestisovellus.\nSe on **ilmainen** ja **turvallinen**.";
-"Page1Title" = "OwpenGram";
+"Page1Title" = "OperaGram";
 "Page2Message" = "**⟦name⟧** toimittaa viestit perille\nnopeammin kuin mikään muu sovellus.";
 "Page2Title" = "Nopea";
 "Page3Message" = "**⟦name⟧** tarjoaa ilmaisen rajattoman\npilvitallennustilan keskusteluille ja medialle.";

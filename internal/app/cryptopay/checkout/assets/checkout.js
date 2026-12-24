@@ -3,7 +3,7 @@
 // through the removed server wallet. The buyer picks a way to pay (or goes
 // straight to the only one) and pays on that provider's hosted page. The
 // token in the URL is the only key; once the Stars are credited the page
-// hands the app {"type":"owpengram_crypto","checkout":<token>} as the
+// hands the app {"type":"operagram_crypto","checkout":<token>} as the
 // payment credentials (payment_form_submit), and payments.sendPaymentForm
 // checks them.
 (function () {
@@ -53,7 +53,7 @@
     submitted = true;
     var data = {
       title: 'Payment',
-      credentials: { type: 'owpengram_crypto', checkout: token }
+      credentials: { type: 'operagram_crypto', checkout: token }
     };
     try {
       if (window.TelegramWebviewProxy && window.TelegramWebviewProxy.postEvent) {

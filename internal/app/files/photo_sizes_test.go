@@ -77,8 +77,12 @@ func TestCreatePhotoFromUploadServesEveryAdvertisedSize(t *testing.T) {
 		if err != nil || !found {
 			t.Fatalf("advertised size %q: found=%v err=%v", size.Type, found, err)
 		}
-		if !bytes.Equal(chunk.Bytes, data) || size.Size != len(data) {
-			t.Fatalf("advertised size %q: %d bytes (metadata %d), want the %d uploaded bytes", size.Type, len(chunk.Bytes), size.Size, len(data))
+		decoded, _, decodeErr := image.DecodeConfig(bytes.NewReader(chunk.Bytes))
+		if decodeErr != nil || decoded.Width != size.W || decoded.Height != size.H || size.Size != len(chunk.Bytes) {
+			t.Fatalf("advertised size %q: decoded=%+v err=%v bytes=%d metadata=%+v", size.Type, decoded, decodeErr, len(chunk.Bytes), size)
+		}
+		if size.Type == "y" && !bytes.Equal(chunk.Bytes, data) {
+			t.Fatal("original size changed the uploaded bytes")
 		}
 	}
 	if !types["y"] {
@@ -120,8 +124,16 @@ func TestGetFileFallsBackToNearestMessagePhotoSize(t *testing.T) {
 			LocationKey: fmt.Sprintf("photo:%d:%s", photoID, want),
 			Limit:       1 << 20,
 		})
-		if err != nil || !found || !bytes.Equal(chunk.Bytes, data) {
-			t.Fatalf("photo size %q: found=%v err=%v bytes=%d, want fallback to a stored size", want, found, err, len(chunk.Bytes))
+		if err != nil || !found {
+			t.Fatalf("photo size %q: found=%v err=%v", want, found, err)
+		}
+		decoded, _, decodeErr := image.DecodeConfig(bytes.NewReader(chunk.Bytes))
+		width, height := 1280, 960
+		if want == "s" {
+			width, height = 320, 240
+		}
+		if decodeErr != nil || decoded.Width != width || decoded.Height != height {
+			t.Fatalf("fallback size %q: decoded=%+v err=%v, want %dx%d", want, decoded, decodeErr, width, height)
 		}
 	}
 	for _, key := range []string{

@@ -29,6 +29,10 @@ func accountEmailFrom(t *testing.T, raw []byte) (string, bool) {
 		t.Fatal(err)
 	}
 	encoded, ok := values[AccountEmailKey]
+	webEncoded, webOK := values[webAccountEmailKey]
+	if ok != webOK || string(encoded) != string(webEncoded) {
+		t.Fatal("native and web email keys must carry the same account-scoped value")
+	}
 	if !ok {
 		return "", false
 	}

@@ -550,7 +550,7 @@ func mdParseLink(s string, i int, tail bool) ([]mdToken, int, bool) {
 	return []mdToken{{kind: mdTokLink, text: rawURL, label: label}}, next, true
 }
 
-var mdSafeSchemes = map[string]bool{"http": true, "https": true, "tg": true, "owpg": true, "mailto": true}
+var mdSafeSchemes = map[string]bool{"http": true, "https": true, "tg": true, "oprag": true, "mailto": true}
 
 func mdSafeURL(raw string) bool {
 	if len(raw) > 2048 || strings.ContainsAny(raw, " \t\n<>\"") {

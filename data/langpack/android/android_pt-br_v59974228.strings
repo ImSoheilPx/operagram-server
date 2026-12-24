@@ -7124,10 +7124,10 @@
 "P2PNobody" = "Ninguém";
 "P2PNobodyPlus" = "Ninguém (+%1$d)";
 "Page1Message" = "Seu mensageiro. Seu servidor.\n**Suas regras.**";
-"Page1Title" = "OwpenGram";
-"Page2Message" = "O **OwpenGram** é rápido e leve,\nbaseado em um protocolo testado.";
+"Page1Title" = "OperaGram";
+"Page2Message" = "O **OperaGram** é rápido e leve,\nbaseado em um protocolo testado.";
 "Page2Title" = "Rápido";
-"Page3Message" = "O **OwpenGram** é gratuito e aberto:\no código de apps e servidor está no GitHub.";
+"Page3Message" = "O **OperaGram** é gratuito e aberto:\no código de apps e servidor está no GitHub.";
 "Page3Title" = "Aberto";
 "Page4Message" = "Suas conversas ficam no servidor escolhido:\no seu ou um de confiança.";
 "Page4Title" = "Privado";

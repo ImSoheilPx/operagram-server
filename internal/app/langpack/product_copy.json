@@ -1,5 +1,5 @@
 {
-  "_doc": "OwpenGram's own text for Telegram's descriptive strings (welcome, intro slides, about box, invites, help, download/QR hints), product_copy.go. pack -> key -> language -> value; a value is a string (every plural form) or an object of plural forms covering every form upstream has; '*' is every language without its own entry. Applied LAST at fetch time (after the brand rules): literal 'OwpenGram' = the app, literal 'Telegram' = the network it works with, ⟦name⟧ = this server, ⟦site⟧/⟦sitehost⟧ = its website, ⟦site:web⟧/⟦sitehost:web⟧ = its web client. Client placeholders (%1$s, %@, {url}) must stay as upstream has them. Other languages keep Telegram's translation except where it still names Telegram while meaning the app (zh 电报). Edit, then run `langpackfetch process data/langpack-upstream data/langpack`.",
+  "_doc": "OperaGram's own text for Telegram's descriptive strings (welcome, intro slides, about box, invites, help, download/QR hints), product_copy.go. pack -> key -> language -> value; a value is a string (every plural form) or an object of plural forms covering every form upstream has; '*' is every language without its own entry. Applied LAST at fetch time (after the brand rules): literal 'OperaGram' = the app, literal 'Telegram' = the network it works with, ⟦name⟧ = this server, ⟦site⟧/⟦sitehost⟧ = its website, ⟦site:web⟧/⟦sitehost:web⟧ = its web client. Client placeholders (%1$s, %@, {url}) must stay as upstream has them. Other languages keep Telegram's translation except where it still names Telegram while meaning the app (zh 电报). Edit, then run `langpackfetch process data/langpack-upstream data/langpack`.",
   "tdesktop": {
     "lng_intro_about": {
       "en": "Your messenger. Your server. Your rules.\nOpen source, free and Telegram-compatible.",
@@ -22,7 +22,7 @@
   },
   "android": {
     "Page1Title": {
-      "*": "OwpenGram"
+      "*": "OperaGram"
     },
     "Page1Message": {
       "en": "Your messenger. Your server.\n**Your rules.**",
@@ -41,12 +41,12 @@
       "ar": "سريع"
     },
     "Page2Message": {
-      "en": "**OwpenGram** is quick and light,\nbuilt on a proven protocol.",
-      "uk": "**OwpenGram** швидкий і легкий,\nпобудований на перевіреному протоколі.",
-      "ru": "**OwpenGram** быстрый и лёгкий,\nпостроен на проверенном протоколе.",
-      "es": "**OwpenGram** es rápido y ligero,\ncon un protocolo probado.",
-      "pt-br": "O **OwpenGram** é rápido e leve,\nbaseado em um protocolo testado.",
-      "ar": "**OwpenGram** سريع وخفيف،\nومبني على بروتوكول مُجرَّب."
+      "en": "**OperaGram** is quick and light,\nbuilt on a proven protocol.",
+      "uk": "**OperaGram** швидкий і легкий,\nпобудований на перевіреному протоколі.",
+      "ru": "**OperaGram** быстрый и лёгкий,\nпостроен на проверенном протоколе.",
+      "es": "**OperaGram** es rápido y ligero,\ncon un protocolo probado.",
+      "pt-br": "O **OperaGram** é rápido e leve,\nbaseado em um protocolo testado.",
+      "ar": "**OperaGram** سريع وخفيف،\nومبني على بروتوكول مُجرَّب."
     },
     "Page3Title": {
       "en": "Open",
@@ -57,12 +57,12 @@
       "ar": "مفتوح"
     },
     "Page3Message": {
-      "en": "**OwpenGram** is free and open:\napp and server code are on GitHub.",
-      "uk": "**OwpenGram** безплатний і відкритий:\nкод застосунків і сервера на GitHub.",
-      "ru": "**OwpenGram** бесплатный и открытый:\nкод приложений и сервера на GitHub.",
-      "es": "**OwpenGram** es gratuito y abierto:\nel código de apps y servidor está en GitHub.",
-      "pt-br": "O **OwpenGram** é gratuito e aberto:\no código de apps e servidor está no GitHub.",
-      "ar": "**OwpenGram** مجاني ومفتوح المصدر:\nشيفرة التطبيقات والخادم على GitHub."
+      "en": "**OperaGram** is free and open:\napp and server code are on GitHub.",
+      "uk": "**OperaGram** безплатний і відкритий:\nкод застосунків і сервера на GitHub.",
+      "ru": "**OperaGram** бесплатный и открытый:\nкод приложений и сервера на GitHub.",
+      "es": "**OperaGram** es gratuito y abierto:\nel código de apps y servidor está en GitHub.",
+      "pt-br": "O **OperaGram** é gratuito e aberto:\no código de apps e servidor está no GitHub.",
+      "ar": "**OperaGram** مجاني ومفتوح المصدر:\nشيفرة التطبيقات والخادم على GitHub."
     },
     "Page4Title": {
       "en": "Private",
@@ -129,12 +129,12 @@
       }
     },
     "AuthAnotherClientInfo1": {
-      "en": "Download OwpenGram for your computer from *⟦sitehost⟧*.",
-      "uk": "Завантажте OwpenGram на компʼютер з *⟦sitehost⟧*."
+      "en": "Download OperaGram for your computer from *⟦sitehost⟧*.",
+      "uk": "Завантажте OperaGram на компʼютер з *⟦sitehost⟧*."
     },
     "AuthAnotherClientInfo5": {
-      "en": "Open *OwpenGram* on your computer or *⟦sitehost:web⟧* to get a QR code.",
-      "uk": "Відкрийте *OwpenGram* на компʼютері або *⟦sitehost:web⟧*, щоб отримати QR-код."
+      "en": "Open *OperaGram* on your computer or *⟦sitehost:web⟧* to get a QR code.",
+      "uk": "Відкрийте *OperaGram* на компʼютері або *⟦sitehost:web⟧*, щоб отримати QR-код."
     },
     "AuthAnotherClientDownloadClientUrl": {
       "*": "⟦site⟧/#download"
@@ -177,7 +177,7 @@
   },
   "ios": {
     "Tour.Title1": {
-      "*": "OwpenGram"
+      "*": "OperaGram"
     },
     "Tour.Text1": {
       "en": "Your messenger. Your server.\n**Your rules.**",
@@ -196,12 +196,12 @@
       "ar": "سريع"
     },
     "Tour.Text2": {
-      "en": "**OwpenGram** is quick and light,\nbuilt on a proven protocol.",
-      "uk": "**OwpenGram** швидкий і легкий,\nпобудований на перевіреному протоколі.",
-      "ru": "**OwpenGram** быстрый и лёгкий,\nпостроен на проверенном протоколе.",
-      "es": "**OwpenGram** es rápido y ligero,\ncon un protocolo probado.",
-      "pt-br": "O **OwpenGram** é rápido e leve,\nbaseado em um protocolo testado.",
-      "ar": "**OwpenGram** سريع وخفيف،\nومبني على بروتوكول مُجرَّب."
+      "en": "**OperaGram** is quick and light,\nbuilt on a proven protocol.",
+      "uk": "**OperaGram** швидкий і легкий,\nпобудований на перевіреному протоколі.",
+      "ru": "**OperaGram** быстрый и лёгкий,\nпостроен на проверенном протоколе.",
+      "es": "**OperaGram** es rápido y ligero,\ncon un protocolo probado.",
+      "pt-br": "O **OperaGram** é rápido e leve,\nbaseado em um protocolo testado.",
+      "ar": "**OperaGram** سريع وخفيف،\nومبني على بروتوكول مُجرَّب."
     },
     "Tour.Title3": {
       "en": "Your Server",
@@ -260,12 +260,12 @@
       "ar": "مفتوح"
     },
     "Tour.Text6": {
-      "en": "**OwpenGram** is free and open:\napp and server code are on GitHub.",
-      "uk": "**OwpenGram** безплатний і відкритий:\nкод застосунків і сервера на GitHub.",
-      "ru": "**OwpenGram** бесплатный и открытый:\nкод приложений и сервера на GitHub.",
-      "es": "**OwpenGram** es gratuito y abierto:\nel código de apps y servidor está en GitHub.",
-      "pt-br": "O **OwpenGram** é gratuito e aberto:\no código de apps e servidor está no GitHub.",
-      "ar": "**OwpenGram** مجاني ومفتوح المصدر:\nشيفرة التطبيقات والخادم على GitHub."
+      "en": "**OperaGram** is free and open:\napp and server code are on GitHub.",
+      "uk": "**OperaGram** безплатний і відкритий:\nкод застосунків і сервера на GitHub.",
+      "ru": "**OperaGram** бесплатный и открытый:\nкод приложений и сервера на GitHub.",
+      "es": "**OperaGram** es gratuito y abierto:\nel código de apps y servidor está en GitHub.",
+      "pt-br": "O **OperaGram** é gratuito e aberto:\no código de apps e servidor está no GitHub.",
+      "ar": "**OperaGram** مجاني ومفتوح المصدر:\nشيفرة التطبيقات والخادم على GitHub."
     },
     "InviteText.URL": {
       "*": "⟦site⟧/#download"
@@ -299,12 +299,12 @@
       }
     },
     "AuthSessions.AddDeviceIntro.Text1": {
-      "en": "Download OwpenGram for your computer from [⟦sitehost⟧]()",
-      "uk": "Завантажте OwpenGram на компʼютер з [⟦sitehost⟧]()"
+      "en": "Download OperaGram for your computer from [⟦sitehost⟧]()",
+      "uk": "Завантажте OperaGram на компʼютер з [⟦sitehost⟧]()"
     },
     "AuthSessions.AddDevice.ScanInstallInfo": {
-      "en": "Open [OwpenGram](desktop) on your computer or [⟦sitehost:web⟧](web) to get the QR code",
-      "uk": "Щоб отримати QR-код, відкрийте\n[OwpenGram](desktop) на компʼютері або [⟦sitehost:web⟧](web)"
+      "en": "Open [OperaGram](desktop) on your computer or [⟦sitehost:web⟧](web) to get the QR code",
+      "uk": "Щоб отримати QR-код, відкрийте\n[OperaGram](desktop) на компʼютері або [⟦sitehost:web⟧](web)"
     },
     "Settings.FAQ_URL": {
       "*": "⟦site⟧/#faq"
@@ -322,20 +322,20 @@
   },
   "webk": {
     "Message.Unsupported.Desktop": {
-      "en": "__This message is not supported in the web app yet. Open it in the OwpenGram app: [⟦sitehost⟧](⟦site⟧/#download)__",
-      "uk": "__Це повідомлення поки не підтримується у вебверсії. Відкрийте його в застосунку OwpenGram: [⟦sitehost⟧](⟦site⟧/#download)__"
+      "en": "__This message is not supported in the web app yet. Open it in the OperaGram app: [⟦sitehost⟧](⟦site⟧/#download)__",
+      "uk": "__Це повідомлення поки не підтримується у вебверсії. Відкрийте його в застосунку OperaGram: [⟦sitehost⟧](⟦site⟧/#download)__"
     },
     "Message.Unsupported.Mobile": {
-      "en": "__This message is not supported in the web app yet. Open it in the OwpenGram app: [⟦sitehost⟧](⟦site⟧/#download)__",
-      "uk": "__Це повідомлення поки не підтримується у вебверсії. Відкрийте його в застосунку OwpenGram: [⟦sitehost⟧](⟦site⟧/#download)__"
+      "en": "__This message is not supported in the web app yet. Open it in the OperaGram app: [⟦sitehost⟧](⟦site⟧/#download)__",
+      "uk": "__Це повідомлення поки не підтримується у вебверсії. Відкрийте його в застосунку OperaGram: [⟦sitehost⟧](⟦site⟧/#download)__"
     },
     "Deactivated.Version.Title": {
-      "en": "OwpenGram Web has updated...",
-      "uk": "OwpenGram Web оновився..."
+      "en": "OperaGram Web has updated...",
+      "uk": "OperaGram Web оновився..."
     },
     "Deactivated.Version.Subtitle": {
-      "en": "Another tab is running a newer version of OwpenGram Web.\nClick anywhere to reload this tab.",
-      "uk": "На іншій вкладці працює новіша версія OwpenGram Web.\nНатисніть будь-де, щоб перезавантажити цю вкладку."
+      "en": "Another tab is running a newer version of OperaGram Web.\nClick anywhere to reload this tab.",
+      "uk": "На іншій вкладці працює новіша версія OperaGram Web.\nНатисніть будь-де, щоб перезавантажити цю вкладку."
     }
   }
 }

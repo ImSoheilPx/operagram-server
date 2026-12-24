@@ -1172,11 +1172,11 @@
 "August" = "Серпень";
 "AuthAnotherClient" = "Відскануйте QR-код";
 "AuthAnotherClientDownloadClientUrl" = "⟦site⟧/#download";
-"AuthAnotherClientInfo1" = "Завантажте OwpenGram на компʼютер з *⟦sitehost⟧*.";
+"AuthAnotherClientInfo1" = "Завантажте OperaGram на компʼютер з *⟦sitehost⟧*.";
 "AuthAnotherClientInfo2" = "Запустіть ⟦name⟧ Desktop, щоб отримати QR-код.";
 "AuthAnotherClientInfo3" = "Відскануйте QR-код, щоб підʼєднати свій акаунт.";
 "AuthAnotherClientInfo4" = "Увійдіть у *⟦name⟧\u00a0Desktop* або *⟦name⟧\u00a0Web*, відсканувавши QR-код.";
-"AuthAnotherClientInfo5" = "Відкрийте *OwpenGram* на компʼютері або *⟦sitehost:web⟧*, щоб отримати QR-код.";
+"AuthAnotherClientInfo5" = "Відкрийте *OperaGram* на компʼютері або *⟦sitehost:web⟧*, щоб отримати QR-код.";
 "AuthAnotherClientNotFound" = "Токен авторизації не знайдено";
 "AuthAnotherClientOk" = "Авторизація успішна";
 "AuthAnotherClientScan" = "Сканувати QR-код";
@@ -8044,10 +8044,10 @@
 "P2PNobody" = "Ніхто";
 "P2PNobodyPlus" = "Ні з ким (-%1$d)";
 "Page1Message" = "Ваш месенджер. Ваш сервер.\n**Ваші правила.**";
-"Page1Title" = "OwpenGram";
-"Page2Message" = "**OwpenGram** швидкий і легкий,\nпобудований на перевіреному протоколі.";
+"Page1Title" = "OperaGram";
+"Page2Message" = "**OperaGram** швидкий і легкий,\nпобудований на перевіреному протоколі.";
 "Page2Title" = "Швидкий";
-"Page3Message" = "**OwpenGram** безплатний і відкритий:\nкод застосунків і сервера на GitHub.";
+"Page3Message" = "**OperaGram** безплатний і відкритий:\nкод застосунків і сервера на GitHub.";
 "Page3Title" = "Відкритий";
 "Page4Message" = "Чати зберігаються на обраному вами\nсервері: своєму чи тому, якому довіряєте.";
 "Page4Title" = "Приватний";

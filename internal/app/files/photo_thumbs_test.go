@@ -27,15 +27,18 @@ func TestCreatePhotoFromBytesRendersRealMessageThumbnail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreatePhotoFromBytes: %v", err)
 	}
-	if len(photo.Sizes) != 2 {
-		t.Fatalf("photo sizes = %+v, want m and x", photo.Sizes)
+	if len(photo.Sizes) != 3 {
+		t.Fatalf("photo sizes = %+v, want m, x, and y", photo.Sizes)
 	}
 	byType := map[string]domain.PhotoSize{}
 	for _, size := range photo.Sizes {
 		byType[size.Type] = size
 	}
+	if size := byType["x"]; size.W != 800 || size.H != 600 {
+		t.Fatalf("x preview = %+v, want 800x600", size)
+	}
 	mSize, okM := byType["m"]
-	xSize, okX := byType["x"]
+	xSize, okX := byType["y"]
 	if !okM || !okX || mSize.W != 320 || mSize.H != 240 || xSize.W != 1000 || xSize.H != 750 {
 		t.Fatalf("advertised sizes = %+v, want m 320x240 and x 1000x750", photo.Sizes)
 	}
@@ -62,7 +65,7 @@ func TestCreatePhotoFromBytesRendersRealMessageThumbnail(t *testing.T) {
 		t.Fatalf("m rendition size=%d not much smaller than original=%d", len(mBytes), len(data))
 	}
 
-	xBlob, found, err := media.GetFileBlob(ctx, fmt.Sprintf("photo:%d:x", photo.ID))
+	xBlob, found, err := media.GetFileBlob(ctx, fmt.Sprintf("photo:%d:y", photo.ID))
 	if err != nil || !found {
 		t.Fatalf("x blob found=%v err=%v", found, err)
 	}
@@ -180,7 +183,7 @@ func TestCreatePhotoFromBytesRendersTransparentPNGThumbnail(t *testing.T) {
 	if _, _, _, a := mImg.At(160, 53).RGBA(); a == 0 || a == 0xffff {
 		t.Fatalf("center alpha = %d, want semi-transparent", a>>8)
 	}
-	xBlob, found, err := media.GetFileBlob(ctx, fmt.Sprintf("photo:%d:x", photo.ID))
+	xBlob, found, err := media.GetFileBlob(ctx, fmt.Sprintf("photo:%d:y", photo.ID))
 	if err != nil || !found {
 		t.Fatalf("x blob found=%v err=%v", found, err)
 	}

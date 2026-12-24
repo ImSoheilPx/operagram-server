@@ -144,6 +144,9 @@ func WithAccountFreezeProvider(provider AccountFreezeProvider) Option {
 // phone number (the web client's own-profile email row).
 const AccountEmailKey = "operagram_login_email"
 
+// webAccountEmailKey preserves the deployed web client's wire contract.
+const webAccountEmailKey = "owpengram_login_email"
+
 // legacyAccountEmailKey is what the server used to send. Android, desktop and
 // iOS builds up to O11 show that value in place of the account's own phone
 // number; the owner wants the number shown, so it is never sent again (and is
@@ -406,7 +409,7 @@ func (s *Service) accountAppConfig(ctx context.Context, userID int64, base domai
 		return domain.AppConfig{}, fmt.Errorf("decode base app config: %w", err)
 	}
 	changed := false
-	for _, key := range []string{"freeze_since_date", "freeze_until_date", "freeze_appeal_url", AccountEmailKey, legacyAccountEmailKey} {
+	for _, key := range []string{"freeze_since_date", "freeze_until_date", "freeze_appeal_url", AccountEmailKey, webAccountEmailKey, legacyAccountEmailKey} {
 		if _, exists := values[key]; exists {
 			delete(values, key)
 			changed = true
@@ -435,6 +438,7 @@ func (s *Service) accountAppConfig(ctx context.Context, userID int64, base domai
 			if user, found, err := s.accountUsers.ByID(ctx, userID); err == nil && found && user.SignupEmail != "" {
 				email, _ := json.Marshal(user.SignupEmail)
 				values[AccountEmailKey] = email
+				values[webAccountEmailKey] = email
 				changed = true
 			}
 		}

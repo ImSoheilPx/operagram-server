@@ -1520,8 +1520,8 @@
 "Deactivated.OtherClient.Title" = "Застосунок неактивний...";
 "Deactivated.Subtitle" = "⟦name⟧ може працювати лише на одній вкладці браузера.\nПерезавантажте сторінку, щоб продовжити тут.";
 "Deactivated.Title" = "⟦name⟧ працює на іншій вкладці";
-"Deactivated.Version.Subtitle" = "На іншій вкладці працює новіша версія OwpenGram Web.\nНатисніть будь-де, щоб перезавантажити цю вкладку.";
-"Deactivated.Version.Title" = "OwpenGram Web оновився...";
+"Deactivated.Version.Subtitle" = "На іншій вкладці працює новіша версія OperaGram Web.\nНатисніть будь-де, щоб перезавантажити цю вкладку.";
+"Deactivated.Version.Title" = "OperaGram Web оновився...";
 "Decline" = "Відхилити";
 "Delete" = "Видалити";
 "DeleteAdditionalActions" = "Додаткові дії";
@@ -2607,8 +2607,8 @@
 "Message.Context.Selection.SendNow" = "Надіслати вибране зараз";
 "Message.Context.Unpin" = "Відкріпити";
 "Message.ReplyActionButtonShowReceipt" = "Показати чек";
-"Message.Unsupported.Desktop" = "__Це повідомлення поки не підтримується у вебверсії. Відкрийте його в застосунку OwpenGram: [⟦sitehost⟧](⟦site⟧/#download)__";
-"Message.Unsupported.Mobile" = "__Це повідомлення поки не підтримується у вебверсії. Відкрийте його в застосунку OwpenGram: [⟦sitehost⟧](⟦site⟧/#download)__";
+"Message.Unsupported.Desktop" = "__Це повідомлення поки не підтримується у вебверсії. Відкрийте його в застосунку OperaGram: [⟦sitehost⟧](⟦site⟧/#download)__";
+"Message.Unsupported.Mobile" = "__Це повідомлення поки не підтримується у вебверсії. Відкрийте його в застосунку OperaGram: [⟦sitehost⟧](⟦site⟧/#download)__";
 "MessageContainsEmojiPack" = "Це повідомлення містить емоджі з набору %s.";
 "MessageContainsEmojiPacks#one" = "Це повідомлення містить емоджі з **%d набору**.";
 "MessageContainsEmojiPacks#few" = "Це повідомлення містить емоджі з **%d наборів**.";

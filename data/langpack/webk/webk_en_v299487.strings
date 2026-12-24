@@ -1349,8 +1349,8 @@
 "Deactivated.OtherClient.Title" = "App is inactive...";
 "Deactivated.Subtitle" = "⟦name⟧ supports only one active tab with the app.\nClick anywhere to continue using this tab.";
 "Deactivated.Title" = "Too many tabs...";
-"Deactivated.Version.Subtitle" = "Another tab is running a newer version of OwpenGram Web.\nClick anywhere to reload this tab.";
-"Deactivated.Version.Title" = "OwpenGram Web has updated...";
+"Deactivated.Version.Subtitle" = "Another tab is running a newer version of OperaGram Web.\nClick anywhere to reload this tab.";
+"Deactivated.Version.Title" = "OperaGram Web has updated...";
 "Decline" = "Decline";
 "Delete" = "Delete";
 "DeleteAdditionalActions" = "Additional actions";
@@ -2309,8 +2309,8 @@
 "Message.Context.Selection.SendNow" = "Send selected now";
 "Message.Context.Unpin" = "Unpin";
 "Message.ReplyActionButtonShowReceipt" = "Show Receipt";
-"Message.Unsupported.Desktop" = "__This message is not supported in the web app yet. Open it in the OwpenGram app: [⟦sitehost⟧](⟦site⟧/#download)__";
-"Message.Unsupported.Mobile" = "__This message is not supported in the web app yet. Open it in the OwpenGram app: [⟦sitehost⟧](⟦site⟧/#download)__";
+"Message.Unsupported.Desktop" = "__This message is not supported in the web app yet. Open it in the OperaGram app: [⟦sitehost⟧](⟦site⟧/#download)__";
+"Message.Unsupported.Mobile" = "__This message is not supported in the web app yet. Open it in the OperaGram app: [⟦sitehost⟧](⟦site⟧/#download)__";
 "MessageContainsEmojiPack" = "This message contains emoji from %s pack.";
 "MessageContainsEmojiPacks#other" = "This message contains emoji from **%d Packs**.";
 "MessageContainsReactionPack" = "This reaction is an emoji from %s pack.";

@@ -8639,10 +8639,10 @@
 "P2PNobody" = "لا أحد";
 "P2PNobodyPlus" = "لا أحد (+\u2068%1$d\u2069)";
 "Page1Message" = "تطبيق مراسلتك. خادمك.\n**قواعدك.**";
-"Page1Title" = "OwpenGram";
-"Page2Message" = "**OwpenGram** سريع وخفيف،\nومبني على بروتوكول مُجرَّب.";
+"Page1Title" = "OperaGram";
+"Page2Message" = "**OperaGram** سريع وخفيف،\nومبني على بروتوكول مُجرَّب.";
 "Page2Title" = "سريع";
-"Page3Message" = "**OwpenGram** مجاني ومفتوح المصدر:\nشيفرة التطبيقات والخادم على GitHub.";
+"Page3Message" = "**OperaGram** مجاني ومفتوح المصدر:\nشيفرة التطبيقات والخادم على GitHub.";
 "Page3Title" = "مفتوح";
 "Page4Message" = "تُحفظ محادثاتك على الخادم الذي تختاره:\nخادمك أو خادم تثق به.";
 "Page4Title" = "خاص";

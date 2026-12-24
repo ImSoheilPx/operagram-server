@@ -57,7 +57,7 @@ func TestAIProviderRebuildsEntityOffsetsFromTheTranslation(t *testing.T) {
 		Text: text,
 		Entities: []domain.MessageEntity{
 			{Type: domain.MessageEntityBold, Offset: 3, Length: 8},
-			{Type: domain.MessageEntityURL, Offset: 25, Length: 21},
+			{Type: domain.MessageEntityURL, Offset: 25, Length: len("https://operagram.nightwolf.shop")},
 		},
 	}}, "uk", "")
 	if err != nil {

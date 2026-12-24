@@ -30,7 +30,8 @@ systemctl stop operagram.service 2>/dev/null || true
 install -m 755 "$tmp/$stage/operagram-ctl" "$root/operagram-ctl"
 install -m 755 "$tmp/$stage/bin/operagram-server" "$root/bin/operagram-server"
 install -m 755 "$tmp/$stage/bin/operagram-admin-panel" "$root/bin/operagram-admin-panel"
-cp -an "$tmp/$stage/data/." "$root/data/"
+# Refresh packaged catalogs; files outside the archive remain in place.
+cp -a "$tmp/$stage/data/." "$root/data/"
 cp "$tmp/$stage/.env.example" "$root/.env.example"
 if [[ ! -f "$root/.env" ]]; then
     install -m 600 /etc/operagram/operagram.env "$root/.env"

@@ -234,7 +234,7 @@ func TestHandlerServesStickerSetLandingPage(t *testing.T) {
 	for _, want := range []string{
 		"Fresh Pack",
 		"https://operagram.nightwolf.shop/addstickers/fresh_pack",
-		"oprag://operagram.org/addstickers/fresh_pack",
+		"oprag://operagram.nightwolf.shop/addstickers/fresh_pack",
 		"Open in OperaGram to add this set.",
 	} {
 		if !strings.Contains(body, want) {

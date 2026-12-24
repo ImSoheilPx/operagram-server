@@ -185,8 +185,8 @@ func TestSeedServesProductCopy(t *testing.T) {
 		{"android", "uk", "Page6Title", "Усе в одному"},
 		{"android", "en", "Page5Message", "Run your own server, join a public one\nor use your Telegram account."},
 		{"android", "en", "InviteText2", "Hi! Let's chat on OperaGram: it's free and open source. Get it here: %1$s"},
-		{"android", "en", "AuthAnotherClientInfo5", "Open *OperaGram* on your computer or *web.operagram.org* to get a QR code."},
-		{"android", "uk", "AuthAnotherClientInfo1", "Завантажте OperaGram на компʼютер з *operagram.org*."},
+		{"android", "en", "AuthAnotherClientInfo5", "Open *OperaGram* on your computer or *operaweb.nightwolf.shop* to get a QR code."},
+		{"android", "uk", "AuthAnotherClientInfo1", "Завантажте OperaGram на компʼютер з *operagram.nightwolf.shop*."},
 		{"android", "es", "AuthAnotherClientDownloadClientUrl", "https://operagram.nightwolf.shop/#download"},
 		{"android", "fr", "AuthAnotherWebClientUrl", "https://operaweb.nightwolf.shop/"},
 		{"ios", "uk", "Tour.Title5", "Усе в одному"},
@@ -196,8 +196,8 @@ func TestSeedServesProductCopy(t *testing.T) {
 		{"ios", "es", "Tour.Text3", "Crea tu propio servidor, únete a uno público\no usa tu cuenta de Telegram."},
 		{"webk", "uk", "Deactivated.Version.Title", "OperaGram Web оновився..."},
 		{"ios", "en", "InviteText.URL", "https://operagram.nightwolf.shop/#download"},
-		{"ios", "en", "AuthSessions.AddDevice.ScanInstallInfo", "Open [OperaGram](desktop) on your computer or [web.operagram.org](web) to get the QR code"},
-		{"webk", "en", "Message.Unsupported.Mobile", "__This message is not supported in the web app yet. Open it in the OperaGram app: [operagram.org](https://operagram.nightwolf.shop/#download)__"},
+		{"ios", "en", "AuthSessions.AddDevice.ScanInstallInfo", "Open [OperaGram](desktop) on your computer or [operaweb.nightwolf.shop](web) to get the QR code"},
+		{"webk", "en", "Message.Unsupported.Mobile", "__This message is not supported in the web app yet. Open it in the OperaGram app: [operagram.nightwolf.shop](https://operagram.nightwolf.shop/#download)__"},
 		{"android", "zh-hans", "AllowBackgroundActivityInfo", "这将会提高收到的通知和OperaGram呼叫的可靠性"},
 	} {
 		pack, err := svc.GetStrings(ctx, tc.pack, tc.lang, []string{tc.key})

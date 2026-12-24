@@ -1,6 +1,6 @@
 // Checkout hand-off (internal/app/cryptopay/checkout). The apps need payment
 // credentials before their Pay button: this page hands them
-// {"type":"owpengram_crypto","checkout":<token>,"method":<method>}. With one
+// {"type":"operagram_crypto","checkout":<token>,"method":<method>}. With one
 // way to pay it does so at once (showing the purchase); with several the buyer
 // picks one first ("Choose how to pay"). The payment itself happens after
 // Pay, on the chosen provider's page, which the apps open as the payment's
@@ -19,7 +19,7 @@
   function handOff(method, title) {
     var data = {
       title: title || 'Payment',
-      credentials: { type: 'owpengram_crypto', checkout: token, method: method }
+      credentials: { type: 'operagram_crypto', checkout: token, method: method }
     };
     var sent = false;
     // Telegram Desktop, Android and iOS listen on TelegramWebviewProxy; the

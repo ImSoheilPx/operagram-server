@@ -14,13 +14,13 @@ func TestInviteDownloadURL(t *testing.T) {
 	for _, tc := range []struct {
 		site, download, want string
 	}{
-		{"", "", "https://operagram.nightwolf.shop/#download"},
+		{"", "", "https://github.com/ImSoheilPx/operagram-android-client/releases"},
 		{"", "https://operagram.nightwolf.shop", "https://operagram.nightwolf.shop/#download"},
 		{"https://operagram.nightwolf.shop", "https://other.example", "https://operagram.nightwolf.shop/#download"},
 		{"https://acme.example/", "", "https://acme.example/#download"},
 		{"", "https://acme.example/get", "https://acme.example/get"},
 		{"", "https://acme.example/#apps", "https://acme.example/#apps"},
-		{"not a url", "ftp://x", "https://operagram.nightwolf.shop/#download"},
+		{"not a url", "ftp://x", "https://github.com/ImSoheilPx/operagram-android-client/releases"},
 	} {
 		if got := inviteDownloadURL(tc.site, tc.download); got != tc.want {
 			t.Errorf("inviteDownloadURL(%q, %q) = %q, want %q", tc.site, tc.download, got, tc.want)

@@ -24,8 +24,8 @@ func TestBundledSystemPackVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := p.Manifest
-	if m.Kind != KindSystem || m.PackID != "operagram-system" {
-		t.Fatalf("pack = %s (%s), want the operagram-system system pack", m.PackID, m.Kind)
+	if m.Kind != KindSystem || m.PackID != "owpengram-system" {
+		t.Fatalf("pack = %s (%s), want the owpengram-system system pack", m.PackID, m.Kind)
 	}
 	keys := map[string]bool{}
 	for _, s := range m.Sets {

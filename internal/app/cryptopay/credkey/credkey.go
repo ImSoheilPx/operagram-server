@@ -73,7 +73,7 @@ func Parse(s string) ([]byte, error) {
 // values so a wrong key is reported clearly. (The digest's label is the one
 // the stored values were written with.)
 func Check(key []byte) string {
-	sum := sha256.Sum256(append([]byte("operagram-cryptopay-wallet-key-check|"), key...))
+	sum := sha256.Sum256(append([]byte("owpengram-cryptopay-wallet-key-check|"), key...))
 	return hex.EncodeToString(sum[:8])
 }
 
@@ -88,7 +88,7 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-func secretAAD(label string) []byte { return []byte("operagram-cryptopay-secret|v1|" + label) }
+func secretAAD(label string) []byte { return []byte("owpengram-cryptopay-secret|v1|" + label) }
 
 // SealSecret encrypts a secret with AES-256-GCM. The label is bound as
 // additional data, so a sealed value cannot be swapped for another one.
