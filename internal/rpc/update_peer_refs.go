@@ -77,6 +77,7 @@ func (r *Router) enrichPreparedUpdateEvents(ctx context.Context, viewerUserID in
 		cache = newViewerPeerCache(r)
 	}
 	out := append([]domain.UpdateEvent(nil), events...)
+	out = r.unlockPaidMediaEvents(ctx, viewerUserID, out) // wave3-paidmedia
 	refs := make([]updateEventPeerRefs, len(out))
 	allUserIDs := make(map[int64]struct{})
 	allChannelIDs := make(map[int64]struct{})
@@ -92,6 +93,9 @@ func (r *Router) enrichPreparedUpdateEvents(ctx context.Context, viewerUserID in
 			addDomainPeerRef(peer, 0, userIDs, channelIDs)
 		}
 		collectMessagePeerRefs(out[i].Message, 0, userIDs, channelIDs)
+		if reply := out[i].BotAPIReplyTo; reply != nil {
+			collectMessagePeerRefs(*reply, 0, userIDs, channelIDs)
+		}
 		if message := out[i].EphemeralMessage; message != nil {
 			collectEphemeralMessagePeerRefs(*message, userIDs, channelIDs)
 			if message.BotAPIReply != nil {
@@ -100,6 +104,17 @@ func (r *Router) enrichPreparedUpdateEvents(ctx context.Context, viewerUserID in
 		}
 		if out[i].BotCallbackQuery != nil && out[i].BotCallbackQuery.UserID != 0 {
 			userIDs[out[i].BotCallbackQuery.UserID] = struct{}{}
+		}
+		if event := out[i].BotAPIEvent; event != nil {
+			eventUsers, eventPeers := event.PeerRefs()
+			for _, id := range eventUsers {
+				if id != 0 {
+					userIDs[id] = struct{}{}
+				}
+			}
+			for _, peer := range eventPeers {
+				addDomainPeerRef(peer, 0, userIDs, channelIDs)
+			}
 		}
 		collectDialogDraftPeerRefs(out[i].Draft, userIDs, channelIDs)
 		if strictUsers {
@@ -214,10 +229,16 @@ func (r *Router) enrichDraftMessageEvent(ctx context.Context, viewerUserID int64
 	if r.deps.Dialogs == nil || event.Peer.ID == 0 {
 		return event
 	}
+	style := r.aiChatStyleFor(ctx, viewerUserID, event.Peer, event.MaxID)
 	draft, found, err := r.deps.Dialogs.GetDraft(ctx, viewerUserID, event.Peer, event.MaxID)
 	if err != nil || !found {
+		if style != nil {
+			// No draft text, but the chat's AI style must survive the update.
+			event.Draft = &domain.DialogDraft{Peer: event.Peer, AIStyle: style}
+		}
 		return event
 	}
+	draft.AIStyle = style
 	event.Draft = &draft
 	return event
 }
@@ -232,6 +253,7 @@ func (r *Router) enrichChannelDifferenceStrict(ctx context.Context, viewerUserID
 }
 
 func (r *Router) enrichChannelDifferenceUsers(ctx context.Context, viewerUserID int64, diff domain.ChannelDifference, strictUsers bool) (domain.ChannelDifference, error) {
+	diff = r.unlockPaidMediaChannelDifference(ctx, viewerUserID, diff) // wave3-paidmedia
 	userIDs := make(map[int64]struct{})
 	channelIDs := make(map[int64]struct{})
 	for _, event := range diff.Events {
@@ -266,6 +288,7 @@ func (r *Router) enrichChannelDifferenceUsers(ctx context.Context, viewerUserID 
 }
 
 func (r *Router) enrichChannelHistory(ctx context.Context, viewerUserID int64, history domain.ChannelHistory) domain.ChannelHistory {
+	history.Messages = r.unlockPaidMediaChannelMessages(ctx, viewerUserID, history.Messages) // wave3-paidmedia
 	userIDs := make(map[int64]struct{})
 	channelIDs := make(map[int64]struct{})
 	for _, msg := range history.Messages {
@@ -284,6 +307,7 @@ func (r *Router) enrichChannelHistory(ctx context.Context, viewerUserID int64, h
 }
 
 func (r *Router) enrichChannelDiscussion(ctx context.Context, viewerUserID int64, discussion domain.ChannelDiscussionMessage) domain.ChannelDiscussionMessage {
+	discussion.Messages = r.unlockPaidMediaChannelMessages(ctx, viewerUserID, discussion.Messages) // wave3-paidmedia
 	userIDs := make(map[int64]struct{})
 	channelIDs := make(map[int64]struct{})
 	for _, msg := range discussion.Messages {
@@ -300,6 +324,7 @@ func (r *Router) enrichChannelDiscussion(ctx context.Context, viewerUserID int64
 }
 
 func (r *Router) enrichMessageList(ctx context.Context, viewerUserID int64, list domain.MessageList) domain.MessageList {
+	list.Messages = r.unlockPaidMediaMessages(ctx, viewerUserID, list.Messages) // wave3-paidmedia
 	userIDs := make(map[int64]struct{})
 	channelIDs := make(map[int64]struct{})
 	for _, msg := range list.Messages {
@@ -330,6 +355,9 @@ func (r *Router) preloadedMessageUsers(list domain.MessageList) []domain.User {
 }
 
 func collectMessagePeerRefs(msg domain.Message, currentChannelID int64, userIDs, channelIDs map[int64]struct{}) {
+	if msg.GuestCallerUserID != 0 { // wave5-guest
+		userIDs[msg.GuestCallerUserID] = struct{}{}
+	}
 	addDomainPeerRef(msg.From, currentChannelID, userIDs, channelIDs)
 	addDomainPeerRef(msg.Peer, currentChannelID, userIDs, channelIDs)
 	if msg.Forward != nil {
@@ -480,6 +508,9 @@ func collectServiceActionPeerRefs(media *domain.MessageMedia, currentChannelID i
 		return
 	}
 	action := media.ServiceAction
+	if action.ManagedBotID != 0 { // wave5-managed
+		userIDs[action.ManagedBotID] = struct{}{}
+	}
 	if action.RequestedPeer != nil {
 		for _, peer := range action.RequestedPeer.Peers {
 			addDomainPeerRef(peer, currentChannelID, userIDs, channelIDs)

@@ -2,14 +2,17 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
 
 	"telesrv/internal/admin"
+	"telesrv/internal/config"
 	"telesrv/internal/domain"
 	"telesrv/internal/identity"
+	"telesrv/internal/procctl"
 )
 
 // serverManage gates the whole Server Settings surface -- see
@@ -343,25 +346,61 @@ func (s *server) handleUpdateServerEnvAPI(w http.ResponseWriter, r *http.Request
 		return
 	}
 	meta := s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "update-server-env")
+	if err := checkUploadLimitValues(body.Values, s.serverCtl.EnvValue); err != nil {
+		writeAPIError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
 	details := map[string]any{"keys_changed": len(body.Values)}
 	if meta.DryRun {
+		// The dry run runs the save-time validation too, so a bad value is
+		// refused before the operator is asked to confirm.
+		if check := s.validateEnvValues(body.Values); !check.OK {
+			if check.Key != "" {
+				details["key"] = check.Key
+			}
+			writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update_env", errors.New(check.Error), "", details))
+			return
+		}
 		writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update_env", nil, "would update .env -- takes effect on the next restart", details))
 		return
 	}
 	err := s.serverCtl.WriteEnvValues(body.Values)
-	writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update_env", err, ".env updated -- restart the server for changes to take effect", details))
+	message := ".env updated -- restart the server for changes to take effect"
+	if err != nil {
+		message = ""
+		if key := config.IssueKey(err.Error()); key != "" {
+			details["key"] = key
+		}
+	}
+	writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update_env", err, message, details))
 }
 
 // --- status / restart / update -------------------------------------------
 
+// serverStatusResponse is the three processes operagram-ctl runs plus every
+// other service this server uses (services.go).
+type serverStatusResponse struct {
+	procctl.Status
+	Services []serviceStatus `json:"services"`
+}
+
 func (s *server) handleServerStatusAPI(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.serverCtl.Status())
+	writeJSON(w, http.StatusOK, serverStatusResponse{Status: s.serverCtl.Status(), Services: s.services.Statuses()})
 }
 
 // handleCheckServerUpdatesAPI backs the Update button's "Check updates"
 // state -- a plain git fetch + rev-list count, no pull/build/restart. See
 // procctl.Manager.CheckUpdates.
 func (s *server) handleCheckServerUpdatesAPI(w http.ResponseWriter, r *http.Request) {
+	if s.serverCtl.IsArchiveInstall() {
+		latest, available, err := s.serverCtl.CheckRelease(r.Context())
+		if err != nil {
+			writeAPIError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"commits_behind": 0, "release_latest": latest, "release_available": available})
+		return
+	}
 	behind, err := s.serverCtl.CheckUpdates(r.Context())
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
@@ -420,10 +459,14 @@ func (s *server) handleUpdateServerAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	meta := s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "update-server")
 	if meta.DryRun {
-		writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update", nil, "update validated -- git pull, rebuild both binaries; operagram-ctl then starts the server and this panel again", nil))
+		writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update", nil, "update validated -- a git checkout pulls and rebuilds both binaries, a release-archive install downloads and verifies the newest release archive; operagram-ctl then starts the server and this panel again", nil))
 		return
 	}
 	log, err := s.serverCtl.Update(r.Context())
+	if errors.Is(err, procctl.ErrAlreadyUpToDate) {
+		writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update", nil, "already on the newest release -- nothing changed", map[string]any{"log": log}))
+		return
+	}
 	if err == nil {
 		err = s.serverCtl.RestartServer()
 	}

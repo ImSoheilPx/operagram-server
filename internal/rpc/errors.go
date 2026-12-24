@@ -109,9 +109,9 @@ func locationInvalidErr() error      { return tgerr.New(400, "LOCATION_INVALID")
 func fileIDInvalidErr() error        { return tgerr.New(400, "FILE_ID_INVALID") }
 func documentInvalidErr() error      { return tgerr.New(400, "DOCUMENT_INVALID") }
 
-// fileTooBigErr surfaces TELESRV_STORAGE_MAX_UPLOAD_FILE_BYTES: the upload's
-// total assembled size (not any single part) exceeds the configured
-// per-file ceiling. FILE_TOO_BIG is not an official Telegram desktop-RPC
+// fileTooBigErr surfaces TELESRV_UPLOAD_MAX_FILE_BYTES_DEFAULT/_PREMIUM: the
+// upload's total assembled size (not any single part) exceeds the per-file
+// limit of the uploader's tier. FILE_TOO_BIG is not an official Telegram desktop-RPC
 // error string, but it's already this codebase's own convention for the
 // same concept on the Bot API surface (see internal/botapi/server.go) --
 // reused here for consistency rather than inventing a second name for the
@@ -148,6 +148,29 @@ func gifIDInvalidErr() error { return tgerr.New(400, "GIF_ID_INVALID") }
 
 func mediaCaptionTooLongErr() error { return tgerr.New(400, "MEDIA_CAPTION_TOO_LONG") }
 
+// Two-tier (Premium) limit errors; official clients answer each with their
+// "limit reached" sheet (domain.PremiumLimits).
+func channelsTooMuchErr() error      { return tgerr.New(400, "CHANNELS_TOO_MUCH") }
+func userChannelsTooMuchErr() error  { return tgerr.New(400, "USER_CHANNELS_TOO_MUCH") }
+func dialogFiltersTooMuchErr() error { return tgerr.New(400, "DIALOG_FILTERS_TOO_MUCH") }
+func filterIncludeTooMuchErr() error { return tgerr.New(400, "FILTER_INCLUDE_TOO_MUCH") }
+
+// premiumLimitErr maps the domain premium-limit errors to their rpc_error,
+// and returns nil for any other error.
+func premiumLimitErr(err error) error {
+	switch {
+	case errors.Is(err, domain.ErrChannelsTooMuch):
+		return channelsTooMuchErr()
+	case errors.Is(err, domain.ErrUserChannelsTooMuch):
+		return userChannelsTooMuchErr()
+	case errors.Is(err, domain.ErrDialogFiltersTooMuch):
+		return dialogFiltersTooMuchErr()
+	case errors.Is(err, domain.ErrFilterIncludeTooMuch):
+		return filterIncludeTooMuchErr()
+	}
+	return nil
+}
+
 func replyMarkupInvalidErr() error { return tgerr.New(400, "REPLY_MARKUP_INVALID") }
 
 // accessTokenInvalidErr 是 auth.importBotAuthorization 的 bot token 校验失败
@@ -176,6 +199,9 @@ func allowPaymentRequiredErr(stars int64) error {
 }
 
 func balanceTooLowErr() error { return tgerr.New(400, "BALANCE_TOO_LOW") }
+
+// starsPaidOnlyErr: the balance covers the price, but not with bought Stars.
+func starsPaidOnlyErr() error { return tgerr.New(400, "STARS_PAID_ONLY") }
 
 func starsAmountInvalidErr() error { return tgerr.New(400, "STARS_AMOUNT_INVALID") }
 

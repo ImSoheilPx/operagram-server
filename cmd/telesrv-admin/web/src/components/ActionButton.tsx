@@ -20,6 +20,7 @@ export function ActionButton({
   onDone,
   onError,
   secretField,
+  previewRedact,
   renderTrigger
 }: {
   label: string;
@@ -48,6 +49,9 @@ export function ActionButton({
   // dump and rendered instead as its own copy-to-clipboard callout, so it
   // doesn't get lost among the other fields.
   secretField?: string;
+  // previewRedact names payload keys whose values (credentials typed into
+  // the form) the request preview shows as "(hidden)" instead.
+  previewRedact?: string[];
 }) {
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState("");
@@ -88,11 +92,16 @@ export function ActionButton({
   const triggerClass = `btn ${tone === "danger" ? "danger" : tone === "warn" ? "warn" : tone === "primary" ? "primary" : ""} ${compact ? "compact-btn" : ""}`;
   const previewPayload = useMemo(() => {
     try {
-      return payload();
+      const p = payload();
+      if (!previewRedact?.length) return p;
+      // One level down too: update-server-env sends its keys inside "values".
+      const redact = (obj: Record<string, unknown>): Record<string, unknown> =>
+        Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, previewRedact.includes(k) && v ? "(hidden)" : v]));
+      return Object.fromEntries(Object.entries(redact(p)).map(([k, v]) => [k, v && typeof v === "object" && !Array.isArray(v) ? redact(v as Record<string, unknown>) : v]));
     } catch (err) {
       return { payload_error: errorMessage(err) };
     }
-  }, [open, payload]);
+  }, [open, payload, previewRedact]);
 
   const secretValue = secretField && result?.details && typeof result.details[secretField] === "string"
     ? (result.details[secretField] as string)
@@ -111,6 +120,13 @@ export function ActionButton({
     setOpen(true);
   };
 
+  // Closing drops the result too, so a one-time secret does not linger in
+  // memory after the dialog is gone.
+  const closeFlow = () => {
+    setOpen(false);
+    reset();
+  };
+
   return (
     <>
       {renderTrigger ? renderTrigger(openFlow, disabled) : (
@@ -127,7 +143,7 @@ export function ActionButton({
                 <div className="eyebrow">{"Action Flow"}</div>
                 <h2>{label}</h2>
               </div>
-              <button className="icon-btn" type="button" onClick={() => setOpen(false)} aria-label={"Close"}><X size={15} /></button>
+              <button className="icon-btn" type="button" onClick={closeFlow} aria-label={"Close"}><X size={15} /></button>
             </div>
             <div className="command-body">
               <div className="command-steps">
@@ -177,7 +193,7 @@ export function ActionButton({
               )}
             </div>
             <div className="modal-actions">
-              <button className="btn" type="button" onClick={() => setOpen(false)}>{"Close"}</button>
+              <button className="btn" type="button" onClick={closeFlow}>{"Close"}</button>
               <button className="btn icon-text" type="button" onClick={() => run(false)} disabled={busy}>
                 {busy ? <Loader2 size={15} className="spin" /> : <Play size={15} />}
                 {result ? "Run dry-run again" : "Run dry-run first"}

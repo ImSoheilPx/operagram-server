@@ -76,7 +76,11 @@ func (r *Router) registerContacts(d *tlprofile.Dispatcher) {
 		return r.onContactsSearch(ctx, layerRequest)
 	})
 	registerRPC[*tg.ContactsResolveUsernameRequest](d, tlprofile.SemanticMethodContactsResolveUsername, func(ctx context.Context, layerRequest *tg.ContactsResolveUsernameRequest) (any, error) {
-		return r.onContactsResolveUsername(ctx, layerRequest)
+		resolved, err := r.onContactsResolveUsername(ctx, layerRequest)
+		if resolved != nil { // wave3-small
+			r.localizeBotUsers(ctx, resolved.Users)
+		}
+		return resolved, err
 	})
 	registerRPC[*tg.ContactsResolvePhoneRequest](d, tlprofile.SemanticMethodContactsResolvePhone, func(ctx context.Context, layerRequest *tg.ContactsResolvePhoneRequest) (any, error) {
 		return r.onContactsResolvePhone(ctx, layerRequest.
@@ -300,6 +304,7 @@ func (r *Router) onContactsBlock(ctx context.Context, req *tg.ContactsBlockReque
 		if err := r.fanoutStoryBlocklistChange(ctx, userID, peer.ID, true); err != nil {
 			return false, err
 		}
+		r.botAPIPrivateBlockChanged(ctx, userID, peer.ID, true) // wave2-updates
 	}
 	if settings, err := r.deps.Contacts.GetPeerSettings(ctx, userID, peer); err == nil {
 		_ = r.recordPeerSettings(ctx, userID, peer, settings)
@@ -334,6 +339,7 @@ func (r *Router) onContactsUnblock(ctx context.Context, req *tg.ContactsUnblockR
 		if err := r.fanoutStoryBlocklistChange(ctx, userID, peer.ID, false); err != nil {
 			return false, err
 		}
+		r.botAPIPrivateBlockChanged(ctx, userID, peer.ID, false) // wave2-updates
 	}
 	if settings, err := r.deps.Contacts.GetPeerSettings(ctx, userID, peer); err == nil {
 		_ = r.recordPeerSettings(ctx, userID, peer, settings)
@@ -456,13 +462,18 @@ func (r *Router) onContactsGetBlocked(ctx context.Context, req *tg.ContactsGetBl
 	if err != nil {
 		return nil, internalErr()
 	}
-	if req.Limit > 100 || req.Offset < 0 {
-		return nil, limitInvalidErr()
+	// Out-of-range pagination is clamped instead of failing the whole list.
+	offset, limit := req.Offset, req.Limit
+	if offset < 0 {
+		offset = 0
+	}
+	if limit > 100 {
+		limit = 100
 	}
 	if r.deps.Contacts == nil {
 		return tdesktop.BlockedContacts(), nil
 	}
-	list, err := r.deps.Contacts.GetBlocked(ctx, userID, req.Offset, req.Limit)
+	list, err := r.deps.Contacts.GetBlocked(ctx, userID, offset, limit)
 	if err != nil {
 		return nil, internalErr()
 	}
@@ -479,7 +490,7 @@ func (r *Router) onContactsGetBlocked(ctx context.Context, req *tg.ContactsGetBl
 		users = append(users, r.tgUser(item.User))
 	}
 	r.applyUsernamesToPeerObjects(ctx, users, nil)
-	if list.Count > len(blocked)+req.Offset {
+	if list.Count > len(blocked)+offset {
 		return &tg.ContactsBlockedSlice{Count: list.Count, Blocked: blocked, Chats: []tg.ChatClass{}, Users: users}, nil
 	}
 	return &tg.ContactsBlocked{Blocked: blocked, Chats: []tg.ChatClass{}, Users: users}, nil
@@ -541,7 +552,8 @@ func (r *Router) onContactsGetStatuses(ctx context.Context) ([]tg.ContactStatus,
 			}
 		}
 	}
-	statusVisible := r.statusTimestampVisibleToViewer(ctx, contactUserIDs, userID)
+	statusAllowed := r.statusTimestampAllowedToViewer(ctx, contactUserIDs, userID)
+	statusHiddenByMe := r.statusHiddenByViewers(ctx, []int64{userID}, contactUserIDs)[userID]
 	seen = make(map[int64]struct{}, len(list.Contacts))
 	for _, contact := range list.Contacts {
 		id := contact.User.ID
@@ -566,7 +578,7 @@ func (r *Router) onContactsGetStatuses(ctx context.Context) ([]tg.ContactStatus,
 			continue
 		}
 		status := u.Status
-		if statusVisible[id] {
+		if statusAllowed[id] && !statusHiddenByMe[id] {
 			status = r.userPresenceStatusForUser(u)
 		} else {
 			switch status.Kind {
@@ -574,6 +586,8 @@ func (r *Router) onContactsGetStatuses(ctx context.Context) ([]tg.ContactStatus,
 			default:
 				status = domain.ApproximateUserStatus(u.LastSeenAt, int(r.clock.Now().Unix()))
 			}
+			// Last-seen reciprocity: the contact allows us, we hide ours.
+			status.ByMe = statusAllowed[id] && statusHiddenByMe[id] && status.Kind != domain.UserStatusEmpty
 		}
 		out = append(out, tg.ContactStatus{
 			UserID: id,
@@ -936,12 +950,22 @@ func (r *Router) onContactsResolveUsername(ctx context.Context, req *tg.Contacts
 	if err != nil {
 		return nil, internalErr()
 	}
+	if resolved, ok := r.cloudFilesResolvedPeer(ctx, userID, req.Username); ok {
+		return resolved, nil
+	}
 	if svc, ok := r.deps.Users.(UserIdentityService); ok {
 		u, found, err := svc.ResolveUsername(ctx, userID, req.Username)
 		if err != nil {
 			return nil, usernameErr(err)
 		}
 		if found {
+			// wave3-affiliate: a referral link (t.me/<bot>?start=_tgr_<code>
+			// or ?ref=<code>) passes its code as referer.
+			if referer, ok := req.GetReferer(); ok && referer != "" && u.Bot {
+				if err := r.bindStarRefReferral(ctx, userID, u, referer); err != nil {
+					return nil, starRefExpiredErr()
+				}
+			}
 			return r.tgResolvedUserPeerWithStories(ctx, userID, u), nil
 		}
 	}

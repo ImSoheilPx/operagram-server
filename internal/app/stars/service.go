@@ -119,6 +119,26 @@ func (s *Service) ensureGranted(ctx context.Context, userID int64) (domain.Stars
 	return s.store.GetBalance(ctx, userID)
 }
 
+// paidStarsStore is the optional purchased-Stars budget read.
+type paidStarsStore interface {
+	PaidStarsAvailable(ctx context.Context, userID int64) (int64, error)
+}
+
+// PaidStarsAvailable returns the purchased Stars left for Premium and
+// collectible usernames (domain.StarsPaidAvailable); ok=false when the store
+// cannot tell.
+func (s *Service) PaidStarsAvailable(ctx context.Context, userID int64) (int64, bool, error) {
+	src, ok := s.store.(paidStarsStore)
+	if !ok || userID <= 0 {
+		return 0, false, nil
+	}
+	paid, err := src.PaidStarsAvailable(ctx, userID)
+	if err != nil {
+		return 0, false, err
+	}
+	return paid, true, nil
+}
+
 // GetBalance 返回账号余额，首读时惰性授予起始余额。
 func (s *Service) GetBalance(ctx context.Context, userID int64) (domain.StarsBalance, error) {
 	return s.ensureGranted(ctx, userID)
@@ -145,6 +165,28 @@ func (s *Service) Debit(ctx context.Context, userID, amount int64, reason domain
 }
 
 // ListTransactions 按方向与顺序做 keyset 分页，首读时惰性授予。
+// CountStarsAllUsers counts the accounts GrantStarsAll would credit.
+func (s *Service) CountStarsAllUsers(ctx context.Context) (int64, error) {
+	airdrop, ok := s.store.(store.StarsAirdropStore)
+	if !ok {
+		return 0, domain.ErrStarsAirdropUnsupported
+	}
+	return airdrop.CountCreditAllUsers(ctx)
+}
+
+// GrantStarsAll credits amount to every real account in one transaction and
+// returns how many were credited (admin "grant to everyone").
+func (s *Service) GrantStarsAll(ctx context.Context, amount int64, title, desc string) (int64, error) {
+	if amount <= 0 {
+		return 0, domain.ErrStarsInvalidAmount
+	}
+	airdrop, ok := s.store.(store.StarsAirdropStore)
+	if !ok {
+		return 0, domain.ErrStarsAirdropUnsupported
+	}
+	return airdrop.CreditAll(ctx, amount, domain.StarsReasonAdjust, int(s.now().Unix()), title, desc)
+}
+
 func (s *Service) ListTransactions(ctx context.Context, userID int64, query domain.StarsTransactionQuery) (domain.StarsTransactionPage, error) {
 	query, err := domain.NormalizeStarsTransactionQuery(query)
 	if err != nil {

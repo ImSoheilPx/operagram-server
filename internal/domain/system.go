@@ -43,8 +43,11 @@ const (
 	ChatBotAccessHash int64 = 6332902371644871201
 	// ChatBotUserPhotoID/AccessHash 是 @ChatBot 头像 photo 的固定 id，
 	// 与 files.Service.SeedChatBotAvatar 种子写入的行保持一致。
-	ChatBotUserPhotoID         int64 = 12500000070001
-	ChatBotUserPhotoAccessHash int64 = 8748578814399338333
+	// A new avatar image gets a new id (clients cache photos by id) and the
+	// previous one is dropped from the bot's photo history at seed time.
+	ChatBotUserPhotoID         int64 = 12500000070002
+	ChatBotUserPhotoAccessHash int64 = 1222393867143498883
+	ChatBotUserLegacyPhotoID   int64 = 12500000070001
 
 	// VerifyBotUserID is the built-in @verifybot: it collects official platform
 	// verification applications and reports decisions back to the applicant. The
@@ -108,8 +111,32 @@ const (
 	PremiumBotAccessHash int64 = 8117747505266431888
 	// PremiumBotUserPhotoID/AccessHash are the fixed id of @premiumbot's
 	// avatar photo, matching the row files.Service.SeedPremiumBotAvatar seeds.
-	PremiumBotUserPhotoID         int64 = 12500000170001
-	PremiumBotUserPhotoAccessHash int64 = 6289147520938461773
+	// New image -> new id (clients cache photos by id); the previous one is
+	// dropped from the bot's photo history at seed time.
+	PremiumBotUserPhotoID         int64 = 12500000170002
+	PremiumBotUserPhotoAccessHash int64 = 4273915417078033088
+	PremiumBotUserLegacyPhotoID   int64 = 12500000170001
+
+	// VenueBotUserID is the built-in @geo venue search bot: clients' location
+	// pickers (iOS "nearby places" / place search, the story location sticker)
+	// call messages.getInlineBotResults on the bot named in help.getConfig's
+	// venue_search_username (and app config stories_venue_search_username),
+	// and it answers synchronously in-process (rpc.ServiceBotInlineResults)
+	// with OpenStreetMap venues (internal/venuesearch) -- the role Telegram's
+	// own @foursquare plays. The id is reserved and stable.
+	VenueBotUserID int64 = 1250000019
+	// VenueBotAccessHash is fixed and double-written with the seed row in
+	// migration 20261216000000_venue_service_bot; the two must never drift.
+	VenueBotAccessHash int64 = 2482945445463973718
+	// VenueBotUsername is @geo's handle. Three characters on purpose: shorter
+	// than both the 5-character floor for self-service usernames and the
+	// 4-character floor for collectible ones, so no ordinary account can ever
+	// have held it before the seed migration claims it.
+	VenueBotUsername = "geo"
+	// VenueBotUserPhotoID/AccessHash are the fixed id of @geo's avatar
+	// photo, matching the row files.Service.SeedVenueBotAvatar seeds.
+	VenueBotUserPhotoID         int64 = 12500000190001
+	VenueBotUserPhotoAccessHash int64 = 3126312853897352447
 )
 
 // officialSystemUserPhotoDCID/Stripped 由 files.Service.SeedOfficialSystemAvatar
@@ -248,6 +275,23 @@ var (
 func SetPremiumBotAvatar(dcID int, stripped []byte) {
 	premiumBotPhotoDCID = dcID
 	premiumBotPhotoStripped = stripped
+}
+
+// venueBotPhotoDCID/Stripped are written once at startup by
+// files.Service.SeedVenueBotAvatar via SetVenueBotAvatar; before that,
+// VenueBotUser() carries no photo (PhotoID==0), same as every other
+// not-yet-seeded built-in account.
+var (
+	venueBotPhotoDCID     int
+	venueBotPhotoStripped []byte
+)
+
+// SetVenueBotAvatar records the DC and inline thumbnail bytes for @geo's
+// avatar. Should only be called once, at startup, after the avatar seed
+// completes.
+func SetVenueBotAvatar(dcID int, stripped []byte) {
+	venueBotPhotoDCID = dcID
+	venueBotPhotoStripped = stripped
 }
 
 // OfficialSystemUser 返回第一阶段内置的官方系统账号。
@@ -435,9 +479,39 @@ func PremiumBotUser() User {
 	return u
 }
 
+// VenueBotUser returns the built-in @geo venue search bot.
+func VenueBotUser() User {
+	u := User{
+		ID:             VenueBotUserID,
+		AccessHash:     VenueBotAccessHash,
+		FirstName:      "Places",
+		Username:       VenueBotUsername,
+		Verified:       true,
+		Bot:            true,
+		BotInfoVersion: 1,
+	}
+	if venueBotPhotoDCID != 0 {
+		u.PhotoID = VenueBotUserPhotoID
+		u.PhotoDCID = venueBotPhotoDCID
+		u.PhotoStripped = venueBotPhotoStripped
+	}
+	return u
+}
+
 // SystemUserByID 返回内置系统账号；非系统账号返回 ok=false。
 // 所有对 777000 的硬编码注入点统一经此函数，新增内置账号只改这里。
+//
+// Built-in bots carry the operator's admin-console edits (see
+// system_override.go); systemUserSeed returns the compiled defaults.
 func SystemUserByID(id int64) (User, bool) {
+	u, ok := systemUserSeed(id)
+	if !ok {
+		return User{}, false
+	}
+	return applySystemBotOverride(u), true
+}
+
+func systemUserSeed(id int64) (User, bool) {
 	switch id {
 	case OfficialSystemUserID:
 		return OfficialSystemUser(), true
@@ -455,12 +529,14 @@ func SystemUserByID(id int64) (User, bool) {
 		return GifBotUser(), true
 	case PremiumBotUserID:
 		return PremiumBotUser(), true
+	case VenueBotUserID:
+		return VenueBotUser(), true
 	}
 	return User{}, false
 }
 
 func IsSystemUserID(id int64) bool {
-	_, ok := SystemUserByID(id)
+	_, ok := systemUserSeed(id)
 	return ok
 }
 
@@ -479,6 +555,7 @@ func SystemUserIDs() []int64 {
 		VerifierBotUserID,
 		GifBotUserID,
 		PremiumBotUserID,
+		VenueBotUserID,
 	}
 }
 
@@ -487,15 +564,16 @@ func SystemUserIDs() []int64 {
 // otherwise enforce a minimum length shorter than some reserved system
 // handles need (@gif is 3 characters -- shorter than
 // MinCollectibleUsernameLength's 4-character floor for an ordinary lookup).
+// Matching is against the compiled seed names.
 func SystemUserByUsername(username string) (User, bool) {
 	username = NormalizeUsername(username)
 	if username == "" {
 		return User{}, false
 	}
 	for _, id := range SystemUserIDs() {
-		u, ok := SystemUserByID(id)
+		u, ok := systemUserSeed(id)
 		if ok && strings.EqualFold(u.Username, username) {
-			return u, true
+			return applySystemBotOverride(u), true
 		}
 	}
 	return User{}, false

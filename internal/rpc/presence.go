@@ -382,6 +382,7 @@ func (r *Router) announceSessionOnline(ctx context.Context, userID int64) {
 	if bot, known := r.userBotStatus(ctx, userID); !known || bot {
 		return
 	}
+	r.rememberBotAPILanguageCode(ctx, userID) // wave2-updates: User.language_code
 	r.seedFrozenPresence(ctx, userID)
 	status, notify := r.setPresenceFromContext(ctx, userID, false, presencePersistAsync)
 	if !notify {
@@ -407,13 +408,24 @@ type botStatusResult struct {
 }
 
 func (r *Router) userBotStatus(ctx context.Context, userID int64) (bool, bool) {
-	if userID == 0 || r.deps.Users == nil {
+	bot, known, err := r.lookupUserBotStatus(ctx, userID)
+	if err != nil {
 		return false, false
+	}
+	return bot, known
+}
+
+// lookupUserBotStatus is userBotStatus with the lookup error kept, for write
+// paths where an unavailable classification must abort instead of being
+// guessed as either a bot or a human account.
+func (r *Router) lookupUserBotStatus(ctx context.Context, userID int64) (bool, bool, error) {
+	if userID == 0 || r.deps.Users == nil {
+		return false, false, nil
 	}
 	// bot 标志不可变 → 永久 in-process 缓存，避免 announceSessionOnline 每 RPC 都发一次重投影
 	// Users.ByID。仅缓存已存在的用户结果。命中后纯内存。
 	if v, ok := r.botStatus.Load(userID); ok {
-		return v.(bool), true
+		return v.(bool), true, nil
 	}
 	// 冷启动洪峰下用 singleflight 合并并发首查：~50 个并发首帧只打 1 次 PG（其余共享），
 	// 避免 Users.ByID 重投影 herd（曾让首帧 user_resolve 飙到 ~1.1s）。
@@ -437,10 +449,10 @@ func (r *Router) userBotStatus(ctx context.Context, userID int64) (bool, bool) {
 		return botStatusResult{bot: u.Bot, known: true}, nil
 	})
 	if err != nil {
-		return false, false
+		return false, false, err
 	}
 	result := v.(botStatusResult)
-	return result.bot, result.known
+	return result.bot, result.known, nil
 }
 
 func (r *Router) userPresenceStatus(userID int64) domain.UserStatus {
@@ -817,47 +829,7 @@ func (r *Router) tgUsersForViewer(viewerUserID int64, users []domain.User) []tg.
 }
 
 func (r *Router) withBotProfileFlagsForUsers(ctx context.Context, users []tg.UserClass) {
-	if r.deps.Bots == nil || len(users) == 0 {
-		return
-	}
-	botUsers := make(map[int64][]*tg.User)
-	ids := make([]int64, 0)
-	for _, user := range users {
-		u, ok := user.(*tg.User)
-		if !ok || u == nil || !u.Bot || u.ID == 0 {
-			continue
-		}
-		if _, ok := botUsers[u.ID]; !ok {
-			ids = append(ids, u.ID)
-		}
-		botUsers[u.ID] = append(botUsers[u.ID], u)
-	}
-	if len(ids) == 0 {
-		return
-	}
-	if batch, ok := r.deps.Bots.(botProfileBatchResolver); ok {
-		if profiles, err := batch.BotInfos(ctx, ids); err == nil {
-			for id, items := range botUsers {
-				profile, found := profiles[id]
-				if !found {
-					continue
-				}
-				for _, u := range items {
-					applyBotProfileFlags(u, profile)
-				}
-			}
-			return
-		}
-	}
-	for id, items := range botUsers {
-		profile, found, err := r.deps.Bots.BotInfo(ctx, id)
-		if err != nil || !found {
-			continue
-		}
-		for _, u := range items {
-			applyBotProfileFlags(u, profile)
-		}
-	}
+	r.applyBotProfileFlagsToUserSets(ctx, users)
 }
 
 func (r *Router) withBotProfileFlags(ctx context.Context, out *tg.User) *tg.User {
@@ -891,8 +863,17 @@ func applyBotProfileFlags(out *tg.User, profile domain.BotProfile) {
 	if profile.HasMainApp {
 		out.SetBotHasMainApp(true)
 	}
-	if profile.HasAttachMenu {
+	if botProfileAttachMenu(profile) {
 		out.SetBotAttachMenu(true)
+	}
+	if profile.JoinRequestQueries { // wave5-joinq
+		out.SetBotGuard(true)
+	}
+	if profile.GuestChat { // wave5-guest
+		out.SetBotGuestchat(true)
+	}
+	if profile.Managed.CanManageBots { // wave5-managed
+		out.SetBotCanManageBots(true)
 	}
 }
 
@@ -968,7 +949,9 @@ type matrixPrivacyEvaluator interface {
 	CanSeeMatrix(ctx context.Context, ownerUserIDs, viewerUserIDs []int64, keys []domain.PrivacyKey) (map[int64]map[int64]map[domain.PrivacyKey]bool, error)
 }
 
-func (r *Router) statusTimestampVisibleToViewer(ctx context.Context, ownerUserIDs []int64, viewerUserID int64) map[int64]bool {
+// statusTimestampAllowedToViewer evaluates only the owners' own
+// StatusTimestamp rules; statusTimestampVisibleToViewer adds reciprocity.
+func (r *Router) statusTimestampAllowedToViewer(ctx context.Context, ownerUserIDs []int64, viewerUserID int64) map[int64]bool {
 	out := make(map[int64]bool, len(ownerUserIDs))
 	if r.deps.Privacy == nil {
 		for _, ownerID := range ownerUserIDs {
@@ -996,7 +979,9 @@ func (r *Router) statusTimestampVisibleToViewer(ctx context.Context, ownerUserID
 	return out
 }
 
-func (r *Router) statusTimestampVisibleToViewers(ctx context.Context, ownerUserID int64, viewerUserIDs []int64) map[int64]bool {
+// statusTimestampAllowedToViewers evaluates only the owner's own
+// StatusTimestamp rule; statusTimestampVisibleToViewers adds reciprocity.
+func (r *Router) statusTimestampAllowedToViewers(ctx context.Context, ownerUserID int64, viewerUserIDs []int64) map[int64]bool {
 	out := make(map[int64]bool, len(viewerUserIDs))
 	if r.deps.Privacy == nil {
 		for _, viewerID := range viewerUserIDs {
@@ -1026,34 +1011,74 @@ func (r *Router) statusTimestampVisibleToViewers(ctx context.Context, ownerUserI
 
 // pushStatusPrivacyRefresh immediately replaces stale exact statuses on other
 // online accounts after StatusTimestamp changes. Allowed viewers receive the
-// live value; denied viewers receive only a coarse bucket.
+// live value; denied viewers receive only a coarse bucket (by_me when only the
+// viewer's own setting hides it). Because of last-seen reciprocity the owner's
+// own view of those peers changes too, so the owner's sessions get the peers'
+// statuses as the owner may now see them.
 func (r *Router) pushStatusPrivacyRefresh(ctx context.Context, ownerUserID int64) {
 	if r.isDeletedAccount(ownerUserID) || r.isFrozenPresenceUser(ownerUserID) {
 		return
 	}
 	recipients := r.onlineRelevantPeerIDs(ctx, ownerUserID)
-	visible := r.statusTimestampVisibleToViewers(ctx, ownerUserID, recipients)
+	allowed := r.statusTimestampAllowedToViewers(ctx, ownerUserID, recipients)
+	hidden := r.statusHiddenByViewers(ctx, recipients, []int64{ownerUserID})
 	exact := r.userPresenceStatus(ownerUserID)
 	if r.deps.Users != nil {
 		if owner, found, err := r.deps.Users.ByID(ctx, ownerUserID, ownerUserID); err == nil && found {
 			exact = r.userPresenceStatusForUser(owner)
 		}
 	}
-	coarse := domain.ApproximateUserStatus(exact.WasOnline, int(r.clock.Now().Unix()))
+	now := int(r.clock.Now().Unix())
+	coarse := domain.ApproximateUserStatus(exact.WasOnline, now)
 	for _, recipientID := range recipients {
 		if recipientID == 0 || recipientID == ownerUserID {
 			continue
 		}
 		status := coarse
-		if visible[recipientID] {
+		switch {
+		case !allowed[recipientID]:
+		case hidden[recipientID][ownerUserID]:
+			status.ByMe = status.Kind != domain.UserStatusEmpty
+		default:
 			status = exact
 		}
 		r.pushUserMessageTransient(ctx, recipientID, "push status privacy refresh", &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateUserStatus{UserID: ownerUserID, Status: tgUserStatus(status)}},
-			Date:    int(r.clock.Now().Unix()),
+			Date:    now,
 			Seq:     0,
 		})
 	}
+	r.pushPeerStatusesAfterOwnPrivacyChange(ctx, ownerUserID, recipients)
+}
+
+// pushPeerStatusesAfterOwnPrivacyChange re-sends to userID's sessions the
+// statuses of its online peers as userID may see them after changing its own
+// StatusTimestamp rule (exact, or approximate with by_me).
+func (r *Router) pushPeerStatusesAfterOwnPrivacyChange(ctx context.Context, userID int64, peerIDs []int64) {
+	if len(peerIDs) == 0 {
+		return
+	}
+	allowed := r.statusTimestampAllowedToViewer(ctx, peerIDs, userID)
+	hidden := r.statusHiddenByViewers(ctx, []int64{userID}, peerIDs)[userID]
+	now := int(r.clock.Now().Unix())
+	updates := make([]tg.UpdateClass, 0, len(peerIDs))
+	for _, peerID := range peerIDs {
+		if peerID == 0 || peerID == userID || !allowed[peerID] {
+			continue
+		}
+		status := r.userPresenceStatus(peerID)
+		if hidden[peerID] {
+			status = domain.ApproximateUserStatus(status.WasOnline, now)
+			status.ByMe = status.Kind != domain.UserStatusEmpty
+		}
+		updates = append(updates, &tg.UpdateUserStatus{UserID: peerID, Status: tgUserStatus(status)})
+	}
+	if len(updates) == 0 {
+		return
+	}
+	msg := &tg.Updates{Updates: updates, Date: now, Seq: 0}
+	r.pushUserMessageTransient(ctx, userID, "push peer statuses after own privacy change", msg)
+	r.pushCurrentSessionMessage(ctx, "push peer statuses after own privacy change", msg)
 }
 
 // presenceCandidateCacheTTL 是 presence fan-out 候选集（联系人 ∪ 私聊对端）的缓存有效期；

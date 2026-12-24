@@ -1,13 +1,18 @@
 package rpc
 
 import (
+	"context"
+
 	"github.com/owpengram/owpengram-td/tg"
 
 	"telesrv/internal/compat/tdesktop"
 	"telesrv/internal/domain"
 )
 
-func domainWallpaperFromSetChatWallPaper(req *tg.MessagesSetChatWallPaperRequest) (*domain.Wallpaper, error) {
+// domainWallpaperFromSetChatWallPaper decodes the wallpaper argument of
+// messages.setChatWallPaper: a catalog (gallery) wallpaper, a user-uploaded one (by
+// id+access_hash or slug, see resolveUserWallpaper) or inputWallPaperNoFile.
+func (r *Router) domainWallpaperFromSetChatWallPaper(ctx context.Context, req *tg.MessagesSetChatWallPaperRequest) (*domain.Wallpaper, error) {
 	if req == nil || req.Revert {
 		return nil, nil
 	}
@@ -16,10 +21,10 @@ func domainWallpaperFromSetChatWallPaper(req *tg.MessagesSetChatWallPaperRequest
 		return nil, nil
 	}
 	settings, hasSettings := req.GetSettings()
-	return domainWallpaperFromInput(input, settings, hasSettings)
+	return r.domainWallpaperFromInput(ctx, input, settings, hasSettings)
 }
 
-func domainWallpaperFromInput(input tg.InputWallPaperClass, settings tg.WallPaperSettings, hasSettings bool) (*domain.Wallpaper, error) {
+func (r *Router) domainWallpaperFromInput(ctx context.Context, input tg.InputWallPaperClass, settings tg.WallPaperSettings, hasSettings bool) (*domain.Wallpaper, error) {
 	switch in := input.(type) {
 	case *tg.InputWallPaperNoFile:
 		wp := &domain.Wallpaper{ID: in.ID, NoFile: true}
@@ -28,18 +33,44 @@ func domainWallpaperFromInput(input tg.InputWallPaperClass, settings tg.WallPape
 		}
 		return wp, nil
 	case *tg.InputWallPaper, *tg.InputWallPaperSlug:
-		found, ok := tdesktop.LookupWallPaper(input)
+		found, gallery, ok, err := r.lookupCatalogWallPaper(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+		if ok && gallery != nil && gallery.Kind == domain.GalleryWallpaperImage {
+			// An operator-uploaded gallery image travels with its document
+			// snapshot, like a user-uploaded wallpaper, so the chat keeps it
+			// whatever happens to the gallery.
+			var override *domain.WallpaperSettings
+			if hasSettings {
+				converted := domainWallpaperSettings(settings)
+				override = &converted
+			}
+			return gallery.ChatWallpaper(override), nil
+		}
+		if ok {
+			wp := domainWallpaperFromTG(found)
+			if wp == nil {
+				return nil, tgerr400("WALLPAPER_INVALID")
+			}
+			if hasSettings {
+				wp.Settings = domainWallpaperSettings(settings)
+			}
+			return wp, nil
+		}
+		uploaded, ok, err := r.resolveUserWallpaper(ctx, input)
+		if err != nil {
+			return nil, err
+		}
 		if !ok {
 			return nil, tgerr400("WALLPAPER_INVALID")
 		}
-		wp := domainWallpaperFromTG(found)
-		if wp == nil {
-			return nil, tgerr400("WALLPAPER_INVALID")
-		}
+		var override *domain.WallpaperSettings
 		if hasSettings {
-			wp.Settings = domainWallpaperSettings(settings)
+			converted := domainWallpaperSettings(settings)
+			override = &converted
 		}
-		return wp, nil
+		return uploaded.ChatWallpaper(override), nil
 	default:
 		return nil, inputConstructorInvalidErr()
 	}
@@ -79,6 +110,22 @@ func tgWallpaper(wp *domain.Wallpaper) tg.WallPaperClass {
 	if wp.NoFile {
 		out := &tg.WallPaperNoFile{ID: wp.ID}
 		out.SetDefault(wp.Default)
+		out.SetDark(wp.Dark)
+		if !wp.Settings.Empty() {
+			out.SetSettings(tgWallpaperSettings(wp.Settings))
+		}
+		return out
+	}
+	if wp.Document != nil && wp.Document.ID != 0 {
+		// A user-uploaded wallpaper carries its own document snapshot.
+		out := &tg.WallPaper{
+			ID:         wp.ID,
+			AccessHash: wp.AccessHash,
+			Slug:       wp.Slug,
+			Document:   tgDocument(*wp.Document),
+		}
+		out.SetDefault(wp.Default)
+		out.SetPattern(wp.Pattern)
 		out.SetDark(wp.Dark)
 		if !wp.Settings.Empty() {
 			out.SetSettings(tgWallpaperSettings(wp.Settings))
@@ -219,6 +266,34 @@ func tgUpdatePeerWallpaper(peer domain.Peer, wallpaper *domain.Wallpaper) *tg.Up
 	update := &tg.UpdatePeerWallpaper{Peer: tgPeer(peer)}
 	if wp := tgWallpaper(wallpaper); wp != nil {
 		update.SetWallpaper(wp)
+	}
+	return update
+}
+
+// tgMessageActionSetChatWallPaper projects a private-chat wallpaper service
+// message. A malformed snapshot degrades to messageActionEmpty instead of
+// encoding a nil required wallpaper.
+func tgMessageActionSetChatWallPaper(action *domain.MessageChatWallpaperAction) tg.MessageActionClass {
+	if action == nil {
+		return &tg.MessageActionEmpty{}
+	}
+	wallpaper := action.Wallpaper
+	wp := tgWallpaper(&wallpaper)
+	if wp == nil {
+		return &tg.MessageActionEmpty{}
+	}
+	out := &tg.MessageActionSetChatWallPaper{Wallpaper: wp}
+	out.SetSame(action.Same)
+	out.SetForBoth(action.ForBoth)
+	return out
+}
+
+// tgUpdatePrivatePeerWallpaper is the viewer's own side of a private chat
+// wallpaper: wallpaper_overridden tells the client the other side forced it.
+func tgUpdatePrivatePeerWallpaper(peerUserID int64, state domain.PrivateChatWallpaperState) *tg.UpdatePeerWallpaper {
+	update := tgUpdatePeerWallpaper(domain.Peer{Type: domain.PeerTypeUser, ID: peerUserID}, state.Wallpaper)
+	if state.Wallpaper != nil && state.Overridden {
+		update.SetWallpaperOverridden(true)
 	}
 	return update
 }

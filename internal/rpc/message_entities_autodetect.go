@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/owpengram/owpengram-td/tg"
@@ -32,7 +33,9 @@ func augmentAutoEntities(message string, entities []tg.MessageEntityClass, appLi
 	// 跳过下面各检测器对全文的扫描与区间分配(纯文本发送零额外开销)。裸域名 URL 只需
 	// 一个 '.' 即可触发（如 github.com），进入检测后仍会做 TLD/边界校验；email/phone
 	// 未实现故不在触发集内。
-	if message == "" || !strings.ContainsAny(message, "@#$/.") {
+	// A bank card number only triggers at 13+ digits (the official server sends
+	// messageEntityBankCard; TDLib does not detect cards in received messages).
+	if message == "" || (!strings.ContainsAny(message, "@#$/.") && !domain.MayContainBankCardNumber(message)) {
 		return entities
 	}
 	type interval struct{ start, end int }
@@ -104,7 +107,17 @@ func augmentAutoEntities(message string, entities []tg.MessageEntityClass, appLi
 	}
 	out := make([]tg.MessageEntityClass, 0, len(entities)+len(extra))
 	out = append(out, entities...)
-	return append(out, extra...)
+	out = append(out, extra...)
+	// Same order Telegram sends: by offset, the longer (outer) one first.
+	// Clients skip an entity that starts before the previous one, so an
+	// auto-detected /command appended after a later bold span would not show.
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].GetOffset() != out[j].GetOffset() {
+			return out[i].GetOffset() < out[j].GetOffset()
+		}
+		return out[i].GetLength() > out[j].GetLength()
+	})
+	return out
 }
 
 func (r *Router) augmentAutoEntities(message string, entities []tg.MessageEntityClass) []tg.MessageEntityClass {

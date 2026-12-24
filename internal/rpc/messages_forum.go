@@ -145,6 +145,12 @@ func editForumTopicUpdate(channelID int64, edit domain.EditChannelForumTopicRequ
 	if edit.Hidden != nil {
 		update.SetHidden(topic.Hidden)
 	}
+	// wave3-small: on General, hiding also closes and reopening also
+	// unhides, so both flags go out when either changed.
+	if edit.TopicID == domain.ForumGeneralTopicID && (edit.Closed != nil || edit.Hidden != nil) {
+		update.SetClosed(topic.Closed)
+		update.SetHidden(topic.Hidden)
+	}
 	return update
 }
 
@@ -352,7 +358,7 @@ func (r *Router) onMessagesGetForumTopics(ctx context.Context, req *tg.MessagesG
 			}
 		}
 	}
-	return r.forumTopicsResponse(ctx, userID, view, list, includeGeneral), nil
+	return r.applyForumTopicNotifySettings(ctx, userID, view.Channel.ID, r.forumTopicsResponse(ctx, userID, view, list, includeGeneral))
 }
 
 func (r *Router) onMessagesGetForumTopicsByID(ctx context.Context, req *tg.MessagesGetForumTopicsByIDRequest) (*tg.MessagesForumTopics, error) {
@@ -399,7 +405,7 @@ func (r *Router) onMessagesGetForumTopicsByID(ctx context.Context, req *tg.Messa
 			return nil, forumTopicError(err)
 		}
 	}
-	return r.forumTopicsByIDResponse(ctx, userID, view, list, includeGeneral, requestedIDs), nil
+	return r.applyForumTopicNotifySettings(ctx, userID, view.Channel.ID, r.forumTopicsByIDResponse(ctx, userID, view, list, includeGeneral, requestedIDs))
 }
 
 // forumTopicsByIDResponse keeps the request's unique ID order and returns one
@@ -520,12 +526,18 @@ func (r *Router) forumTopicsResponse(ctx context.Context, userID int64, view dom
 }
 
 func tgForumGeneralTopic(viewerUserID int64, view domain.ChannelView, topic domain.ChannelForumTopic) *tg.ForumTopic {
+	title := topic.Title // wave3-small: the stored General title and state
+	if title == "" {
+		title = domain.DefaultGeneralForumTopicTitle
+	}
 	return &tg.ForumTopic{
 		My:                   view.Channel.CreatorUserID == viewerUserID && viewerUserID != 0,
+		Closed:               topic.Closed,
+		Hidden:               topic.Hidden,
 		ID:                   forumGeneralTopicID,
 		Date:                 view.Channel.Date,
 		Peer:                 &tg.PeerChannel{ChannelID: view.Channel.ID},
-		Title:                "General",
+		Title:                title,
 		IconColor:            forumGeneralIconColor,
 		TopMessage:           topic.TopMessageID,
 		ReadInboxMaxID:       topic.ReadInboxMaxID,

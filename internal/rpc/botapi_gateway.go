@@ -14,6 +14,17 @@ import (
 	"telesrv/internal/store"
 )
 
+// BotAPIAvailableGifts implements Bot API getAvailableGifts over the same
+// catalog payments.getStarGifts serves. Sold-out/unreleased gifts are kept:
+// remaining_count tells a bot "sold out" from "gone"; availability is
+// enforced at purchase time. Ported from gramsrv a3036868.
+func (r *Router) BotAPIAvailableGifts(ctx context.Context) ([]domain.StarGift, error) {
+	if r == nil || r.deps.Gifts == nil {
+		return nil, errors.New("STAR_GIFT_UNAVAILABLE")
+	}
+	return r.deps.Gifts.Catalog(ctx)
+}
+
 var botAPIAuthKeyID = [8]byte{'B', 'O', 'T', 'A', 'P', 'I', 0, 1}
 
 const botAPIChannelChatIDBase int64 = 1000000000000
@@ -91,6 +102,25 @@ func (r *Router) AcquireBotAPIPollLease(ctx context.Context, botID int64, owner 
 		return true, nil
 	}
 	return leases.AcquireBotAPIPollLease(ctx, botID, owner, ttl)
+}
+
+// TakeOverBotAPIPollLease gives the getUpdates lease to the newest request.
+// Without a takeover-capable store it acquires the lease when it is free and
+// otherwise leaves it to its current owner.
+func (r *Router) TakeOverBotAPIPollLease(ctx context.Context, botID int64, owner string, ttl time.Duration) error {
+	if takeover, ok := r.deps.BotAPIUpdates.(store.BotAPIPollLeaseTakeoverStore); ok && botID > 0 {
+		return takeover.TakeOverBotAPIPollLease(ctx, botID, owner, ttl)
+	}
+	_, err := r.AcquireBotAPIPollLease(ctx, botID, owner, ttl)
+	return err
+}
+
+// RenewBotAPIPollLease extends a getUpdates lease while owner still holds it.
+func (r *Router) RenewBotAPIPollLease(ctx context.Context, botID int64, owner string, ttl time.Duration) (bool, error) {
+	if takeover, ok := r.deps.BotAPIUpdates.(store.BotAPIPollLeaseTakeoverStore); ok && botID > 0 {
+		return takeover.RenewBotAPIPollLease(ctx, botID, owner, ttl)
+	}
+	return r.AcquireBotAPIPollLease(ctx, botID, owner, ttl)
 }
 
 func (r *Router) ReleaseBotAPIPollLease(ctx context.Context, botID int64, owner string) error {
@@ -174,8 +204,10 @@ func (r *Router) ConfirmBotAPIWebhookDelivery(ctx context.Context, botID, update
 
 // BotAPISendMessage sends a text message as a bot through the normal private
 // or channel message state machine. Positive chat_id is a user private chat;
-// -1000000000000-channel_id is a supergroup/channel chat.
-func (r *Router) BotAPISendMessage(ctx context.Context, botID, chatID int64, text string, entities []domain.MessageEntity, replyMarkup *domain.MessageReplyMarkup, disableWebPagePreview, silent bool, replyToMessageID int) (domain.Message, error) {
+// -1000000000000-channel_id is a supergroup/channel chat. The link preview
+// follows link_preview_options like messages.sendMessage follows no_webpage
+// and invert_media.
+func (r *Router) BotAPISendMessage(ctx context.Context, botID, chatID int64, text string, entities []domain.MessageEntity, replyMarkup *domain.MessageReplyMarkup, opts domain.BotAPISendOptions) (domain.Message, error) {
 	if r == nil || botID == 0 {
 		return domain.Message{}, errors.New("BOT_INVALID")
 	}
@@ -195,45 +227,23 @@ func (r *Router) BotAPISendMessage(ctx context.Context, botID, chatID int64, tex
 	if utf8.RuneCountInString(text) > domain.MaxMessageTextLength {
 		return domain.Message{}, errors.New("MESSAGE_TOO_LONG")
 	}
-	var reply *domain.MessageReply
-	if replyToMessageID > 0 {
-		reply = &domain.MessageReply{Peer: peer, MessageID: replyToMessageID}
-	}
-	if peer.Type == domain.PeerTypeChannel {
-		return r.botAPISendChannelMessage(ctx, botID, peer.ID, text, entities, nil, nil, replyMarkup, silent, false, reply)
-	}
-	if r.deps.Messages == nil {
-		return domain.Message{}, errors.New("BOT_INVALID")
-	}
-	if r.deps.Users != nil && peer.ID != botID {
-		if _, found, err := r.deps.Users.ByID(ctx, botID, peer.ID); err != nil {
-			return domain.Message{}, err
-		} else if !found {
-			return domain.Message{}, errors.New("CHAT_ID_INVALID")
-		}
-	}
-	res, err := r.deps.Messages.SendPrivateText(ctx, botID, domain.SendPrivateTextRequest{
-		SenderUserID:    botID,
-		RecipientUserID: peer.ID,
-		RandomID:        randomNonZeroInt64(),
-		Message:         text,
-		Entities:        append([]domain.MessageEntity(nil), entities...),
-		Silent:          silent,
-		ReplyTo:         reply,
-		Date:            int(time.Now().Unix()),
-		ReplyMarkup:     replyMarkup,
-	})
-	if err != nil {
+	// 服务端自动实体补全必须早于私聊/频道分流，两条写路径落同一份结果。
+	entities = r.augmentBotAPIAutoEntities(text, entities)
+	// Bots are not Premium: their custom emoji are dropped (premium_gating_emoji.go).
+	var err error
+	if entities, err = r.gateCustomEmojiDomainEntities(ctx, botID, peer, entities); err != nil {
 		return domain.Message{}, err
 	}
-	return res.SenderMessage, nil
+	return r.botAPIDeliver(ctx, botID, peer, botAPIOutgoing{
+		text: text, entities: entities, media: r.botAPILinkPreviewMedia(ctx, text, entities, opts.LinkPreview),
+	}, replyMarkup, opts)
 }
 
 // BotAPISendRichMessage sends one durable rich message through the same
 // private/channel state machines as messages.sendMessage. The HTTP input is
 // parsed into canonical PageBlocks before any message row, pts or outbox entry
 // is written.
-func (r *Router) BotAPISendRichMessage(ctx context.Context, botID, chatID int64, input domain.BotAPIRichMessageInput, replyMarkup *domain.MessageReplyMarkup, silent, noForwards bool, replyToMessageID int, effectID int64) (domain.Message, error) {
+func (r *Router) BotAPISendRichMessage(ctx context.Context, botID, chatID int64, input domain.BotAPIRichMessageInput, replyMarkup *domain.MessageReplyMarkup, opts domain.BotAPISendOptions) (domain.Message, error) {
 	if r == nil || botID == 0 {
 		return domain.Message{}, errors.New("BOT_INVALID")
 	}
@@ -247,7 +257,7 @@ func (r *Router) BotAPISendRichMessage(ctx context.Context, botID, chatID int64,
 	if err := r.validateReplyMarkupForPeer(ctx, botID, peer, replyMarkup); err != nil {
 		return domain.Message{}, err
 	}
-	if effectID != 0 && (peer.Type != domain.PeerTypeUser || r.messageEffectInvalid(ctx, effectID)) {
+	if opts.EffectID != 0 && (peer.Type != domain.PeerTypeUser || r.messageEffectInvalid(ctx, opts.EffectID)) {
 		return domain.Message{}, effectIDInvalidErr()
 	}
 	wire, err := tgInputRichMessageFromBotAPI(input)
@@ -261,38 +271,16 @@ func (r *Router) BotAPISendRichMessage(ctx context.Context, botID, chatID int64,
 	if richMessage.IsZero() {
 		return domain.Message{}, richMessageInvalidErr()
 	}
-	var reply *domain.MessageReply
-	if replyToMessageID > 0 {
-		reply = &domain.MessageReply{Peer: peer, MessageID: replyToMessageID}
-	}
-	if peer.Type == domain.PeerTypeChannel {
-		return r.botAPISendChannelMessage(ctx, botID, peer.ID, "", nil, nil, richMessage, replyMarkup, silent, noForwards, reply)
-	}
-	if r.deps.Messages == nil {
-		return domain.Message{}, errors.New("BOT_INVALID")
-	}
-	if r.deps.Users != nil && peer.ID != botID {
-		if _, found, err := r.deps.Users.ByID(ctx, botID, peer.ID); err != nil {
-			return domain.Message{}, err
-		} else if !found {
-			return domain.Message{}, errors.New("CHAT_ID_INVALID")
-		}
-	}
-	res, err := r.deps.Messages.SendPrivateText(ctx, botID, domain.SendPrivateTextRequest{
-		SenderUserID: botID, RecipientUserID: peer.ID, RandomID: randomNonZeroInt64(),
-		RichMessage: richMessage, Silent: silent, NoForwards: noForwards, ReplyTo: reply,
-		Date: int(time.Now().Unix()), ReplyMarkup: replyMarkup, Effect: effectID,
-	})
-	if err != nil {
-		return domain.Message{}, err
-	}
-	return res.SenderMessage, nil
+	return r.botAPIDeliver(ctx, botID, peer, botAPIOutgoing{rich: richMessage}, replyMarkup, opts)
 }
 
-// BotAPISendMedia sends a photo/document message through the same files service
-// and private/channel message state machines used by MTProto sendMedia.
-func (r *Router) BotAPISendMedia(ctx context.Context, botID, chatID int64, kind, locationKey, remoteURL, fileName, mimeType string, fileBytes []byte, caption string, entities []domain.MessageEntity, replyMarkup *domain.MessageReplyMarkup, silent bool, replyToMessageID int) (domain.Message, error) {
-	if r == nil || r.deps.Files == nil || botID == 0 {
+// BotAPISendMedia sends one Bot API media message (sendPhoto, sendDocument,
+// sendAudio, sendVideo, sendAnimation, sendVoice, sendVideoNote, sendSticker,
+// sendLivePhoto, and the request-described sendLocation / sendVenue /
+// sendContact) through the same files service and private/channel message
+// state machines used by MTProto sendMedia.
+func (r *Router) BotAPISendMedia(ctx context.Context, botID, chatID int64, input domain.BotAPISendMediaInput, replyMarkup *domain.MessageReplyMarkup, opts domain.BotAPISendOptions) (domain.Message, error) {
+	if r == nil || botID == 0 || (input.DirectMedia == nil && r.deps.Files == nil) {
 		return domain.Message{}, errors.New("BOT_INVALID")
 	}
 	peer, ok := botAPIPeerFromChatID(chatID)
@@ -305,46 +293,86 @@ func (r *Router) BotAPISendMedia(ctx context.Context, botID, chatID int64, kind,
 	if err := r.validateReplyMarkupForPeer(ctx, botID, peer, replyMarkup); err != nil {
 		return domain.Message{}, err
 	}
+	caption := input.Caption
 	if utf8.RuneCountInString(caption) > domain.MaxMessageTextLength {
 		return domain.Message{}, errors.New("MESSAGE_TOO_LONG")
 	}
-	media, err := r.botAPIMedia(ctx, botID, kind, locationKey, remoteURL, fileName, mimeType, fileBytes)
+	// caption 与正文同口径：/buy 等命令、@mention、裸域名都要有服务端实体才蓝显。
+	entities := r.augmentBotAPIAutoEntities(caption, input.Entities)
+	entities, err := r.gateCustomEmojiDomainEntities(ctx, botID, peer, entities)
 	if err != nil {
 		return domain.Message{}, err
 	}
-	var reply *domain.MessageReply
-	if replyToMessageID > 0 {
-		reply = &domain.MessageReply{Peer: peer, MessageID: replyToMessageID}
-	}
-	if peer.Type == domain.PeerTypeChannel {
-		return r.botAPISendChannelMessage(ctx, botID, peer.ID, caption, entities, media, nil, replyMarkup, silent, false, reply)
-	}
-	if r.deps.Messages == nil {
-		return domain.Message{}, errors.New("BOT_INVALID")
-	}
-	if r.deps.Users != nil && peer.ID != botID {
-		if _, found, err := r.deps.Users.ByID(ctx, botID, peer.ID); err != nil {
+	// Refuse a private recipient before fetching or storing any media.
+	if peer.Type == domain.PeerTypeUser && r.deps.Messages != nil {
+		if err := r.botAPICheckPrivateRecipient(ctx, botID, peer.ID); err != nil {
 			return domain.Message{}, err
-		} else if !found {
-			return domain.Message{}, errors.New("CHAT_ID_INVALID")
 		}
 	}
-	res, err := r.deps.Messages.SendPrivateText(ctx, botID, domain.SendPrivateTextRequest{
-		SenderUserID:    botID,
-		RecipientUserID: peer.ID,
-		RandomID:        randomNonZeroInt64(),
-		Message:         caption,
-		Entities:        append([]domain.MessageEntity(nil), entities...),
-		Media:           media,
-		Silent:          silent,
-		ReplyTo:         reply,
-		Date:            int(time.Now().Unix()),
-		ReplyMarkup:     replyMarkup,
-	})
-	if err != nil {
-		return domain.Message{}, err
+	var media *domain.MessageMedia
+	if input.DirectMedia != nil {
+		media = botAPIDirectMedia(*input.DirectMedia)
+		if media == nil {
+			return domain.Message{}, errors.New("MEDIA_INVALID")
+		}
+	} else {
+		media, err = r.botAPIFileMedia(ctx, botID, input.Kind, input.File, input.SecondaryFile)
+		if err != nil {
+			return domain.Message{}, err
+		}
 	}
-	return res.SenderMessage, nil
+	switch input.Kind {
+	case "photo", "live_photo", "video", "animation":
+		// has_spoiler and show_caption_above_media exist only for these.
+		media.Spoiler = opts.Spoiler
+		media.InvertMedia = opts.InvertMedia && caption != ""
+	}
+	return r.botAPIDeliver(ctx, botID, peer, botAPIOutgoing{text: caption, entities: entities, media: media}, replyMarkup, opts)
+}
+
+// botAPIDirectMedia copies request-described media (location, live
+// location, venue, contact) and gives its geo point the access hash MTProto
+// clients expect, as messages.sendMedia does.
+func botAPIDirectMedia(in domain.MessageMedia) *domain.MessageMedia {
+	media := in
+	switch media.Kind {
+	case domain.MessageMediaKindGeo:
+		if media.Geo == nil {
+			return nil
+		}
+		geo := *media.Geo
+		media.Geo = &geo
+		if geo.AccessHash == 0 {
+			media.Geo.AccessHash, _ = randomGeoAccessHash()
+		}
+	case domain.MessageMediaKindGeoLive:
+		if media.GeoLive == nil {
+			return nil
+		}
+		live := *media.GeoLive
+		media.GeoLive = &live
+		if live.Geo.AccessHash == 0 {
+			media.GeoLive.Geo.AccessHash, _ = randomGeoAccessHash()
+		}
+	case domain.MessageMediaKindVenue:
+		if media.Venue == nil {
+			return nil
+		}
+		venue := *media.Venue
+		media.Venue = &venue
+		if venue.Geo.AccessHash == 0 {
+			media.Venue.Geo.AccessHash, _ = randomGeoAccessHash()
+		}
+	case domain.MessageMediaKindContact:
+		if media.Contact == nil {
+			return nil
+		}
+		contact := *media.Contact
+		media.Contact = &contact
+	default:
+		return nil
+	}
+	return &media
 }
 
 func (r *Router) BotAPISendEphemeral(ctx context.Context, input domain.BotAPIEphemeralSendInput) (domain.EphemeralMessage, error) {
@@ -362,7 +390,9 @@ func (r *Router) BotAPISendEphemeral(ctx context.Context, input domain.BotAPIEph
 		return domain.EphemeralMessage{}, err
 	}
 	baseContent := domain.EphemeralContent{
-		Message: input.Text, Entities: append([]domain.MessageEntity(nil), input.Entities...), ReplyMarkup: input.ReplyMarkup,
+		Message:     input.Text,
+		Entities:    r.augmentBotAPIAutoEntities(input.Text, append([]domain.MessageEntity(nil), input.Entities...)),
+		ReplyMarkup: input.ReplyMarkup,
 	}
 	if !utf8.ValidString(baseContent.Message) || utf8.RuneCountInString(baseContent.Message) > domain.MaxMessageTextLength || len(baseContent.Entities) > domain.MaxMessageEntityCount ||
 		!validEphemeralEntityBounds(baseContent.Message, baseContent.Entities) {
@@ -383,7 +413,7 @@ func (r *Router) BotAPISendEphemeral(ctx context.Context, input domain.BotAPIEph
 				content.Media.Venue.Geo.AccessHash, _ = randomGeoAccessHash()
 			}
 		} else if input.Kind != "message" {
-			media, err := r.botAPIEphemeralMedia(buildCtx, input.BotUserID, input.Kind, input.File, input.SecondaryFile)
+			media, err := r.botAPIFileMedia(buildCtx, input.BotUserID, input.Kind, input.File, input.SecondaryFile)
 			if err != nil {
 				return domain.EphemeralContent{}, err
 			}
@@ -418,13 +448,16 @@ func (r *Router) BotAPIEditEphemeral(ctx context.Context, input domain.BotAPIEph
 			return false, err
 		}
 	}
+	if fields.SetMessage {
+		fields.Entities = r.augmentBotAPIAutoEntities(fields.Message, fields.Entities)
+	}
 	if fields.SetMessage && (!utf8.ValidString(fields.Message) || !validEphemeralEntityBounds(fields.Message, fields.Entities) || utf8.RuneCountInString(fields.Message) > domain.MaxMessageTextLength) {
 		return false, errors.New("ENTITY_BOUNDS_INVALID")
 	}
 	message, err := r.deps.Ephemeral.EditFieldsFromBotLazy(ctx, input.BotUserID, input.ReceiverUserID, peer, input.MessageID, input.Mode, func(buildCtx context.Context) (domain.EditEphemeralFields, error) {
 		built := fields
 		if input.MediaKind != "" {
-			media, err := r.botAPIEphemeralMedia(buildCtx, input.BotUserID, input.MediaKind, input.File, input.SecondaryFile)
+			media, err := r.botAPIFileMedia(buildCtx, input.BotUserID, input.MediaKind, input.File, input.SecondaryFile)
 			if err != nil {
 				return domain.EditEphemeralFields{}, err
 			}
@@ -480,7 +513,10 @@ func ephemeralBotAPIError(err error) error {
 	}
 }
 
-func (r *Router) botAPIEphemeralMedia(ctx context.Context, botID int64, kind string, file, secondary domain.BotAPIFileInput) (*domain.MessageMedia, error) {
+// botAPIFileMedia builds the media of a Bot API file send (ordinary or
+// ephemeral): photos through the photo pipeline, everything else as a
+// document with the attributes of its kind.
+func (r *Router) botAPIFileMedia(ctx context.Context, botID int64, kind string, file, secondary domain.BotAPIFileInput) (*domain.MessageMedia, error) {
 	if kind == "live_photo" {
 		photo, err := r.botAPIMedia(ctx, botID, "photo", file.LocationKey, file.RemoteURL, file.FileName, file.MimeType, file.Bytes)
 		if err != nil {
@@ -504,6 +540,7 @@ func (r *Router) botAPIDocumentMedia(ctx context.Context, botID int64, kind stri
 	if r.deps.Files == nil {
 		return nil, errors.New("MEDIA_INVALID")
 	}
+	file = botAPIProbeUpload(kind, file)
 	attrs, forceFile, ok := botAPIDocumentKindAttributes(kind, file)
 	if !ok {
 		return nil, errors.New("MEDIA_INVALID")
@@ -517,6 +554,7 @@ func (r *Router) botAPIDocumentMedia(ctx context.Context, botID int64, kind stri
 		// already carries the animated attribute.
 		document, err = r.deps.Files.CreateDocumentFromBytes(ctx, file.Bytes, domain.DocumentSpec{
 			MimeType: file.MimeType, Attributes: attrs, ForceFile: forceFile, NosoundVideo: kind == "video",
+			ThumbBytes: botAPIDocumentThumbnail(kind, file),
 		})
 	case file.RemoteURL != "":
 		document, err = r.deps.Files.CreateDocumentFromURL(ctx, file.RemoteURL)
@@ -540,7 +578,11 @@ func (r *Router) botAPIDocumentMedia(ctx context.Context, botID int64, kind stri
 	if !botAPIDocumentMatchesKind(document, kind) {
 		return nil, errors.New("MEDIA_INVALID")
 	}
-	return messageMediaFromDocument(document, false, 0), nil
+	media := messageMediaFromDocument(document, false, 0)
+	if err := r.botAPIApplyVideoCover(ctx, botID, kind, file, media); err != nil {
+		return nil, err
+	}
+	return media, nil
 }
 
 func botAPIDocumentKindAttributes(kind string, file domain.BotAPIFileInput) ([]domain.DocumentAttribute, bool, bool) {
@@ -567,7 +609,10 @@ func botAPIDocumentKindAttributes(kind string, file domain.BotAPIFileInput) ([]d
 	case "sticker":
 		return append(filename, domain.DocumentAttribute{Kind: domain.DocAttrSticker, W: w, H: h, Alt: file.Emoji}), false, true
 	case "video":
-		return append(filename, domain.DocumentAttribute{Kind: domain.DocAttrVideo, W: w, H: h, Duration: float64(duration), SupportsStreaming: true}), false, true
+		// supports_streaming: the server default is streamable; an explicit
+		// false from the bot is kept, as MTProto keeps the client's flag.
+		streaming := !file.SupportsStreamingSet || file.SupportsStreaming
+		return append(filename, domain.DocumentAttribute{Kind: domain.DocAttrVideo, W: w, H: h, Duration: float64(duration), SupportsStreaming: streaming}), false, true
 	case "video_note":
 		return append(filename, domain.DocumentAttribute{Kind: domain.DocAttrVideo, W: w, H: h, Duration: float64(duration), RoundMessage: true, SupportsStreaming: true}), false, true
 	case "voice":
@@ -636,18 +681,24 @@ func botAPIPeerFromChatID(chatID int64) (domain.Peer, bool) {
 }
 
 func (r *Router) botAPISendChannelMessage(ctx context.Context, botID, channelID int64, text string, entities []domain.MessageEntity, media *domain.MessageMedia, richMessage *domain.MessageRichMessage, replyMarkup *domain.MessageReplyMarkup, silent, noForwards bool, reply *domain.MessageReply) (domain.Message, error) {
+	return r.botAPISendChannelOutgoing(ctx, botID, channelID, botAPIOutgoing{text: text, entities: entities, media: media, rich: richMessage}, replyMarkup, silent, noForwards, reply)
+}
+
+func (r *Router) botAPISendChannelOutgoing(ctx context.Context, botID, channelID int64, out botAPIOutgoing, replyMarkup *domain.MessageReplyMarkup, silent, noForwards bool, reply *domain.MessageReply) (domain.Message, error) {
 	if r.deps.Channels == nil {
 		return domain.Message{}, errors.New("CHAT_ID_INVALID")
 	}
-	mentionUserIDs := r.mentionUserIDsFromDomain(ctx, botID, text, entities)
+	mentionUserIDs := r.mentionUserIDsFromDomain(ctx, botID, out.text, out.entities)
 	res, err := r.deps.Channels.SendMessage(ctx, botID, domain.SendChannelMessageRequest{
 		UserID:              botID,
 		ChannelID:           channelID,
 		RandomID:            randomNonZeroInt64(),
-		Message:             text,
-		Entities:            append([]domain.MessageEntity(nil), entities...),
-		Media:               media,
-		RichMessage:         richMessage,
+		Message:             out.text,
+		Entities:            append([]domain.MessageEntity(nil), out.entities...),
+		Media:               out.media,
+		RichMessage:         out.rich,
+		Forward:             out.forward,
+		GroupedID:           out.groupedID,
 		MentionUserIDs:      mentionUserIDs,
 		SkipRecipientLookup: true,
 		PostAuthor:          r.channelPostAuthorName(ctx, botID),
@@ -658,6 +709,9 @@ func (r *Router) botAPISendChannelMessage(ctx context.Context, botID, channelID 
 		Date:                int(time.Now().Unix()),
 	})
 	if err != nil {
+		if mapped, ok := r.botAPIChannelAccessErr(ctx, channelID, err); ok {
+			return domain.Message{}, mapped
+		}
 		return domain.Message{}, botAPIChannelSendErr(err)
 	}
 	if !res.Duplicate {
@@ -669,10 +723,7 @@ func (r *Router) botAPISendChannelMessage(ctx context.Context, botID, channelID 
 }
 
 func botAPIMessageFromChannel(botID int64, msg domain.ChannelMessage) domain.Message {
-	from := msg.From
-	if from.Type == "" && msg.SenderUserID != 0 {
-		from = domain.Peer{Type: domain.PeerTypeUser, ID: msg.SenderUserID}
-	}
+	from := botAPIChannelMessageSender(msg)
 	return domain.Message{
 		ID:          msg.ID,
 		RandomID:    msg.RandomID,
@@ -699,6 +750,14 @@ func botAPIMessageFromChannel(botID int64, msg domain.ChannelMessage) domain.Mes
 		ReplyMarkup: msg.ReplyMarkup,
 		RichMessage: msg.RichMessage,
 		Pinned:      msg.Pinned,
+		PostAuthor:  msg.PostAuthor,
+		// wave2-updates: service actions reach the bot as Message fields.
+		ChannelAction: msg.Action,
+		// wave4-content: direct messages topic and suggested post state.
+		SavedPeer:     msg.SavedPeer,
+		SuggestedPost: msg.SuggestedPost,
+		// wave5-guest: who called the guest bot that posted it.
+		GuestCallerUserID: msg.GuestBotCaller(),
 	}
 }
 
@@ -710,6 +769,8 @@ func botAPIChannelSendErr(err error) error {
 		return errors.New("CHAT_ID_INVALID")
 	case errors.Is(err, domain.ErrChannelWriteForbidden):
 		return errors.New("CHAT_WRITE_FORBIDDEN")
+	case errors.Is(err, domain.ErrForumTopicClosed): // wave4-misc
+		return domain.ErrForumTopicClosed
 	case errors.Is(err, domain.ErrChannelAdminRequired):
 		return errors.New("CHAT_ADMIN_REQUIRED")
 	case errors.Is(err, domain.ErrReplyMessageIDInvalid):
@@ -719,6 +780,8 @@ func botAPIChannelSendErr(err error) error {
 	}
 }
 
+// botAPIMedia builds photo media from an upload, a URL or a photo file_id;
+// every other kind is a document (botAPIDocumentMedia).
 func (r *Router) botAPIMedia(ctx context.Context, botID int64, kind, locationKey, remoteURL, fileName, mimeType string, fileBytes []byte) (*domain.MessageMedia, error) {
 	ctx = domain.WithContentUploader(ctx, botID)
 	switch kind {
@@ -747,35 +810,6 @@ func (r *Router) botAPIMedia(ctx context.Context, botID int64, kind, locationKey
 			return nil, botAPIMediaErr(err)
 		}
 		return &domain.MessageMedia{Kind: domain.MessageMediaKindPhoto, Photo: &photo}, nil
-	case "document":
-		var doc domain.Document
-		var err error
-		switch {
-		case len(fileBytes) > 0:
-			doc, err = r.deps.Files.CreateDocumentFromBytes(ctx, fileBytes, domain.DocumentSpec{
-				MimeType:   mimeType,
-				Attributes: botAPIDocumentAttributes(fileName),
-				ForceFile:  true,
-			})
-		case remoteURL != "":
-			doc, err = r.deps.Files.CreateDocumentFromURL(ctx, remoteURL)
-		case locationKey != "":
-			id, ok := botAPIDocumentID(locationKey)
-			if !ok {
-				return nil, errors.New("FILE_ID_INVALID")
-			}
-			var found bool
-			doc, found, err = r.deps.Files.GetDocument(ctx, id)
-			if err == nil && !found {
-				err = errors.New("FILE_ID_INVALID")
-			}
-		default:
-			err = errors.New("FILE_ID_INVALID")
-		}
-		if err != nil {
-			return nil, botAPIMediaErr(err)
-		}
-		return &domain.MessageMedia{Kind: domain.MessageMediaKindDocument, Document: &doc}, nil
 	default:
 		return nil, errors.New("MEDIA_INVALID")
 	}
@@ -822,13 +856,19 @@ func botAPIMediaErr(err error) error {
 	return errors.New("MEDIA_INVALID")
 }
 
-// BotAPIEditMessageText edits a bot-owned private text message through the
-// normal durable edit state machine. Positive chat_id is a private user chat.
+// BotAPIEditMessageText edits a bot-owned text message through the normal
+// durable edit state machine. Positive chat_id is a private user chat,
+// -1000000000000-channel_id a supergroup or channel (the same channel edit
+// path as the rich and caption edits).
 func (r *Router) BotAPIEditMessageText(ctx context.Context, botID, chatID int64, messageID int, text string, entities []domain.MessageEntity, setReplyMarkup bool, replyMarkup *domain.MessageReplyMarkup, disableWebPagePreview bool) (domain.Message, error) {
-	if r == nil || r.deps.Messages == nil || botID == 0 {
+	if conn, ok := domain.BotAPIBusinessConnectionFrom(ctx); ok { // wave4-business
+		return r.businessEditText(ctx, botID, conn, chatID, messageID, text, entities, setReplyMarkup, replyMarkup)
+	}
+	if r == nil || botID == 0 {
 		return domain.Message{}, errors.New("BOT_INVALID")
 	}
-	if chatID <= 0 {
+	peer, ok := botAPIPeerFromChatID(chatID)
+	if !ok {
 		return domain.Message{}, errors.New("CHAT_ID_INVALID")
 	}
 	if messageID <= 0 || messageID > domain.MaxMessageBoxID {
@@ -840,7 +880,6 @@ func (r *Router) BotAPIEditMessageText(ctx context.Context, botID, chatID int64,
 	if utf8.RuneCountInString(text) > domain.MaxMessageTextLength {
 		return domain.Message{}, errors.New("MESSAGE_TOO_LONG")
 	}
-	peer := domain.Peer{Type: domain.PeerTypeUser, ID: chatID}
 	if setReplyMarkup {
 		if err := domain.ValidateReplyMarkup(replyMarkup); err != nil {
 			return domain.Message{}, replyMarkupErr(err)
@@ -848,6 +887,22 @@ func (r *Router) BotAPIEditMessageText(ctx context.Context, botID, chatID int64,
 		if err := r.validateReplyMarkupForPeer(ctx, botID, peer, replyMarkup); err != nil {
 			return domain.Message{}, err
 		}
+	}
+	entities = r.augmentBotAPIAutoEntities(text, entities)
+	entities, err := r.gateCustomEmojiDomainEntities(ctx, botID, peer, entities)
+	if err != nil {
+		return domain.Message{}, err
+	}
+	if peer.Type == domain.PeerTypeChannel {
+		return r.botAPIEditChannelMessageText(ctx, botID, peer.ID, messageID, text, entities, setReplyMarkup, replyMarkup)
+	}
+	if r.deps.Messages == nil {
+		return domain.Message{}, errors.New("BOT_INVALID")
+	}
+	// Private ids are per-box: the message must belong to this chat
+	// ("message to edit not found" otherwise), never to another user's chat.
+	if _, err := r.botAPISentMessage(ctx, botID, peer, messageID); err != nil {
+		return domain.Message{}, err
 	}
 	res, err := r.deps.Messages.EditMessage(ctx, botID, domain.EditMessageRequest{
 		OwnerUserID:    botID,
@@ -863,8 +918,9 @@ func (r *Router) BotAPIEditMessageText(ctx context.Context, botID, chatID int64,
 		SetRichMessage: true,
 	})
 	if err != nil {
-		return domain.Message{}, err
+		return domain.Message{}, messageEditErr(err)
 	}
+	r.enqueueBotAPIPrivateEditUpdatesAsync(ctx, res)
 	self := res.Self()
 	if self.Message.ID == 0 {
 		return domain.Message{}, errors.New("MESSAGE_ID_INVALID")
@@ -912,13 +968,16 @@ func (r *Router) BotAPIEditRichMessage(ctx context.Context, botID, chatID int64,
 			SetRichMessage: true, RichMessage: richMessage, EditDate: int(time.Now().Unix()),
 		})
 		if err != nil {
-			return domain.Message{}, channelEditErr(err)
+			return domain.Message{}, r.botAPIChannelEditErr(ctx, peer.ID, err)
 		}
 		r.enqueueChannelEditMessageFanout(ctx, botID, res)
 		return botAPIMessageFromChannel(botID, res.Message), nil
 	}
 	if r.deps.Messages == nil {
 		return domain.Message{}, errors.New("BOT_INVALID")
+	}
+	if _, err := r.botAPISentMessage(ctx, botID, peer, messageID); err != nil {
+		return domain.Message{}, err
 	}
 	res, err := r.deps.Messages.EditMessage(ctx, botID, domain.EditMessageRequest{
 		OwnerUserID: botID, Peer: peer, ID: messageID, Message: "", EditDate: int(time.Now().Unix()),
@@ -959,6 +1018,11 @@ func (r *Router) BotAPIEditInlineMessageText(ctx context.Context, botID int64, i
 		NoWebpage: disableWebPagePreview,
 	}
 	req.SetMessage(text)
+	// inline 消息同样由服务端补自动实体，否则 /buy 在 inline 结果里不蓝显。
+	entities, err := r.gateCustomEmojiDomainEntities(ctx, botID, domain.Peer{}, r.augmentBotAPIAutoEntities(text, entities))
+	if err != nil {
+		return false, err
+	}
 	if len(entities) > 0 {
 		req.SetEntities(tgMessageEntities(entities))
 	}
@@ -1000,32 +1064,29 @@ func (r *Router) BotAPIEditInlineRichMessage(ctx context.Context, botID int64, i
 	return r.onMessagesEditInlineBotMessage(WithUserID(ctx, botID), req)
 }
 
-// BotAPIDeleteMessage deletes a bot-owned private message with revoke=true so
-// the target user's MTProto clients observe the normal delete update.
-func (r *Router) BotAPIDeleteMessage(ctx context.Context, botID, chatID int64, messageID int) (bool, error) {
-	if r == nil || r.deps.Messages == nil || botID == 0 {
+// BotAPIAnswerCallbackQuery bridges Bot API answerCallbackQuery to the same
+// process-local callback registry used by messages.setBotCallbackAnswer.
+// BotAPIAnswerPreCheckoutQuery answers the Bot API answerPreCheckoutQuery. The
+// payment is held open for at most 10 seconds waiting for exactly this call, so an
+// answer that arrives late is rejected rather than silently applied.
+func (r *Router) BotAPIAnswerPreCheckoutQuery(ctx context.Context, botID int64, queryIDRaw string, ok bool, errorMessage string) (bool, error) {
+	if r == nil || r.preCheckouts == nil || botID == 0 {
 		return false, errors.New("BOT_INVALID")
 	}
-	if chatID <= 0 {
-		return false, errors.New("CHAT_ID_INVALID")
+	queryID, err := strconv.ParseInt(strings.TrimSpace(queryIDRaw), 10, 64)
+	if err != nil || queryID == 0 {
+		return false, errors.New("QUERY_ID_INVALID")
 	}
-	if messageID <= 0 || messageID > domain.MaxMessageBoxID {
-		return false, errors.New("MESSAGE_ID_INVALID")
+	errorMessage = strings.TrimSpace(errorMessage)
+	if !ok && utf8.RuneCountInString(errorMessage) > preCheckoutErrorMaxLen {
+		return false, errors.New("MESSAGE_TOO_LONG")
 	}
-	_, err := r.deps.Messages.DeleteMessages(ctx, botID, domain.DeleteMessagesRequest{
-		OwnerUserID: botID,
-		IDs:         []int{messageID},
-		Revoke:      true,
-		Date:        int(time.Now().Unix()),
-	})
-	if err != nil {
-		return false, err
+	if !r.preCheckouts.resolve(botID, queryID, domain.BotPreCheckoutAnswer{OK: ok, Error: errorMessage}) {
+		return false, errors.New("QUERY_ID_INVALID")
 	}
 	return true, nil
 }
 
-// BotAPIAnswerCallbackQuery bridges Bot API answerCallbackQuery to the same
-// process-local callback registry used by messages.setBotCallbackAnswer.
 func (r *Router) BotAPIAnswerCallbackQuery(ctx context.Context, botID int64, callbackQueryID, text, url string, showAlert bool, cacheTime int) (bool, error) {
 	if r == nil || r.callbacks == nil || botID == 0 {
 		return false, errors.New("BOT_INVALID")

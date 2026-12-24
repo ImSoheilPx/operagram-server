@@ -132,7 +132,15 @@ func (r *Router) onChannelsGetChannels(ctx context.Context, ids []tg.InputChanne
 			}
 			continue
 		}
-		if view, ok := byID[ref.ID]; ok && inputChannelAccessHashMatches(ref, view.Channel) {
+		if view, ok := byID[ref.ID]; ok {
+			if inputChannelAccessHashMatches(ref, view.Channel) {
+				chats = append(chats, tgChannelChatForView(userID, view))
+			}
+			continue
+		}
+		// Telegram returns a deleted channel as channelForbidden instead of
+		// omitting it; clients then drop the dialog.
+		if view, ok := r.deletedChannelForbiddenView(ctx, userID, ref); ok {
 			chats = append(chats, tgChannelChatForView(userID, view))
 		}
 	}
@@ -198,11 +206,15 @@ func (r *Router) onChannelsGetFullChannel(ctx context.Context, input tg.InputCha
 		r.applyNotifySettingsToChannelFull(ctx, userID, ref.ID, &full)
 		r.applyStarGiftsCountToChannelFull(ctx, ref.ID, &full)
 		r.applyBotVerificationToChannelFull(ctx, ref.ID, &full)
+		r.applyScopedBotCommandsToChannelFull(ctx, userID, ref.ID, cached.isAdmin, &full)
 		r.applyAndroidChannelReactionEditorCompat(ctx, &full, cached.canChangeInfo)
+		r.applyGroupStickerSetToChannelFull(ctx, ref.ID, channelFullChatIsMegagroup(cached.chats, ref.ID), cached.canChangeInfo, &full) // wave4-misc
+		// wave5-joinq
+		guardIDs := r.applyGuardBotToChannelFull(ctx, ref.ID, cached.isAdmin, &full)
 		chats := append([]tg.ChatClass(nil), cached.chats...)
 		chats = r.appendLinkedDiscussionChat(ctx, userID, ref.ID, chats)
 		r.trackChannelInterest(ctx, userID, ref.ID)
-		users := r.tgUsersForIDs(ctx, userID, cached.userIDs)
+		users := r.tgUsersForIDs(ctx, userID, append(append([]int64(nil), cached.userIDs...), guardIDs...))
 		r.applyPeerReadModels(ctx, userID, users, chats)
 		return &tg.MessagesChatFull{
 			FullChat: &full,
@@ -215,6 +227,9 @@ func (r *Router) onChannelsGetFullChannel(ctx context.Context, input tg.InputCha
 		return nil, err
 	}
 	full := tgChannelFull(view, r.cfg.PublicBaseURL)
+	if tab, ok := r.mainTabFor(ctx, domain.Peer{Type: domain.PeerTypeChannel, ID: view.Channel.ID}); ok {
+		full.SetMainTab(tab)
+	}
 	r.applyChannelStatsCapability(full)
 	r.applyStarGiftsCountToChannelFull(ctx, view.Channel.ID, full)
 	userIDs := []int64{view.Channel.CreatorUserID, view.Self.UserID}
@@ -239,6 +254,7 @@ func (r *Router) onChannelsGetFullChannel(ctx context.Context, input tg.InputCha
 	r.channelFullProjectionCache.StoreIfEpoch(userID, view.Channel.ID, channelFullProjection{
 		accessHash:    view.Channel.AccessHash,
 		canChangeInfo: canChangeInfo,
+		isAdmin:       channelMemberIsAdmin(view.Self),
 		full:          *full,
 		chats:         append([]tg.ChatClass(nil), chats...),
 		userIDs:       userIDs,
@@ -254,7 +270,11 @@ func (r *Router) onChannelsGetFullChannel(ctx context.Context, input tg.InputCha
 	// After StoreIfEpoch on purpose: the mark stays out of the per-(viewer,channel)
 	// projection cache so a revoked badge cannot outlive the change by a cache TTL.
 	r.applyBotVerificationToChannelFull(ctx, view.Channel.ID, full)
+	r.applyScopedBotCommandsToChannelFull(ctx, userID, view.Channel.ID, channelMemberIsAdmin(view.Self), full)
 	r.applyAndroidChannelReactionEditorCompat(ctx, full, canChangeInfo)
+	r.applyGroupStickerSetToChannelFull(ctx, view.Channel.ID, view.Channel.Megagroup, canChangeInfo, full) // wave4-misc
+	// wave5-joinq
+	userIDs = append(userIDs, r.applyGuardBotToChannelFull(ctx, view.Channel.ID, channelMemberIsAdmin(view.Self), full)...)
 	users := r.tgUsersForIDs(ctx, userID, userIDs)
 	r.applyPeerReadModels(ctx, userID, users, chats)
 	return &tg.MessagesChatFull{
@@ -300,7 +320,7 @@ func (r *Router) channelFullReadView(ctx context.Context, userID int64, input tg
 		view, err = r.deps.Channels.GetChannel(ctx, userID, ref.ID)
 	}
 	if err != nil {
-		return domain.ChannelView{}, channelInvalidErr(err)
+		return domain.ChannelView{}, r.channelLookupErr(ctx, userID, ref, err)
 	}
 	if !inputChannelAccessHashMatches(ref, view.Channel) {
 		return domain.ChannelView{}, channelInvalidErr(domain.ErrChannelPrivate)
@@ -367,6 +387,9 @@ func (r *Router) onChannelsGetSendAs(ctx context.Context, req *tg.ChannelsGetSen
 				extras := make([]domain.Channel, 0, len(owned))
 				for _, ch := range owned {
 					if ch.ID == 0 || ch.ID == view.Channel.ID {
+						continue
+					}
+					if r.senderChatBannedIn(ctx, view.Channel.ID, ch.ID) { // wave3-small
 						continue
 					}
 					sendAs := tg.SendAsPeer{Peer: &tg.PeerChannel{ChannelID: ch.ID}}

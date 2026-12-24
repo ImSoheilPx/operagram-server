@@ -16,10 +16,12 @@ func TestPhoneChangeStoreUpdatesUserWithoutPTSPostgres(t *testing.T) {
 	users := NewUserStore(pool)
 	changes := NewPhoneChangeStore(pool)
 	events := NewUpdateEventStore(pool)
-	suffix := time.Now().UnixNano() % 100_000
-	oldPhone := fmt.Sprintf("1661%05d01", suffix)
-	occupiedPhone := fmt.Sprintf("1661%05d02", suffix)
-	newPhone := fmt.Sprintf("1661%05d03", suffix)
+	suffix := time.Now().UnixNano() % 1_000_000_000
+	// +888 virtual login numbers: valid phones of any shape (an ordinary
+	// number must be possible under libphonenumber, "1661"+9+2 digits is not).
+	oldPhone := fmt.Sprintf("888%09d01", suffix)
+	occupiedPhone := fmt.Sprintf("888%09d02", suffix)
+	newPhone := fmt.Sprintf("888%09d03", suffix)
 	u1, err := users.Create(ctx, domain.User{AccessHash: 301, Phone: oldPhone, FirstName: "PhoneOne"})
 	if err != nil {
 		t.Fatalf("create user1: %v", err)
@@ -67,8 +69,10 @@ func TestPhoneChangeStoreUpdatesUserWithoutPTSPostgres(t *testing.T) {
 	if err != nil || retry.Changed || retry.User.Phone != newPhone {
 		t.Fatalf("idempotent retry = %+v err=%v", retry, err)
 	}
+	// updateUserPhone carries no pts (see the stored-events check above), so
+	// neither the change nor the retry may have produced one.
 	if pts, err := events.MaxContiguousPts(ctx, u1.ID); err != nil || pts != 0 {
-		t.Fatalf("pts after retry = %d err=%v", pts, err)
+		t.Fatalf("pts after retry = %d err=%v, want 0", pts, err)
 	}
 
 	// 冲突更新整体回滚：号码不变，也不产生 PTS/event。

@@ -331,6 +331,8 @@ func domainMarkupButton(btn tg.KeyboardInlineButton, buttonID int) (domain.Marku
 		return domain.MarkupButton{Type: domain.MarkupButtonSwitchInline, Text: btn.Text, Query: b.Query, SamePeer: b.SamePeer, PeerTypes: peerTypes, Style: style, IconCustomEmojiID: icon}, nil
 	case *tg.InlineButtonTypeCopy:
 		return domain.MarkupButton{Type: domain.MarkupButtonCopy, Text: btn.Text, CopyText: b.CopyText, Style: style, IconCustomEmojiID: icon}, nil
+	case *tg.InlineButtonTypeGame: // wave3-games
+		return domain.MarkupButton{Type: domain.MarkupButtonGame, Text: btn.Text, Style: style, IconCustomEmojiID: icon}, nil
 	default:
 		// webview/game/url_auth/request_*/switch_inline/buy 等 P3 未实现按钮类型。
 		return domain.MarkupButton{}, domain.ErrButtonTypeInvalid
@@ -451,6 +453,8 @@ func tgMarkupButton(btn domain.MarkupButton) tg.KeyboardInlineButton {
 		out.Type = &tg.InlineButtonTypeCopy{CopyText: btn.CopyText}
 	case domain.MarkupButtonBuy:
 		out.Type = &tg.InlineButtonTypeBuy{}
+	case domain.MarkupButtonGame: // wave3-games
+		out.Type = &tg.InlineButtonTypeGame{}
 	default: // callback
 		buttonType := &tg.InlineButtonTypeCallback{Data: btn.Data}
 		if btn.RequiresPassword {
@@ -543,6 +547,11 @@ func domainRequestPeerFilter(peerType tg.RequestPeerTypeClass) (string, *domain.
 			return "broadcast", nil
 		}
 		return "broadcast", filter
+	case *tg.RequestPeerTypeCreateBot: // wave5-managed
+		filter.BotManaged = v.BotManaged
+		filter.SuggestedName, _ = v.GetSuggestedName()
+		filter.SuggestedUsername, _ = v.GetSuggestedUsername()
+		return domain.RequestPeerTypeCreateBot, filter
 	default:
 		return "", nil
 	}
@@ -555,6 +564,18 @@ func botRequestPeerFilterZero(filter *domain.BotRequestPeerFilter) bool {
 
 func tgRequestPeerTypeWithFilter(kind string, filter *domain.BotRequestPeerFilter) tg.RequestPeerTypeClass {
 	switch kind {
+	case domain.RequestPeerTypeCreateBot: // wave5-managed
+		out := &tg.RequestPeerTypeCreateBot{}
+		if filter != nil {
+			out.BotManaged = filter.BotManaged
+			if filter.SuggestedName != "" {
+				out.SetSuggestedName(filter.SuggestedName)
+			}
+			if filter.SuggestedUsername != "" {
+				out.SetSuggestedUsername(filter.SuggestedUsername)
+			}
+		}
+		return out
 	case "chat":
 		out := &tg.RequestPeerTypeChat{}
 		if filter != nil {

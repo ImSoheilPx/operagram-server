@@ -118,10 +118,13 @@ func (s *ChannelStore) sendChannelMessageOnce(ctx context.Context, req domain.Se
 	if err != nil {
 		return domain.SendChannelMessageResult{}, err
 	}
+	if err := checkGeneralForumTopicOpen(ctx, tx, req, member, channel, fromBoostsApplied, replyTo); err != nil { // wave4-misc
+		return domain.SendChannelMessageResult{}, err
+	}
 	if _, err := messageMetadataParamsFrom(req.Silent, req.NoForwards, replyTo, req.Forward); err != nil {
 		return domain.SendChannelMessageResult{}, err
 	}
-	if wait := channelSlowModeWait(channel, member, req.Date); wait > 0 {
+	if wait := channelSlowModeWait(channel, member, req.Date); wait > 0 && req.GuestBotID == 0 { // wave5-guest: a guest answer is not the caller's own send
 		return domain.SendChannelMessageResult{}, domain.NewSlowModeWaitError(wait)
 	}
 	ttlPeriod := req.TTLPeriod
@@ -224,7 +227,7 @@ func (s *ChannelStore) sendChannelMessageOnce(ctx context.Context, req domain.Se
 		ID:                msgID,
 		RandomID:          req.RandomID,
 		SenderUserID:      req.UserID,
-		From:              domain.Peer{Type: domain.PeerTypeUser, ID: req.UserID},
+		From:              channelSendAuthor(req), // wave5-guest
 		Date:              req.Date,
 		Post:              channel.Broadcast,
 		PostAuthor:        channelPostAuthor(channel, req.PostAuthor),
@@ -294,9 +297,10 @@ func (s *ChannelStore) sendChannelMessageOnce(ctx context.Context, req domain.Se
 	// 回复某人 = 隐式 mention 该消息作者（官方语义：被回复者收到 @ 角标
 	// 且通知穿透群静音）。
 	if replyTo != nil && replyTo.MessageID > 0 {
-		if target, err := s.getChannelMessage(ctx, tx, req.ChannelID, replyTo.MessageID); err == nil &&
-			target.SenderUserID != 0 && target.SenderUserID != req.UserID {
-			mentionTargets = append(append([]int64(nil), mentionTargets...), target.SenderUserID)
+		if target, err := s.getChannelMessage(ctx, tx, req.ChannelID, replyTo.MessageID); err == nil {
+			if author := target.ReplyMentionUserID(); author != 0 && author != req.UserID {
+				mentionTargets = append(append([]int64(nil), mentionTargets...), author)
+			}
 		}
 	}
 	if channel.Broadcast && !channel.Megagroup {
@@ -317,11 +321,11 @@ func (s *ChannelStore) sendChannelMessageOnce(ctx context.Context, req domain.Se
 	channel.Pts = pts
 	if _, err := tx.Exec(ctx, `
 UPDATE channel_members
-SET slowmode_last_send_date = $3,
+SET slowmode_last_send_date = CASE WHEN $5 THEN slowmode_last_send_date ELSE $3 END,
     read_inbox_max_id = GREATEST(read_inbox_max_id, $4),
     unread_mark = false,
     updated_at = now()
-WHERE channel_id = $1 AND user_id = $2`, req.ChannelID, req.UserID, req.Date, msgID); err != nil {
+WHERE channel_id = $1 AND user_id = $2`, req.ChannelID, req.UserID, req.Date, msgID, req.GuestBotID != 0); err != nil { // wave5-guest
 		return domain.SendChannelMessageResult{}, fmt.Errorf("update channel member slowmode send date: %w", err)
 	}
 	// channel_dialogs.unread_mark 非 NULL 时会在读取路径遮蔽 members 的值
@@ -503,6 +507,12 @@ WHERE channel_id = $1 AND id = $2`, msg.ChannelID, msg.ID).Scan(
 }
 
 func (s *ChannelStore) insertServiceMessage(ctx context.Context, tx pgx.Tx, channel domain.Channel, senderUserID int64, date int, action domain.ChannelMessageAction) (domain.ChannelMessage, domain.ChannelUpdateEvent, error) {
+	return s.insertServiceMessageWithReply(ctx, tx, channel, senderUserID, date, action, nil, false)
+}
+
+// insertServiceMessageWithReply is insertServiceMessage for service messages
+// that point at another message (wave3-small: "pinned a message").
+func (s *ChannelStore) insertServiceMessageWithReply(ctx context.Context, tx pgx.Tx, channel domain.Channel, senderUserID int64, date int, action domain.ChannelMessageAction, replyTo *domain.MessageReply, silent bool) (domain.ChannelMessage, domain.ChannelUpdateEvent, error) {
 	msgID, err := s.msgIDs.NextChannelMessageID(ctx, channel.ID)
 	if err != nil {
 		return domain.ChannelMessage{}, domain.ChannelUpdateEvent{}, fmt.Errorf("allocate channel service message id: %w", err)
@@ -518,6 +528,8 @@ func (s *ChannelStore) insertServiceMessage(ctx context.Context, tx pgx.Tx, chan
 		From:         domain.Peer{Type: domain.PeerTypeUser, ID: senderUserID},
 		Date:         date,
 		Post:         channel.Broadcast,
+		Silent:       silent,
+		ReplyTo:      replyTo,
 		Action:       &action,
 		Pts:          pts,
 	}
@@ -534,6 +546,11 @@ func (s *ChannelStore) insertServiceMessage(ctx context.Context, tx pgx.Tx, chan
 	if err := insertChannelMessageTx(ctx, tx, msg); err != nil {
 		return domain.ChannelMessage{}, domain.ChannelUpdateEvent{}, err
 	}
+	// The photo/wallpaper a service message shows ("channel photo changed") is
+	// a reference of that message, dropped when the message is deleted.
+	if err := addMediaReferencesTx(ctx, tx, channelActionMedia(action), domain.MediaRefKindChannelMessage, channelMessageRefKey(channel.ID, msgID)); err != nil {
+		return domain.ChannelMessage{}, domain.ChannelUpdateEvent{}, err
+	}
 	if err := insertChannelEventTx(ctx, tx, event); err != nil {
 		return domain.ChannelMessage{}, domain.ChannelUpdateEvent{}, err
 	}
@@ -541,6 +558,19 @@ func (s *ChannelStore) insertServiceMessage(ctx context.Context, tx pgx.Tx, chan
 		return domain.ChannelMessage{}, domain.ChannelUpdateEvent{}, fmt.Errorf("update channel service top: %w", err)
 	}
 	return msg, event, nil
+}
+
+// channelActionMedia wraps the media a channel service action shows, for
+// media_references; nil when it shows none.
+func channelActionMedia(action domain.ChannelMessageAction) *domain.MessageMedia {
+	media := &domain.MessageMedia{Photo: action.Photo}
+	if action.Wallpaper != nil {
+		media.Document = action.Wallpaper.Document
+	}
+	if media.Photo == nil && media.Document == nil {
+		return nil
+	}
+	return media
 }
 
 func insertChannelMessageTx(ctx context.Context, tx pgx.Tx, msg domain.ChannelMessage) error {
@@ -578,6 +608,11 @@ func insertChannelMessageWithFingerprintTx(ctx context.Context, tx pgx.Tx, msg d
 	}
 	action, err := marshalJSON(msg.Action, "{}")
 	if err != nil {
+		return err
+	}
+	// A shared widget definition is created only here, in the committed send
+	// transaction, not while the input was parsed.
+	if err := ensureSharedWidgetDefinitionTx(ctx, tx, msg.Media); err != nil {
 		return err
 	}
 	media, err := encodeMessageMedia(msg.Media)

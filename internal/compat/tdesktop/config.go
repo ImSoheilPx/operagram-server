@@ -6,6 +6,7 @@ import (
 
 	"github.com/owpengram/owpengram-td/tg"
 
+	"telesrv/internal/domain"
 	"telesrv/internal/links"
 )
 
@@ -61,11 +62,16 @@ func BuildConfig(dc int, ip string, port int, now time.Time, publicBaseURL, upda
 		CallConnectTimeoutMs: 30000,
 		CallPacketTimeoutMs:  10000,
 		MeURLPrefix:          meURLPrefix,
-		CaptionLengthMax:     1024,
+		CaptionLengthMax:     domain.CurrentPremiumLimits().CaptionLength.Default,
 		MessageLengthMax:     4096,
 		WebfileDCID:          dc,
 	}
 	config.SetGifSearchUsername("gif")
+	// The location picker's "nearby places"/place search asks this bot (iOS
+	// otherwise falls back to "foursquare", which any user here could
+	// register and so receive the picker's location): the built-in @geo,
+	// backed by OpenStreetMap.
+	config.SetVenueSearchUsername(domain.VenueBotUsername)
 	config.SetReactionsDefault(&tg.ReactionEmoji{Emoticon: DefaultReactionEmoticon})
 	if updateBaseURL != "" {
 		config.SetAutoupdateURLPrefix(links.NormalizeBaseURL(updateBaseURL))

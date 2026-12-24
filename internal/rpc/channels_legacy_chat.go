@@ -54,13 +54,19 @@ func (r *Router) onMessagesCreateChat(ctx context.Context, req *tg.MessagesCreat
 	var inviteRes domain.CreateChannelResult
 	if len(memberIDs) > 0 {
 		inviteRes, err = r.deps.Channels.InviteToChannel(ctx, userID, createRes.Channel.ID, memberIDs, date)
-		if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrUserChannelsTooMuch):
+			// Every invitee is already in as many channels as they may be:
+			// the group exists, it just starts with the creator alone.
+			inviteRes = domain.CreateChannelResult{}
+		case err != nil:
 			return nil, channelInviteErr(err)
+		default:
+			r.addOnlineChannelMemberships(inviteRes.Channel.ID, channelMemberUserIDs(inviteRes.Members)...)
+			responseRes.Channel = inviteRes.Channel
+			responseRes.Members = mergeChannelMembers(createRes.Members, inviteRes.Members)
+			responseRes.Recipients = uniqueRecipientIDs(append(append([]int64{}, createRes.Recipients...), inviteRes.Recipients...))
 		}
-		r.addOnlineChannelMemberships(inviteRes.Channel.ID, channelMemberUserIDs(inviteRes.Members)...)
-		responseRes.Channel = inviteRes.Channel
-		responseRes.Members = mergeChannelMembers(createRes.Members, inviteRes.Members)
-		responseRes.Recipients = uniqueRecipientIDs(append(append([]int64{}, createRes.Recipients...), inviteRes.Recipients...))
 	}
 
 	cache := newViewerPeerCache(r)
@@ -87,6 +93,7 @@ func (r *Router) onMessagesCreateChat(ctx context.Context, req *tg.MessagesCreat
 		r.pushChannelExplicitUpdates(ctx, userID, inviteRes.Channel.ID, memberIDs, func(viewerUserID int64) *tg.Updates {
 			return r.channelOperationUpdatesWithPeerCache(ctx, viewerUserID, inviteRes, cache)
 		})
+		r.botAPIChannelMembersJoined(ctx, userID, inviteRes, false) // wave2-updates
 	}
 	return &tg.MessagesInvitedUsers{Updates: updates, MissingInvitees: missingInvitees}, nil
 }
@@ -549,7 +556,7 @@ func (r *Router) onMessagesSetChatWallPaper(ctx context.Context, req *tg.Message
 	if err != nil {
 		return nil, err
 	}
-	wallpaper, err := domainWallpaperFromSetChatWallPaper(req)
+	wallpaper, err := r.domainWallpaperFromSetChatWallPaper(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -558,7 +565,7 @@ func (r *Router) onMessagesSetChatWallPaper(ctx context.Context, req *tg.Message
 		if peer.ID == 0 {
 			return nil, peerIDInvalidErr()
 		}
-		return tgEmptyUpdates(int(r.clock.Now().Unix())), nil
+		return r.setPrivateChatWallpaper(ctx, userID, peer.ID, req, wallpaper)
 	case domain.PeerTypeChannel:
 		if r.deps.Channels == nil || peer.ID == 0 {
 			return nil, peerIDInvalidErr()

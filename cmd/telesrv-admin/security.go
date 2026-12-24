@@ -87,6 +87,9 @@ const (
 	permissionUsernamesRead   = "usernames.read"
 	permissionUsernamesManage = "usernames.manage"
 	permissionDashboardRead   = "dashboard.read"
+	// permissionDashboardManage adds and deletes day notes on the overview's
+	// statistics (stats_notes.go). The routes need dashboard.read as well.
+	permissionDashboardManage = "dashboard.manage"
 	// permissionAuditRead gates the global action trail: every admin_commands
 	// row across every target, not just the ones shown on one account/channel/
 	// bot's own detail page. Separate from those existing per-target views
@@ -102,6 +105,9 @@ const (
 	// deliberately does not cover yet).
 	permissionStarGiftsRead   = "stargifts.read"
 	permissionStarGiftsManage = "stargifts.manage"
+	// The Stars ledger audit: top balances and one account's signed history.
+	// Read-only; grants and debits stay under premium.manage.
+	permissionStarsRead = "stars.read"
 
 	// permissionSessionOnly marks the handful of routes that need a session but
 	// no right: reading who you are, and signing out. It is not a grantable
@@ -137,6 +143,7 @@ func assignablePermissions() []string {
 		permissionStorageRead,
 		permissionStorageManage,
 		permissionDashboardRead,
+		permissionDashboardManage,
 		permissionPremiumManage,
 		permissionBotTokenRead,
 		permissionVerificationReview,
@@ -150,6 +157,7 @@ func assignablePermissions() []string {
 		permissionRatingsManage,
 		permissionStarGiftsRead,
 		permissionStarGiftsManage,
+		permissionStarsRead,
 	}
 }
 

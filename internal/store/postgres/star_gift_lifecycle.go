@@ -1563,6 +1563,83 @@ VALUES($1,$2,$3,$4,$5,$6,$7)`, saved.UniqueGiftID, req.UserID, provider, provide
 	return s.resolveStarGiftWithdrawalByUniqueID(ctx, saved.UniqueGiftID)
 }
 
+// DeleteStarGift implements payments.deleteStarGift. The saved gift row stays
+// (upgrade commands, offers and transfers reference it), so the delete is a
+// lifecycle transition: the gift leaves the profile, it is dropped from every
+// collection and the collectible it was upgraded into is burned so it can
+// neither be listed nor exported afterwards.
+func (s *StarGiftLifecycleStore) DeleteStarGift(ctx context.Context, req domain.StarGiftDeleteRequest) (domain.StarGiftDeleteResult, error) {
+	if s == nil || req.UserID <= 0 || !req.Ref.Valid() || req.Date <= 0 {
+		return domain.StarGiftDeleteResult{}, domain.ErrStarGiftDeleteUnavailable
+	}
+	result := domain.StarGiftDeleteResult{}
+	err := withTx(ctx, s.db, "delete star gift", func(tx pgx.Tx) error {
+		saved, err := lockSavedStarGiftForUpgrade(ctx, tx, req.Ref)
+		if err != nil {
+			return err
+		}
+		if saved.Owner != (domain.Peer{Type: domain.PeerTypeUser, ID: req.UserID}) {
+			return domain.ErrStarGiftOwnerInvalid
+		}
+		if !saved.LifecycleStatus.Live() {
+			return domain.ErrStarGiftDeleteUnavailable
+		}
+		result.SavedGiftID = saved.ID
+		result.UniqueGiftID = saved.UniqueGiftID
+		if saved.UniqueGiftID != 0 {
+			unique, found, err := NewStarGiftStore(tx).UniqueByID(ctx, saved.UniqueGiftID)
+			if err != nil {
+				return err
+			}
+			if !found || unique.Burned || unique.Owner != saved.Owner {
+				return domain.ErrStarGiftDeleteUnavailable
+			}
+			// A collectible that already left for the chain is hosted by TON and
+			// must never be burned from the server side.
+			if unique.OwnerAddress != "" {
+				return domain.ErrStarGiftDeleteUnavailable
+			}
+			var listed bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM star_gift_listings WHERE unique_gift_id=$1)`, unique.ID).Scan(&listed); err != nil {
+				return err
+			}
+			if listed {
+				return domain.ErrStarGiftDeleteUnavailable
+			}
+			var pendingOffer bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM star_gift_offers WHERE unique_gift_id=$1 AND status='pending')`, unique.ID).Scan(&pendingOffer); err != nil {
+				return err
+			}
+			if pendingOffer {
+				return domain.ErrStarGiftDeleteUnavailable
+			}
+			var pendingWithdrawal bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM star_gift_withdrawal_requests WHERE unique_gift_id=$1 AND status='pending')`, unique.ID).Scan(&pendingWithdrawal); err != nil {
+				return err
+			}
+			if pendingWithdrawal {
+				return domain.ErrStarGiftDeleteUnavailable
+			}
+			if _, err := tx.Exec(ctx, `UPDATE unique_star_gifts SET burned=true, updated_at=now() WHERE id=$1`, unique.ID); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM star_gift_collection_items WHERE saved_gift_id=$1`, saved.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE peer_star_gifts
+SET lifecycle_status=$2, unsaved=true, pinned_order=0 WHERE id=$1`, saved.ID, string(domain.StarGiftLifecycleDeleted)); err != nil {
+			return err
+		}
+		result.Deleted = true
+		return nil
+	})
+	if err != nil {
+		return domain.StarGiftDeleteResult{}, err
+	}
+	return result, nil
+}
+
 func (s *StarGiftLifecycleStore) ResolveStarGiftWithdrawal(ctx context.Context, providerRequestID string) (domain.StarGiftWithdrawal, bool, error) {
 	providerRequestID = strings.TrimSpace(providerRequestID)
 	if providerRequestID == "" || len(providerRequestID) > 256 {
@@ -1784,7 +1861,8 @@ func (s *StarGiftLifecycleStore) ChannelStarsTransactions(ctx context.Context, c
 		return domain.StarsTransactionPage{}, err
 	}
 	where, order, args := starsTransactionQueryParts("channel_id", "amount", channelID, query)
-	rows, err := s.db.Query(ctx, `SELECT id,COALESCE(peer_type,''),COALESCE(peer_id,0),amount,date,reason
+	rows, err := s.db.Query(ctx, `SELECT id,COALESCE(peer_type,''),COALESCE(peer_id,0),amount,date,reason,
+COALESCE(idempotency_key,'') -- wave3-affiliate
 FROM channel_stars_transactions WHERE `+where+` ORDER BY id `+order+` LIMIT $2`, args...)
 	if err != nil {
 		return domain.StarsTransactionPage{}, err
@@ -1794,7 +1872,7 @@ FROM channel_stars_transactions WHERE `+where+` ORDER BY id `+order+` LIMIT $2`,
 	for rows.Next() {
 		var item domain.StarsTransaction
 		var peerType string
-		if err := rows.Scan(&item.ID, &peerType, &item.Peer.ID, &item.Amount, &item.Date, &item.Reason); err != nil {
+		if err := rows.Scan(&item.ID, &peerType, &item.Peer.ID, &item.Amount, &item.Date, &item.Reason, &item.LedgerKey); err != nil {
 			return domain.StarsTransactionPage{}, err
 		}
 		item.Peer.Type = domain.PeerType(peerType)

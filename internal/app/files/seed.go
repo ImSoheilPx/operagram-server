@@ -116,15 +116,6 @@ func (s *Service) SeedMedia(ctx context.Context, root string, maxRegularSets int
 	}
 	s.logSeedPhase("effects", phaseStarted, phaseBefore, stats)
 
-	phaseStarted = time.Now()
-	phaseBefore = stats
-	// messages.getEmojiGroups 分类图标的影子自定义 emoji 文档,依赖上面 sticker sets 阶段
-	// 已 seed 的源文档,故放在其后。
-	if err := s.seedEmojiGroupIcons(ctx, &stats); err != nil {
-		return stats, fmt.Errorf("seed emoji group icons: %w", err)
-	}
-	s.logSeedPhase("emoji_group_icons", phaseStarted, phaseBefore, stats)
-
 	if stats.Reactions == 0 && stats.StickerSets == 0 && stats.Effects == 0 {
 		stats.Skipped = true
 	}
@@ -270,29 +261,18 @@ func (s *Service) seedStickerSets(ctx context.Context, root string, maxRegular i
 		}
 	}
 
-	// custom-emoji 集（telegram_emoji_export/<set>/）：不受 maxRegular 限制,按 set_info 的
-	// emojis 标志归入 StickerSetKindEmoji(getEmojiStickers/getFeaturedEmojiStickers 下发)。
-	emojiDir := filepath.Join(root, "telegram_emoji_export")
-	if entries, err := os.ReadDir(emojiDir); err == nil {
-		names := make([]string, 0, len(entries))
-		for _, e := range entries {
-			if e.IsDir() {
-				names = append(names, e.Name())
-			}
+	// Catalogs of ordinary sets: <source>_emoji_export/<set>/ (custom emoji, kind by the
+	// set_info emojis flag) and <source>_stickers_export/<set>/ (stickers), where source is
+	// telegram (sets exported from Telegram) or operagram (the server's own sets).
+	// The server's own sets sort before every other set of their kind, so they lead
+	// trending; maxRegular (a dev knob) limits only the exported Telegram sticker sets.
+	ownOrder := seedOwnStickerSetSortBase
+	for _, catalog := range seedStickerCatalogDirs(root) {
+		catalogDir := filepath.Join(root, catalog.name)
+		entries, err := os.ReadDir(catalogDir)
+		if err != nil {
+			continue
 		}
-		sort.Strings(names)
-		for _, name := range names {
-			setDir := filepath.Join(emojiDir, name)
-			if err := s.importStickerSetDir(ctx, setDir, "", order, force, stats); err != nil {
-				return fmt.Errorf("import emoji set %s: %w", name, err)
-			}
-			order++
-		}
-	}
-
-	// 常规贴纸集。
-	regularDir := filepath.Join(root, "telegram_stickers_export")
-	if entries, err := os.ReadDir(regularDir); err == nil {
 		names := make([]string, 0, len(entries))
 		for _, e := range entries {
 			if e.IsDir() {
@@ -302,18 +282,80 @@ func (s *Service) seedStickerSets(ctx context.Context, root string, maxRegular i
 		sort.Strings(names)
 		imported := 0
 		for _, name := range names {
-			if maxRegular > 0 && imported >= maxRegular {
+			if !catalog.own && !catalog.emoji && maxRegular > 0 && imported >= maxRegular {
 				break
 			}
-			setDir := filepath.Join(regularDir, name)
-			if err := s.importStickerSetDir(ctx, setDir, "", order, force, stats); err != nil {
-				return fmt.Errorf("import sticker set %s: %w", name, err)
+			setOrder := &order
+			if catalog.own {
+				setOrder = &ownOrder
 			}
-			order++
+			setDir := filepath.Join(catalogDir, name)
+			if err := s.importStickerSetDir(ctx, setDir, "", *setOrder, force, stats); err != nil {
+				return fmt.Errorf("import %s set %s: %w", catalog.name, name, err)
+			}
+			*setOrder++
 			imported++
 		}
 	}
 	return nil
+}
+
+// seedOwnStickerSetSortBase is the sort order of the first set from an operagram_*
+// catalog: below every exported set (those count up from 0), so the server's own
+// sets come first in their kind's lists.
+const seedOwnStickerSetSortBase = -1000
+
+const (
+	seedOwnCatalogPrefix      = "operagram_"
+	seedEmojiCatalogSuffix    = "_emoji_export"
+	seedStickersCatalogSuffix = "_stickers_export"
+	seedDefaultCatalogName    = "telegram_default_stickers_export"
+)
+
+type seedStickerCatalog struct {
+	name  string
+	own   bool // operagram_*: the server's own sets
+	emoji bool // *_emoji_export
+}
+
+// seedStickerCatalogDirs lists the ordinary sticker-set catalogs under the seed
+// root: every *_emoji_export and *_stickers_export directory except the system
+// sets' telegram_default_stickers_export. Order: own emoji, own stickers, then
+// the other emoji and sticker catalogs, each group by name.
+func seedStickerCatalogDirs(root string) []seedStickerCatalog {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	var out []seedStickerCatalog
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || name == seedDefaultCatalogName {
+			continue
+		}
+		emoji := strings.HasSuffix(name, seedEmojiCatalogSuffix)
+		if !emoji && !strings.HasSuffix(name, seedStickersCatalogSuffix) {
+			continue
+		}
+		out = append(out, seedStickerCatalog{name: name, own: strings.HasPrefix(name, seedOwnCatalogPrefix), emoji: emoji})
+	}
+	rank := func(c seedStickerCatalog) int {
+		r := 0
+		if !c.own {
+			r += 2
+		}
+		if !c.emoji {
+			r++
+		}
+		return r
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if ri, rj := rank(out[i]), rank(out[j]); ri != rj {
+			return ri < rj
+		}
+		return out[i].name < out[j].name
+	})
+	return out
 }
 
 func (s *Service) importStickerSetDir(ctx context.Context, setDir, systemKey string, order int, force bool, stats *SeedStats) error {
@@ -341,10 +383,29 @@ func (s *Service) importStickerSetDir(ctx context.Context, setDir, systemKey str
 	// （缩略图内联缓存修复路径）。这让 seedStickerSets 可在非空 store 上每次启动安全重扫,
 	// 仅导入新增/变更集；但系统集分类由导出元数据决定，旧库中 hash 相同但 system_key/kind
 	// 错误的记录必须重写，避免 constructor 方式取不到同一个资源集。
-	if !force {
-		if existing, found, err := s.media.GetStickerSetByID(ctx, sj.ID); err != nil {
+	if existing, found, err := s.media.GetStickerSetByID(ctx, sj.ID); err != nil {
+		return err
+	} else if found && existing.PackID != "" {
+		// A sticker pack (internal/app/stickerpack) owns this set now: its
+		// title, stickers, order and hash come from the pack. The old seed
+		// copy is left alone, even on a forced repair, so the two never
+		// fight over the set.
+		return nil
+	} else if !force && found && existing.Hash == sj.Hash && existing.SystemKey == systemKey && existing.Kind == kind {
+		return nil
+	}
+	// Short names are unique (case-insensitive) across every set, users' sets
+	// included. A user who already took a seed set's name keeps it: the seed set
+	// is skipped with a warning instead of failing the whole startup seed.
+	if sj.ShortName != "" {
+		if other, found, err := s.media.GetStickerSetByShortName(ctx, sj.ShortName); err != nil {
 			return err
-		} else if found && existing.Hash == sj.Hash && existing.SystemKey == systemKey && existing.Kind == kind {
+		} else if found && other.ID != sj.ID && !other.Deleted {
+			if s.log != nil {
+				s.log.Warn("seed sticker set skipped: its short name is taken by another set",
+					zap.String("dir", setDir), zap.String("short_name", sj.ShortName),
+					zap.Int64("set_id", sj.ID), zap.Int64("taken_by_set_id", other.ID))
+			}
 			return nil
 		}
 	}
@@ -376,7 +437,8 @@ func (s *Service) importStickerSetDir(ctx context.Context, setDir, systemKey str
 		Hash:            sj.Hash,
 		Kind:            kind,
 		Official:        sj.Official,
-		Animated:        true, // 导出资源均为 .tgs 动画贴纸
+		Animated:        !sj.Videos, // .tgs (Lottie) exports, unless set_info says "videos": true (WebM)
+		Videos:          sj.Videos,
 		Emojis:          sj.Emojis,
 		Masks:           sj.Masks,
 		Archived:        sj.Archived,
@@ -387,6 +449,7 @@ func (s *Service) importStickerSetDir(ctx context.Context, setDir, systemKey str
 		ThumbVersion:    sj.ThumbVersion,
 		DocumentIDs:     docIDs,
 		Packs:           seedStickerPacks(sj.Packs, info.Result.Packs),
+		Keywords:        seedStickerKeywords(info.Result.Keywords, docIDs),
 		SortOrder:       order,
 		SystemKey:       systemKey,
 	}
@@ -699,6 +762,8 @@ func stickerSetKind(sj seedStickerSetJSON, systemKey string) domain.StickerSetKi
 	}
 }
 
+// seedStickerSetInstalled: no seeded set is installed for anyone by default --
+// the server's own sets reach users through trending, the rest by link/search.
 func seedStickerSetInstalled(kind domain.StickerSetKind) bool {
 	return false
 }
@@ -1161,6 +1226,27 @@ func seedStickerPacks(setPacks, resultPacks []seedStickerPackJSON) []domain.Stic
 	return out
 }
 
+// seedStickerKeywords keeps the keyword lists of the set's imported documents,
+// normalised like the ones users give (lower case, trimmed, deduplicated, at
+// most MaxStickerSetKeywords of at most MaxStickerSetKeywordLen runes).
+func seedStickerKeywords(in []seedStickerKeywordJSON, docIDs []int64) []domain.StickerKeyword {
+	known := make(map[int64]struct{}, len(docIDs))
+	for _, id := range docIDs {
+		known[id] = struct{}{}
+	}
+	var out []domain.StickerKeyword
+	for _, kw := range in {
+		if _, ok := known[kw.DocumentID]; !ok {
+			continue
+		}
+		parsed := parseStickerKeywords(kw.DocumentID, strings.Join(kw.Keyword, ","))
+		if len(parsed.Keywords) > 0 {
+			out = upsertStickerKeywords(out, parsed)
+		}
+	}
+	return out
+}
+
 func parseSeedDate(s string) int {
 	if s == "" {
 		return 0
@@ -1243,6 +1329,7 @@ type seedStickerSetJSON struct {
 	Official        bool                  `json:"official"`
 	Masks           bool                  `json:"masks"`
 	Emojis          bool                  `json:"emojis"`
+	Videos          bool                  `json:"videos"`
 	Thumbs          []seedThumbJSON       `json:"thumbs"`
 	ThumbDCID       int                   `json:"thumb_dc_id"`
 	ThumbVersion    int                   `json:"thumb_version"`
@@ -1251,9 +1338,16 @@ type seedStickerSetJSON struct {
 }
 
 type seedStickerSetResultJSON struct {
-	Set       seedStickerSetJSON    `json:"set"`
-	Packs     []seedStickerPackJSON `json:"packs"`
-	Documents []seedDocumentJSON    `json:"documents"`
+	Set       seedStickerSetJSON       `json:"set"`
+	Packs     []seedStickerPackJSON    `json:"packs"`
+	Keywords  []seedStickerKeywordJSON `json:"keywords"`
+	Documents []seedDocumentJSON       `json:"documents"`
+}
+
+// seedStickerKeywordJSON is a StickerKeyword of messages.stickerSet.
+type seedStickerKeywordJSON struct {
+	DocumentID int64    `json:"document_id"`
+	Keyword    []string `json:"keyword"`
 }
 
 type seedReactionJSON struct {

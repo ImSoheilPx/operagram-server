@@ -523,11 +523,19 @@ func channelMessageVisibleToViewer(channel domain.Channel, member domain.Channel
 }
 
 func getChannelByID(ctx context.Context, db sqlcgen.DBTX, channelID int64) (domain.Channel, error) {
-	ch, err := scanChannel(db.QueryRow(ctx, `SELECT `+channelColumns+` FROM channels c WHERE c.id = $1 AND NOT c.deleted`, channelID))
+	ch, err := scanChannel(db.QueryRow(ctx, `SELECT `+channelColumns+` FROM channels c WHERE c.id = $1`, channelID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Channel{}, domain.ErrChannelInvalid
 	}
-	return ch, err
+	if err != nil {
+		return domain.Channel{}, err
+	}
+	if ch.Deleted {
+		// Still errors.Is(ErrChannelInvalid) for internal callers; the RPC
+		// layer answers CHANNEL_PRIVATE / channelForbidden like Telegram.
+		return domain.Channel{}, domain.NewChannelDeletedError(ch)
+	}
+	return ch, nil
 }
 
 // channelByID 是 getChannelByID 的缓存读穿版本，仅在连接池句柄上消费缓存(事务内绕过)。
@@ -857,8 +865,8 @@ WHERE owner_user_id=$1 AND peer_type='user' AND peer_id=$2 AND box_id=$3 AND NOT
 		if topic.Hidden {
 			return nil, domain.ErrReplyMessageIDInvalid
 		}
-		if topic.Closed && !canManageForumTopic(channel, member, topic, req.UserID, selfBoostsApplied) {
-			return nil, domain.ErrChannelWriteForbidden
+		if topic.Closed && !canPostIntoClosedForumTopic(channel, member, topic, req.UserID, selfBoostsApplied) { // wave4-misc
+			return nil, domain.ErrForumTopicClosed
 		}
 		reply := cloneMessageReply(req.ReplyTo)
 		reply.MessageID = 0
@@ -898,8 +906,8 @@ WHERE owner_user_id=$1 AND peer_type='user' AND peer_id=$2 AND box_id=$3 AND NOT
 	}
 	if channel.Forum && reply.TopMessageID > 0 {
 		if topic, err := s.getForumTopic(ctx, db, req.ChannelID, reply.TopMessageID); err == nil && !topic.Hidden {
-			if topic.Closed && !canManageForumTopic(channel, member, topic, req.UserID, selfBoostsApplied) {
-				return nil, domain.ErrChannelWriteForbidden
+			if topic.Closed && !canPostIntoClosedForumTopic(channel, member, topic, req.UserID, selfBoostsApplied) { // wave4-misc
+				return nil, domain.ErrForumTopicClosed
 			}
 			reply.ForumTopic = true
 		} else if err != nil && !errors.Is(err, domain.ErrMessageIDInvalid) {

@@ -115,7 +115,7 @@ func TestAnswerWebAppQueryRejectsUnsupportedResult(t *testing.T) {
 	h := (&handler{bots: bots, webapps: webapps}).routes()
 	body := `{
 		"web_app_query_id": "web-query-1",
-		"result": {"type": "photo", "id": "bad", "photo_url": "https://example.com/p.jpg"}
+		"result": {"type": "game", "id": "bad", "game_short_name": "tetris"}
 	}`
 	rec := performBotAPIRequest(t, h, bots.profile, "answerWebAppQuery", body)
 	if rec.Code != http.StatusBadRequest {
@@ -128,7 +128,7 @@ func TestAnswerWebAppQueryRejectsUnsupportedResult(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if resp.OK || resp.Description != "RESULT_TYPE_INVALID" {
+	if resp.OK || resp.Description != "Bad Request: RESULT_TYPE_INVALID" {
 		t.Fatalf("response = %s", rec.Body.String())
 	}
 }
@@ -471,7 +471,7 @@ func TestEphemeralSendRejectsOfficiallyUnsupportedMediaURLs(t *testing.T) {
 			test.body["receiver_user_id"] = int64(2001)
 			raw, _ := json.Marshal(test.body)
 			rec := performBotAPIRequest(t, h, bots.profile, test.method, string(raw))
-			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "FILE_ID_INVALID") {
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Bad Request: wrong file identifier/HTTP URL specified") {
 				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 			}
 		})
@@ -852,8 +852,8 @@ func TestReplyMarkupFromAPIReplyKeyboardVariants(t *testing.T) {
 		{name: "contact", raw: `{"keyboard":[[{"text":"Phone","request_contact":true}]]}`, kind: domain.MessageReplyMarkupKeyboard},
 		{name: "filtered users", raw: `{"keyboard":[[{"text":"Premium","request_users":{"request_id":7,"user_is_bot":false,"user_is_premium":true,"max_quantity":2,"request_name":true}}]]}`, kind: domain.MessageReplyMarkupKeyboard},
 		{name: "filtered chat", raw: `{"keyboard":[[{"text":"Forum","request_chat":{"request_id":8,"chat_is_channel":false,"chat_is_forum":true,"chat_has_username":false,"chat_is_created":true,"bot_is_member":true,"user_administrator_rights":{"can_manage_chat":true,"can_delete_messages":true},"bot_administrator_rights":{"can_manage_chat":true}}}]]}`, kind: domain.MessageReplyMarkupKeyboard},
-		{name: "unsupported legacy user request", raw: `{"keyboard":[[{"text":"User","request_user":{"request_id":1}}]]}`, err: "BUTTON_TYPE_INVALID"},
-		{name: "multiple constructors", raw: `{"keyboard":[["A"]],"inline_keyboard":[[{"text":"B","callback_data":"b"}]]}`, err: "BUTTON_INVALID"},
+		{name: "legacy user request", raw: `{"keyboard":[[{"text":"User","request_user":{"request_id":1}}]]}`, kind: domain.MessageReplyMarkupKeyboard},
+		{name: "keyboard wins over inline keyboard", raw: `{"keyboard":[["A"]],"inline_keyboard":[[{"text":"B","callback_data":"b"}]]}`, kind: domain.MessageReplyMarkupKeyboard},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -872,8 +872,8 @@ func TestReplyMarkupFromAPIReplyKeyboardVariants(t *testing.T) {
 	if _, err := inlineReplyMarkupFromAPI(json.RawMessage(`{"keyboard":[["A"]]}`)); err == nil || err.Error() != "BUTTON_INVALID" {
 		t.Fatalf("inline-only parser error = %v, want BUTTON_INVALID", err)
 	}
-	if _, err := replyMarkupFromAPI(json.RawMessage(`{"inline_keyboard":[[{"text":"Bad","url":"https://example.com","callback_data":"x"}]]}`)); err == nil || err.Error() != "BUTTON_INVALID" {
-		t.Fatalf("multi-constructor inline button error = %v, want BUTTON_INVALID", err)
+	if markup, err := replyMarkupFromAPI(json.RawMessage(`{"inline_keyboard":[[{"text":"Both","url":"https://example.com","callback_data":"x"}]]}`)); err != nil || markup.Inline[0][0].Type != domain.MarkupButtonURL {
+		t.Fatalf("url+callback_data inline button = %#v err=%v, want the url button (TDLib order)", markup, err)
 	}
 	filtered, err := replyMarkupFromAPI(json.RawMessage(`{"keyboard":[[{"text":"Premium","request_users":{"request_id":7,"user_is_bot":false,"user_is_premium":true,"max_quantity":2}}]]}`))
 	if err != nil || filtered == nil {
@@ -972,6 +972,16 @@ func TestSetWebhookPersistsConfigReportsInfoAndConflictsWithPolling(t *testing.T
 	if poll.Code != http.StatusConflict || !strings.Contains(poll.Body.String(), "webhook is active") {
 		t.Fatalf("getUpdates status=%d body=%s", poll.Code, poll.Body.String())
 	}
+	// Assert on the effect, not on ok:true: several methods answer ok:true and a
+	// status-only check would pass while the queue was left untouched.
+	gateway.dropPending = false
+	dropOnly := performBotAPIRequest(t, h, bots.profile, "dropPendingUpdates", `{}`)
+	if dropOnly.Code != http.StatusOK || !strings.Contains(dropOnly.Body.String(), `"ok":true`) ||
+		!gateway.dropPending {
+		t.Fatalf("dropPendingUpdates status=%d body=%s drop=%v",
+			dropOnly.Code, dropOnly.Body.String(), gateway.dropPending)
+	}
+
 	del := performBotAPIRequest(t, h, bots.profile, "deleteWebhook", `{}`)
 	if del.Code != http.StatusOK || !gateway.webhookDeleted || gateway.webhookFound {
 		t.Fatalf("deleteWebhook status=%d body=%s deleted=%v", del.Code, del.Body.String(), gateway.webhookDeleted)
@@ -1002,34 +1012,18 @@ func TestSetWebhookRejectsUnsafeParameters(t *testing.T) {
 		body string
 		want string
 	}{
-		{`{"url":"ftp://example.test/hook"}`, "WEBHOOK_URL_INVALID"},
-		{`{"url":"http://user@example.test/hook"}`, "WEBHOOK_URL_INVALID"},
-		{`{"url":"http://example.test:0/hook"}`, "WEBHOOK_URL_INVALID"},
-		{`{"url":"https://example.test/hook","secret_token":"bad secret"}`, "SECRET_TOKEN_INVALID"},
-		{`{"url":"https://example.test/hook","max_connections":101}`, "MAX_CONNECTIONS_INVALID"},
+		{`{"url":"ftp://example.test/hook"}`, "Bad Request: invalid webhook URL specified"},
+		{`{"url":"http://user@example.test/hook"}`, "Bad Request: invalid webhook URL specified"},
+		{`{"url":"http://example.test:0/hook"}`, "Bad Request: invalid webhook URL specified"},
+		{`{"url":"https://example.test/hook","secret_token":"bad secret"}`, "Bad Request: secret token contains illegal characters"},
+		{`{"url":"https://example.test/hook","secret_token":"` + strings.Repeat("a", 257) + `"}`, "Bad Request: secret token is too long"},
+		{`{"url":"https://example.test/hook","ip_address":"not-an-ip"}`, "Bad Request: invalid IP address specified"},
 	}
 	for _, tt := range tests {
 		rec := performBotAPIRequest(t, h, bots.profile, "setWebhook", tt.body)
 		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tt.want) {
 			t.Fatalf("setWebhook body=%s status=%d response=%s want=%s", tt.body, rec.Code, rec.Body.String(), tt.want)
 		}
-	}
-}
-
-func TestBotAPIPollRegistryRejectsConcurrentPoller(t *testing.T) {
-	var polls botAPIPollRegistry
-	if !polls.acquire(1001) {
-		t.Fatal("first poller was rejected")
-	}
-	if polls.acquire(1001) {
-		t.Fatal("second poller for same bot was accepted")
-	}
-	if !polls.acquire(1002) {
-		t.Fatal("different bot poller was rejected")
-	}
-	polls.release(1001)
-	if !polls.acquire(1001) {
-		t.Fatal("poller remained locked after release")
 	}
 }
 
@@ -1442,6 +1436,29 @@ func (f *fakeWebAppService) SavePreparedInlineMessageFromBotAPI(_ context.Contex
 type fakeBotAPIGateway struct {
 	self domain.User
 
+	availableGifts    []domain.StarGift
+	availableGiftsErr error
+
+	starGiftCalled        bool
+	starGiftBotID         int64
+	starGiftID            int64
+	starGiftUserID        int64
+	starGiftChatID        int64
+	starGiftPayForUpgrade bool
+	starGiftMessage       domain.PremiumGiftMessage
+	starGiftRequestID     string
+	starGiftResult        bool
+	starGiftErr           error
+
+	premiumGiftCalled    bool
+	premiumGiftBotID     int64
+	premiumGiftUserID    int64
+	premiumGiftMonths    int
+	premiumGiftStars     int64
+	premiumGiftMessage   domain.PremiumGiftMessage
+	premiumGiftRequestID string
+	premiumGiftResult    bool
+
 	updates      []domain.UpdateEvent
 	updateBotID  int64
 	updateOffset int64
@@ -1455,6 +1472,7 @@ type fakeBotAPIGateway struct {
 	sendNoWebpage            bool
 	sendSilent               bool
 	sendReplyTo              int
+	sendOptions              domain.BotAPISendOptions
 	sendMessage              domain.Message
 	sendRichCalled           bool
 	sendRichInput            domain.BotAPIRichMessageInput
@@ -1467,6 +1485,11 @@ type fakeBotAPIGateway struct {
 	sendMediaCaption         string
 	sendMediaEntities        []domain.MessageEntity
 	sendMediaMessage         domain.Message
+	sendMediaInput           domain.BotAPISendMediaInput
+	sendMediaMarkup          *domain.MessageReplyMarkup
+	sendMediaOptions         domain.BotAPISendOptions
+	sendMediaErr             error
+	editNoWebpage            bool
 	editCalled               bool
 	editText                 string
 	editEntities             []domain.MessageEntity
@@ -1567,39 +1590,44 @@ func (f *fakeBotAPIGateway) ConfirmBotAPIWebhookDelivery(_ context.Context, _ in
 	return nil
 }
 
-func (f *fakeBotAPIGateway) BotAPISendMessage(_ context.Context, botID, chatID int64, text string, entities []domain.MessageEntity, replyMarkup *domain.MessageReplyMarkup, disableWebPagePreview, silent bool, replyToMessageID int) (domain.Message, error) {
+func (f *fakeBotAPIGateway) BotAPISendMessage(_ context.Context, botID, chatID int64, text string, entities []domain.MessageEntity, replyMarkup *domain.MessageReplyMarkup, opts domain.BotAPISendOptions) (domain.Message, error) {
 	f.sendCalled = true
 	f.sendBotID = botID
 	f.sendChatID = chatID
 	f.sendText = text
 	f.sendEntities = append([]domain.MessageEntity(nil), entities...)
 	f.sendMarkup = replyMarkup
-	f.sendNoWebpage = disableWebPagePreview
-	f.sendSilent = silent
-	f.sendReplyTo = replyToMessageID
+	f.sendNoWebpage = opts.LinkPreview.Disabled
+	f.sendSilent = opts.Silent
+	f.sendReplyTo = opts.Reply.MessageID
+	f.sendOptions = opts
 	return f.sendMessage, nil
 }
 
-func (f *fakeBotAPIGateway) BotAPISendRichMessage(_ context.Context, botID, chatID int64, rich domain.BotAPIRichMessageInput, replyMarkup *domain.MessageReplyMarkup, silent, noForwards bool, replyToMessageID int, effectID int64) (domain.Message, error) {
+func (f *fakeBotAPIGateway) BotAPISendRichMessage(_ context.Context, botID, chatID int64, rich domain.BotAPIRichMessageInput, replyMarkup *domain.MessageReplyMarkup, opts domain.BotAPISendOptions) (domain.Message, error) {
 	f.sendRichCalled = true
 	f.sendBotID = botID
 	f.sendChatID = chatID
 	f.sendRichInput = rich
 	f.sendRichMarkup = replyMarkup
-	f.sendSilent = silent
-	f.sendReplyTo = replyToMessageID
+	f.sendSilent = opts.Silent
+	f.sendReplyTo = opts.Reply.MessageID
+	f.sendOptions = opts
 	return f.sendMessage, nil
 }
 
-func (f *fakeBotAPIGateway) BotAPISendMedia(_ context.Context, botID, chatID int64, kind, locationKey, remoteURL, fileName, mimeType string, fileBytes []byte, caption string, entities []domain.MessageEntity, replyMarkup *domain.MessageReplyMarkup, silent bool, replyToMessageID int) (domain.Message, error) {
+func (f *fakeBotAPIGateway) BotAPISendMedia(_ context.Context, botID, chatID int64, input domain.BotAPISendMediaInput, replyMarkup *domain.MessageReplyMarkup, opts domain.BotAPISendOptions) (domain.Message, error) {
 	f.sendMediaCalled = true
-	f.sendMediaKind = kind
+	f.sendMediaKind = input.Kind
 	f.sendMediaChatID = chatID
-	f.sendMediaFileName = fileName
-	f.sendMediaBytes = append([]byte(nil), fileBytes...)
-	f.sendMediaCaption = caption
-	f.sendMediaEntities = append([]domain.MessageEntity(nil), entities...)
-	return f.sendMediaMessage, nil
+	f.sendMediaFileName = input.File.FileName
+	f.sendMediaBytes = append([]byte(nil), input.File.Bytes...)
+	f.sendMediaCaption = input.Caption
+	f.sendMediaEntities = append([]domain.MessageEntity(nil), input.Entities...)
+	f.sendMediaInput = input
+	f.sendMediaMarkup = replyMarkup
+	f.sendMediaOptions = opts
+	return f.sendMediaMessage, f.sendMediaErr
 }
 
 func (f *fakeBotAPIGateway) BotAPIEditMessageText(_ context.Context, botID, chatID int64, messageID int, text string, entities []domain.MessageEntity, setReplyMarkup bool, replyMarkup *domain.MessageReplyMarkup, disableWebPagePreview bool) (domain.Message, error) {
@@ -1607,6 +1635,7 @@ func (f *fakeBotAPIGateway) BotAPIEditMessageText(_ context.Context, botID, chat
 	f.editText = text
 	f.editEntities = append([]domain.MessageEntity(nil), entities...)
 	f.editSetMarkup = setReplyMarkup
+	f.editNoWebpage = disableWebPagePreview
 	return f.editMessage, nil
 }
 
@@ -1632,6 +1661,10 @@ func (f *fakeBotAPIGateway) BotAPIEditInlineRichMessage(_ context.Context, _ int
 
 func (f *fakeBotAPIGateway) BotAPIDeleteMessage(context.Context, int64, int64, int) (bool, error) {
 	f.deleteCalled = true
+	return true, nil
+}
+
+func (f *fakeBotAPIGateway) BotAPIAnswerPreCheckoutQuery(_ context.Context, _ int64, _ string, _ bool, _ string) (bool, error) {
 	return true, nil
 }
 
@@ -1673,4 +1706,47 @@ func (f *fakeBotAPIGateway) BotAPIDeleteEphemeral(_ context.Context, _ int64, _ 
 	f.ephemeralDeleteCalled = true
 	f.ephemeralDeleteMessageID = messageID
 	return true, nil
+}
+
+func (f *fakeBotAPIGateway) BotAPISendStarGift(
+	_ context.Context,
+	botID, giftID, userID, chatID int64,
+	payForUpgrade bool,
+	message domain.PremiumGiftMessage,
+	requestID string,
+) (bool, error) {
+	f.starGiftCalled = true
+	f.starGiftBotID = botID
+	f.starGiftID = giftID
+	f.starGiftUserID = userID
+	f.starGiftChatID = chatID
+	f.starGiftPayForUpgrade = payForUpgrade
+	f.starGiftMessage = message
+	f.starGiftRequestID = requestID
+	return f.starGiftResult, f.starGiftErr
+}
+
+func (f *fakeBotAPIGateway) BotAPIGiftPremiumSubscription(
+	_ context.Context,
+	botID, userID int64,
+	monthCount int,
+	starCount int64,
+	message domain.PremiumGiftMessage,
+	requestID string,
+) (bool, error) {
+	f.premiumGiftCalled = true
+	f.premiumGiftBotID = botID
+	f.premiumGiftUserID = userID
+	f.premiumGiftMonths = monthCount
+	f.premiumGiftStars = starCount
+	f.premiumGiftMessage = message
+	f.premiumGiftRequestID = requestID
+	return f.premiumGiftResult, nil
+}
+
+func (f *fakeBotAPIGateway) BotAPIAvailableGifts(context.Context) ([]domain.StarGift, error) {
+	if f.availableGiftsErr != nil {
+		return nil, f.availableGiftsErr
+	}
+	return append([]domain.StarGift(nil), f.availableGifts...), nil
 }

@@ -25,6 +25,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"telesrv/internal/config"
 )
 
 const stateFileName = ".server_panel.json"
@@ -34,6 +36,15 @@ const stateFileName = ".server_panel.json"
 // .server_panel.json at the root.
 type Manager struct {
 	Root string
+	// ValidateEnv, when set, checks a candidate .env file (by path) before
+	// WriteEnvValues replaces the real one; a non-nil error aborts the write.
+	ValidateEnv func(path string) error
+	// ReleaseURL is the GitHub latest-release endpoint an archive install
+	// updates from; "" means updatecheck.DefaultURL.
+	ReleaseURL string
+	// Logf receives one line per .env migration step (MigrateEnv); nil means
+	// the standard logger.
+	Logf func(format string, args ...any)
 }
 
 func NewManager(root string) *Manager {
@@ -281,7 +292,14 @@ func (m *Manager) hasSourceTree() bool {
 // Update pulls the checkout and rebuilds both binaries. It does not start
 // anything: the supervisor runs the new binaries when RestartServer (and the
 // admin panel's own exit) make it launch them again.
+//
+// An install made from a release archive has no checkout to pull; it is
+// updated from the newest published release archive instead (see
+// UpdateFromRelease).
 func (m *Manager) Update(ctx context.Context) (string, error) {
+	if !m.hasSourceTree() {
+		return m.UpdateFromRelease(ctx)
+	}
 	pullLog, err := m.GitPull(ctx)
 	if err != nil {
 		return pullLog, fmt.Errorf("git pull failed: %w", err)
@@ -313,7 +331,8 @@ func (m *Manager) RestartServer() error {
 var (
 	activeFieldRe    = regexp.MustCompile(`^(TELESRV_[A-Z0-9_]+)=(.*)$`)
 	commentedFieldRe = regexp.MustCompile(`^#\s*(TELESRV_[A-Z0-9_]+)=(.*)$`)
-	sensitiveKeyRe   = regexp.MustCompile(`(PASSWORD|SECRET|_TOKEN|API_KEY)`)
+	// CRYPTOPAY_WALLET_KEY decrypts the server wallet's recovery phrase.
+	sensitiveKeyRe = regexp.MustCompile(`(PASSWORD|SECRET|_TOKEN|API_KEY|CRYPTOPAY_WALLET_KEY)`)
 	// sensitiveKeyExceptRe excludes names that trip sensitiveKeyRe on the
 	// word "SECRET" while meaning Telegram's secret-chat feature, not a
 	// credential (e.g. TELESRV_SECRET_CHAT_DELETE_FILE_AFTER_DOWNLOAD) --
@@ -440,6 +459,10 @@ func (m *Manager) ReadEnvGroups() ([]EnvGroup, error) {
 	return out, nil
 }
 
+// readEnvFile returns .env's values as they read after the pending
+// migrations (config.MigrateEnvText), so the panel shows, and a save keeps,
+// what the server actually uses even before MigrateEnv has rewritten the
+// file.
 func (m *Manager) readEnvFile() (map[string]string, error) {
 	values := map[string]string{}
 	data, err := os.ReadFile(filepath.Join(m.Root, ".env"))
@@ -449,7 +472,7 @@ func (m *Manager) readEnvFile() (map[string]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read .env: %w", err)
 	}
-	for _, raw := range strings.Split(string(data), "\n") {
+	for _, raw := range strings.Split(config.MigrateEnvText(string(data)).Text, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -476,14 +499,72 @@ func (m *Manager) readEnvFile() (map[string]string, error) {
 // is uncommented when given a non-empty value and left as-is when given an
 // empty one.
 func (m *Manager) WriteEnvValues(values map[string]string) error {
+	if _, err := m.MigrateEnv(); err != nil {
+		return err
+	}
+	content, err := m.envCandidate(values)
+	if err != nil {
+		return err
+	}
+	envPath := filepath.Join(m.Root, ".env")
+	if m.ValidateEnv == nil {
+		return os.WriteFile(envPath, content, 0o644)
+	}
+	tmpPath := envPath + ".candidate"
+	if err := os.WriteFile(tmpPath, content, 0o644); err != nil {
+		return fmt.Errorf("write .env candidate: %w", err)
+	}
+	if err := m.ValidateEnv(tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("settings not saved: %w", err)
+	}
+	if err := os.Rename(tmpPath, envPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("replace .env: %w", err)
+	}
+	return nil
+}
+
+// ValidateEnvValues runs the save-time check of WriteEnvValues without saving:
+// the .env that saving values would produce, through ValidateEnv. The panel
+// calls it while an operator edits a field and on the dry run, so a bad value
+// is pointed out at the field before anything is written. It never touches
+// .env itself.
+func (m *Manager) ValidateEnvValues(values map[string]string) error {
+	if m.ValidateEnv == nil {
+		return nil
+	}
+	content, err := m.envCandidate(values)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(m.Root, ".env.check-*")
+	if err != nil {
+		return fmt.Errorf("write .env check file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write .env check file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("write .env check file: %w", err)
+	}
+	return m.ValidateEnv(tmpPath)
+}
+
+// envCandidate builds the .env text saving values would write (see
+// WriteEnvValues for how the template and the current values combine).
+func (m *Manager) envCandidate(values map[string]string) ([]byte, error) {
 	tmplPath := filepath.Join(m.Root, ".env.example")
 	tmplData, err := os.ReadFile(tmplPath)
 	if err != nil {
-		return fmt.Errorf("read .env.example: %w", err)
+		return nil, fmt.Errorf("read .env.example: %w", err)
 	}
 	existing, err := m.readEnvFile()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	lines := strings.Split(string(tmplData), "\n")
 	// Split() on a trailing "\n" leaves one empty trailing element; drop it
@@ -529,7 +610,7 @@ func (m *Manager) WriteEnvValues(values map[string]string) error {
 		}
 		out = append(out, raw)
 	}
-	return os.WriteFile(filepath.Join(m.Root, ".env"), []byte(strings.Join(out, "\n")+"\n"), 0o644)
+	return []byte(strings.Join(out, "\n") + "\n"), nil
 }
 
 // StopChildren stops operagram-server and operagram-admin-panel; the

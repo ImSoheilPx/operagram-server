@@ -49,11 +49,22 @@ type outgoingSend struct {
 	// 频道侧忽略（官方群/频道不渲染特效）。
 	effect         int64
 	allowPaidStars int64
+	paidStars      int64
+	// paidStarsReady means a batch caller already gated paidStars for every item,
+	// so the per-message price is not read again.
+	paidStarsReady bool
+	// guestBotID: the message is that guest bot's answer to the sender's guest
+	// query; guestSent receives the stored message. // wave5-guest
+	guestBotID int64
+	guestSent  *botGuestSent
 }
 
 // sendOutgoing 把一条出站消息落地到私聊或频道，返回 *tg.Updates、是否重复、错误。
 // media 为空即纯文本。校验（长度/random_id/限流）由调用方完成。
 func (r *Router) sendOutgoing(ctx context.Context, userID int64, peer domain.Peer, p outgoingSend) (tg.UpdatesClass, bool, error) {
+	if err := checkGameReplyMarkup(p.media, p.replyMarkup); err != nil { // wave3-games
+		return nil, false, err
+	}
 	sendAs := p.sendAs
 	if !p.sendAsReady {
 		resolved, err := r.resolveSendAsPeer(ctx, userID, peer, p.sendAsInput)
@@ -99,10 +110,12 @@ func (r *Router) sendOutgoing(ctx context.Context, userID int64, peer domain.Pee
 			RichMessage:            p.richMessage,
 			SendAs:                 sendAs,
 			Date:                   int(r.clock.Now().Unix()),
+			GuestBotID:             p.guestBotID, // wave5-guest
 		})
 		if err != nil {
 			return nil, false, channelInvalidErr(err)
 		}
+		r.botGuestAfterSend(ctx, userID, peer, p, nil, &res) // wave5-guest
 		// 发送者 echo 走 rpc_result（同步，用独立 cache）；其余成员的 fan-out 异步化，
 		// 移出发送者 RPC 同步路径（设计 Phase 0）。echo 与 fan-out 必须用各自独立的
 		// viewerPeerCache——前者在 RPC goroutine、后者在 worker goroutine，共享会数据竞态。
@@ -128,8 +141,12 @@ func (r *Router) sendOutgoing(ctx context.Context, userID int64, peer domain.Pee
 	if r.deps.Messages == nil {
 		return nil, false, peerIDInvalidErr()
 	}
-	if err := r.ensurePrivateContactAllowed(ctx, userID, peer.ID, p.allowPaidStars, 1); err != nil {
-		return nil, false, err
+	if !p.paidStarsReady {
+		charged, err := r.privatePaidStarsCharge(ctx, userID, peer.ID, p.allowPaidStars, 1)
+		if err != nil {
+			return nil, false, err
+		}
+		p.paidStars = charged
 	}
 	if err := r.ensureVoiceMessagesAllowed(ctx, userID, peer, p.media != nil && p.media.HasUnreadPayload()); err != nil {
 		return nil, false, err
@@ -190,6 +207,8 @@ func (r *Router) sendOutgoing(ctx context.Context, userID int64, peer domain.Pee
 		ViaBotID:               p.viaBotID,
 		GroupedID:              p.groupedID,
 		Effect:                 p.effect,
+		PaidStars:              p.paidStars,
+		GuestBotID:             p.guestBotID, // wave5-guest
 	})
 	if err != nil {
 		fields := append(r.contextLogFields(ctx),
@@ -207,6 +226,7 @@ func (r *Router) sendOutgoing(ctx context.Context, userID int64, peer domain.Pee
 		r.log.Warn("messages.sendMessage private store failed", fields...)
 		return nil, false, messageSendErr(err)
 	}
+	r.botGuestAfterSend(ctx, userID, peer, p, &res, nil) // wave5-guest
 	var users []tg.UserClass
 	var chats []tg.ChatClass
 	if !res.Duplicate {
@@ -220,8 +240,14 @@ func (r *Router) sendOutgoing(ctx context.Context, userID int64, peer domain.Pee
 		// 链接预览 pending 占位：带外解析并就地替换（异步，不阻塞发送 echo）。
 		r.maybeEnqueueWebPageResolve(userID, peer, res.SenderMessage.ID, res.SenderMessage.Media)
 		r.enqueueBotAPIPrivateMessageUpdateAsync(ctx, res)
+		r.applyIncomingPrivateArchivePolicyAsync(ctx, res)
 	}
-	return tgPrivateSendResultUpdates(res, p.randomID, true, users, chats), res.Duplicate, nil
+	out := tgPrivateSendResultUpdates(res, p.randomID, true, users, chats)
+	if !res.Duplicate && res.PaidStars != nil {
+		out.Updates = append(out.Updates, &tg.UpdateStarsBalance{Balance: &tg.StarsAmount{Amount: res.PaidStars.SenderBalance}})
+		r.pushUserUpdates(ctx, peer.ID, &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateStarsBalance{Balance: &tg.StarsAmount{Amount: res.PaidStars.RecipientBalance}}}})
+	}
+	return out, res.Duplicate, nil
 }
 
 // onMessagesUploadMedia 解析 InputMedia（上传或引用），返回可复用的 tg.MessageMedia。
@@ -294,9 +320,17 @@ func (r *Router) onMessagesSendMedia(ctx context.Context, req *tg.MessagesSendMe
 	if userID == 0 {
 		return nil, peerIDInvalidErr()
 	}
+	// caption_length_limit_*: covers immediate and scheduled sends alike.
+	if err := r.checkMediaCaptionLength(ctx, userID, req.Message); err != nil {
+		return nil, err
+	}
 	peer, ok := r.domainPeerFromInputPeer(userID, req.Peer)
 	if !ok || peer.ID == 0 {
 		return nil, peerIDInvalidErr()
+	}
+	entities, err = r.gateCustomEmojiEntities(ctx, userID, peer, entities)
+	if err != nil {
+		return nil, err
 	}
 	suggestedInput, hasSuggestedPost := req.GetSuggestedPost()
 	var mono domain.Channel
@@ -345,8 +379,8 @@ func (r *Router) onMessagesSendMedia(ctx context.Context, req *tg.MessagesSendMe
 			}
 			return r.monoforumSendUpdatesStrict(ctx, userID, replay.channel.Channel, savedPeer, replay.channel)
 		}
-		if r.messageEffectInvalid(ctx, req.Effect) {
-			return nil, effectIDInvalidErr()
+		if err := r.messageEffectErr(ctx, userID, req.Effect); err != nil {
+			return nil, err
 		}
 		if err := r.checkSendRateLimit(ctx, userID, 1); err != nil {
 			return nil, err
@@ -389,8 +423,8 @@ func (r *Router) onMessagesSendMedia(ctx context.Context, req *tg.MessagesSendMe
 		return r.outgoingReplayUpdates(ctx, userID, peer, req.RandomID, replay), nil
 	}
 	// 消息特效：仅接受 catalog 内的合法 effect id（非法 id → EFFECT_ID_INVALID，官方行为）。
-	if r.messageEffectInvalid(ctx, req.Effect) {
-		return nil, effectIDInvalidErr()
+	if err := r.messageEffectErr(ctx, userID, req.Effect); err != nil {
+		return nil, err
 	}
 	if err := r.checkSendRateLimit(ctx, userID, 1); err != nil {
 		return nil, err
@@ -399,6 +433,9 @@ func (r *Router) onMessagesSendMedia(ctx context.Context, req *tg.MessagesSendMe
 	if err != nil {
 		return nil, err
 	}
+	if paid, ok := req.Media.(*tg.InputMediaPaidMedia); ok { // wave3-paidmedia
+		return r.sendPaidMediaMessage(ctx, userID, peer, req, paid, entities, idempotencyFingerprint, replay.checked)
+	}
 	voiceOrRound, err := r.preflightVoiceOrRound(ctx, []tg.InputMediaClass{req.Media})
 	if err != nil {
 		return nil, err
@@ -406,7 +443,7 @@ func (r *Router) onMessagesSendMedia(ctx context.Context, req *tg.MessagesSendMe
 	if err := r.ensureVoiceMessagesAllowed(ctx, userID, peer, voiceOrRound); err != nil {
 		return nil, err
 	}
-	media, err := r.resolveInputMedia(ctx, userID, req.Media)
+	media, err := r.resolveSendMediaInput(ctx, userID, req.Media) // wave3-games: + inputMediaGame
 	if err != nil {
 		return nil, err
 	}
@@ -422,6 +459,13 @@ func (r *Router) onMessagesSendMedia(ctx context.Context, req *tg.MessagesSendMe
 			return nil, replyMarkupErr(err)
 		}
 		if err := r.validateReplyMarkupForPeer(ctx, userID, peer, replyMarkup); err != nil {
+			return nil, err
+		}
+	}
+	var gameViaBotID int64 // wave3-games
+	if media.IsGame() {
+		scheduled := req.ScheduleDate != 0 && !scheduleDateIsImmediate(req.ScheduleDate, int(r.clock.Now().Unix()))
+		if replyMarkup, gameViaBotID, err = r.prepareGameSend(ctx, userID, peer, media, replyMarkup, scheduled); err != nil {
 			return nil, err
 		}
 	}
@@ -456,6 +500,7 @@ func (r *Router) onMessagesSendMedia(ctx context.Context, req *tg.MessagesSendMe
 		replyMarkup:            replyMarkup,
 		effect:                 req.Effect,
 		allowPaidStars:         req.AllowPaidStars,
+		viaBotID:               gameViaBotID, // wave3-games
 	})
 	if err != nil {
 		return nil, err
@@ -497,6 +542,9 @@ func (r *Router) onMessagesSendMultiMedia(ctx context.Context, req *tg.MessagesS
 		randomIDs[item.RandomID] = struct{}{}
 		if utf8.RuneCountInString(item.Message) > maxSendMessageTextLength {
 			return nil, mediaCaptionTooLongErr()
+		}
+		if err := r.checkMediaCaptionLength(ctx, userID, item.Message); err != nil {
+			return nil, err
 		}
 		if err := r.checkMessageTextPolicy(ctx, "messages.sendMultiMedia", item.Message); err != nil {
 			return nil, err
@@ -543,12 +591,22 @@ func (r *Router) onMessagesSendMultiMedia(ctx context.Context, req *tg.MessagesS
 	if err != nil {
 		return nil, err
 	}
+	scheduled := req.ScheduleDate != 0 && !scheduleDateIsImmediate(req.ScheduleDate, int(r.clock.Now().Unix()))
+	var albumPaidStars int64
 	if peer.Type == domain.PeerTypeUser {
 		if req.AllowPaidFloodskip {
 			return nil, paymentUnsupportedErr()
 		}
-		if err := r.ensurePrivateContactAllowed(ctx, userID, peer.ID, req.AllowPaidStars, absentCount); err != nil {
+		// Gate the album once and charge every item this price: reading the price
+		// again per item could exceed the allowance if the recipient raises it mid-album.
+		albumPaidStars, err = r.privatePaidStarsCharge(ctx, userID, peer.ID, req.AllowPaidStars, absentCount)
+		if err != nil {
 			return nil, err
+		}
+		if !scheduled {
+			if err := r.ensurePaidStarsBalance(ctx, userID, albumPaidStars, absentCount); err != nil {
+				return nil, err
+			}
 		}
 	}
 	pendingMedia := make([]tg.InputMediaClass, 0, absentCount)
@@ -598,12 +656,16 @@ func (r *Router) onMessagesSendMultiMedia(ctx context.Context, req *tg.MessagesS
 		if media == nil {
 			return nil, mediaInvalidErr()
 		}
+		itemEntities, err := r.gateCustomEmojiEntities(ctx, userID, peer, r.augmentAutoEntities(item.Message, item.Entities))
+		if err != nil {
+			return nil, err
+		}
 		p := outgoingSend{
 			randomID:               item.RandomID,
 			idempotencyFingerprint: idempotencyFingerprint,
 			idempotencyPreflighted: replays[i].checked,
 			message:                item.Message,
-			entities:               r.augmentAutoEntities(item.Message, item.Entities),
+			entities:               itemEntities,
 			media:                  media,
 			silent:                 req.Silent,
 			noforwards:             req.Noforwards,
@@ -612,10 +674,12 @@ func (r *Router) onMessagesSendMultiMedia(ctx context.Context, req *tg.MessagesS
 			clearDraft:             clearDraftPending,
 			groupedID:              groupedID,
 			allowPaidStars:         req.AllowPaidStars,
+			paidStars:              albumPaidStars,
+			paidStarsReady:         peer.Type == domain.PeerTypeUser,
 		}
 		var result tg.UpdatesClass
 		duplicate := false
-		if req.ScheduleDate != 0 && !scheduleDateIsImmediate(req.ScheduleDate, int(r.clock.Now().Unix())) {
+		if scheduled {
 			result, err = r.scheduleOutgoing(ctx, userID, peer, p, req.ScheduleDate, 0)
 		} else {
 			result, duplicate, err = r.sendOutgoing(ctx, userID, peer, p)
@@ -900,6 +964,10 @@ func (r *Router) resolveInputMedia(ctx context.Context, userID int64, input tg.I
 		return &domain.MessageMedia{Kind: domain.MessageMediaKindTodo, Todo: todo}, nil
 	case *tg.InputMediaStory:
 		return r.domainMessageStoryFromInput(ctx, userID, in)
+	case *tg.InputMediaWidget:
+		return r.domainWidgetFromInline(ctx, userID, in)
+	case *tg.InputMediaWidgetID:
+		return r.domainWidgetFromID(ctx, userID, in)
 	default:
 		// poll（独立链路见 messages_polls.go）/ geoLive / todo / game / invoice /
 		// paid media / external 等未接入；范围与 stub 决策见 docs/compatibility-matrix.md。

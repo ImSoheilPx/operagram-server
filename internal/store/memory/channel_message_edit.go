@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"time"
 
 	"telesrv/internal/domain"
 )
@@ -56,6 +57,49 @@ func (s *ChannelStore) EditChannelMessage(_ context.Context, req domain.EditChan
 			PtsCount:     1,
 			Date:         msg.Date,
 			Message:      cloneChannelMessage(msg),
+			SenderUserID: req.UserID,
+		}
+		s.appendChannelEventLocked(event)
+		return domain.EditChannelMessageResult{
+			Channel:    channel,
+			Message:    cloneChannelMessage(msg),
+			Event:      cloneChannelEvent(event),
+			Recipients: s.activeMemberIDsLocked(req.ChannelID, 0, 0),
+		}, nil
+	}
+	// WidgetData: in-place patch of a channel widget's public/chat data. Only the
+	// bot that sent the message (or the via bot) may rewrite it; body/entities/
+	// edit_date are untouched and the event is channel_widget_data.
+	if req.WidgetData != nil {
+		viaBotEditRequested := req.ViaBotEditBotID != 0
+		viaBotEdit := viaBotEditRequested && msg.ViaBotID == req.ViaBotEditBotID
+		if viaBotEditRequested && !viaBotEdit {
+			return domain.EditChannelMessageResult{}, domain.ErrMessageAuthorRequired
+		}
+		if msg.SenderUserID != req.UserID && !viaBotEdit {
+			return domain.EditChannelMessageResult{}, domain.ErrMessageAuthorRequired
+		}
+		patchMedia := cloneRequestedPeerMedia(msg.Media)
+		if !domain.ApplyWidgetDataPatch(patchMedia, req.WidgetData) {
+			return domain.EditChannelMessageResult{}, domain.ErrMessageNotModified
+		}
+		pts := s.nextChannelPtsLocked(req.ChannelID)
+		msg.Media = patchMedia
+		msg.Pts = pts
+		s.messages[req.ChannelID][idx] = msg
+		channel.Pts = pts
+		s.channels[req.ChannelID] = channel
+		eventDate := int(time.Now().Unix())
+		event := domain.ChannelUpdateEvent{
+			ChannelID: req.ChannelID,
+			Type:      domain.ChannelUpdateWidgetData,
+			Pts:       pts,
+			PtsCount:  1,
+			Date:      eventDate,
+			Message: domain.ChannelMessage{
+				ChannelID: req.ChannelID, ID: req.ID, Pts: pts, Date: eventDate,
+				SenderUserID: req.UserID, Media: patchMedia,
+			},
 			SenderUserID: req.UserID,
 		}
 		s.appendChannelEventLocked(event)
@@ -173,8 +217,10 @@ func (s *ChannelStore) EditChannelMessage(_ context.Context, req domain.EditChan
 			}
 		}
 		if msg.ReplyTo != nil && msg.ReplyTo.MessageID > 0 {
-			if target, ok := s.findMessageLocked(req.ChannelID, msg.ReplyTo.MessageID); ok && target.SenderUserID != 0 {
-				keep[target.SenderUserID] = struct{}{}
+			if target, ok := s.findMessageLocked(req.ChannelID, msg.ReplyTo.MessageID); ok {
+				if author := target.ReplyMentionUserID(); author != 0 {
+					keep[author] = struct{}{}
+				}
 			}
 		}
 		added := make([]int64, 0, len(req.MentionUserIDs))
@@ -314,11 +360,25 @@ func (s *ChannelStore) UpdatePinnedMessage(_ context.Context, req domain.UpdateC
 		Message:   ptrChannelMessage(logMsg),
 		Query:     msg.Body,
 	})
-	return domain.UpdateChannelPinnedMessageResult{
+	out := domain.UpdateChannelPinnedMessageResult{
 		Channel:    channel,
 		Event:      cloneChannelEvent(event),
 		Recipients: s.activeMemberIDsLocked(req.ChannelID, 0, 0),
-	}, nil
+	}
+	if req.Pinned {
+		// wave3-small: "pinned a message", replying to the pinned message.
+		svc, svcEvent := s.appendChannelServiceMessageWithReplyLocked(req.ChannelID, req.UserID, req.Date,
+			domain.ChannelMessageAction{Type: domain.ChannelActionPinMessage}, channelTodoServiceReply(msg), req.Silent)
+		channel = s.channels[req.ChannelID]
+		channel.TopMessageID = svc.ID
+		channel.Pts = svcEvent.Pts
+		s.channels[req.ChannelID] = channel
+		s.upsertChannelDialogLocked(req.UserID, channel, svc, true)
+		out.Channel = channel
+		out.ServiceMessage = cloneChannelMessage(svc)
+		out.ServiceEvent = cloneChannelEvent(svcEvent)
+	}
+	return out, nil
 }
 
 // latestPinnedMessageIDLocked 返回最新置顶消息 id（channelFull.pinned_msg_id 缓存语义）。

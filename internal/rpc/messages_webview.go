@@ -36,6 +36,9 @@ func (r *Router) onMessagesRequestWebView(ctx context.Context, req *tg.MessagesR
 	if err != nil {
 		return nil, err
 	}
+	if req.FromBotMenu {
+		profile = r.botProfileForViewerMenu(ctx, userID, bot.ID, profile)
+	}
 	rawURL, err := webViewRequestURL(req.GetURL, req.FromBotMenu, profile)
 	if err != nil {
 		return nil, err
@@ -273,6 +276,9 @@ func (r *Router) onMessagesRequestMainWebView(ctx context.Context, req *tg.Messa
 }
 
 func (r *Router) onMessagesProlongWebView(ctx context.Context, req *tg.MessagesProlongWebViewRequest) (bool, error) {
+	if handled, err := r.prolongJoinRequestWebView(ctx, req); handled || err != nil { // wave5-joinq
+		return err == nil, err
+	}
 	userID, _, err := r.currentUserID(ctx)
 	if err != nil {
 		return false, internalErr()
@@ -687,12 +693,20 @@ func webViewURLWithInitData(rawURL, botQueryID string, profile domain.BotProfile
 	if err != nil {
 		return "", err
 	}
-	q := parsed.Query()
-	q.Set("tgWebAppData", initData)
-	q.Set("tgWebAppVersion", "6.0")
-	q.Set("tgWebAppPlatform", platform)
-	parsed.RawQuery = q.Encode()
-	return parsed.String(), nil
+	// Launch params go in the fragment, as Telegram sends them: the official
+	// telegram-web-app.js (and every SDK built on it) reads location.hash, so
+	// params in the query left third-party mini apps without initData.
+	params := url.Values{}
+	params.Set("tgWebAppData", initData)
+	params.Set("tgWebAppVersion", "6.0")
+	params.Set("tgWebAppPlatform", platform)
+	fragment := params.Encode()
+	if existing := parsed.EscapedFragment(); existing != "" {
+		fragment = existing + "&" + fragment
+	}
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	return parsed.String() + "#" + fragment, nil
 }
 
 func signedWebViewInitData(botQueryID string, profile domain.BotProfile, user domain.User, startParam string, now time.Time) (string, error) {

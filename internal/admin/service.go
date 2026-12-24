@@ -18,56 +18,63 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"telesrv/internal/app/gifpack"
 	"telesrv/internal/app/giftpack"
 	"telesrv/internal/domain"
 )
 
 const (
-	ActionSetAccountFrozen         = "account.set_frozen"
-	ActionGrantPremium             = "account.grant_premium"
-	ActionGrantStars               = "account.grant_stars"
-	ActionUpsertPremiumPlan        = "premium.upsert_plan"
-	ActionRefundPremium            = "premium.refund"
-	ActionSetVerified              = "account.set_verified"
-	ActionSetUserFlags             = "account.set_flags"
-	ActionSetSupport               = "account.set_support"
-	ActionSetUsername              = "account.set_username"
-	ActionSetUserColor             = "account.set_color"
-	ActionSetUserEmojiStatus       = "account.set_emoji_status"
-	ActionSetProfile               = "account.set_profile"
-	ActionSetPhone                 = "account.set_phone"
-	ActionSetLoginEmail            = "account.set_login_email"
-	ActionSetAccountAvatar         = "account.set_avatar"
-	ActionSetAccountAvatarVideo    = "account.set_avatar_video"
-	ActionSetChannelAvatar         = "channel.set_avatar"
-	ActionSetChannelUsername       = "channel.set_username"
-	ActionSetChannelSettings       = "channel.set_settings"
-	ActionSetChannelColor          = "channel.set_color"
-	ActionSetChannelEmojiStatus    = "channel.set_emoji_status"
-	ActionSetChannelVerified       = "channel.set_verified"
-	ActionSetChannelFlags          = "channel.set_flags"
-	ActionRevokeSessions           = "account.revoke_sessions"
-	ActionDeletePrivateMessages    = "messages.delete_private_messages"
-	ActionDeletePrivateHistory     = "messages.delete_private_history"
-	ActionCreateBot                = "bot.create"
-	ActionCreateBroadcast          = "broadcast.create"
-	ActionDeleteBot                = "bot.delete"
-	ActionExportBotToken           = "bot.export_token"
-	ActionSetStickerSetArchived    = "stickers.set_archived"
-	ActionSetStickerSetSortOrder   = "stickers.set_sort_order"
-	ActionRenameStickerSet         = "stickers.rename"
-	ActionDeleteStickerSet         = "stickers.delete"
-	ActionCreateStickerSet         = "stickers.create"
-	ActionAddStickerToSet          = "stickers.add_sticker"
-	ActionRemoveStickerFromSet     = "stickers.remove_sticker"
-	ActionCreateGifCatalogEntry    = "gif_catalog.create"
-	ActionSetGifCatalogEnabled     = "gif_catalog.set_enabled"
-	ActionSetGifCatalogSortOrder   = "gif_catalog.set_sort_order"
-	ActionSetGifCatalogCategory    = "gif_catalog.set_category"
-	ActionAutoCategorizeGifCatalog = "gif_catalog.auto_categorize"
-	ActionDeleteUncategorizedGifs  = "gif_catalog.delete_uncategorized"
-	ActionDeleteGifCatalogEntry    = "gif_catalog.delete"
+	ActionSetAccountFrozen       = "account.set_frozen"
+	ActionGrantPremium           = "account.grant_premium"
+	ActionGrantStars             = "account.grant_stars"
+	ActionGrantStarsAll          = "account.grant_stars_all"
+	ActionDebitStars             = "account.debit_stars"
+	ActionDeleteAccount          = "account.delete"
+	ActionAutoSubscribeBackfill  = "channel.auto_subscribe_backfill"
+	ActionUpsertPremiumPlan      = "premium.upsert_plan"
+	ActionRefundPremium          = "premium.refund"
+	ActionSetVerified            = "account.set_verified"
+	ActionSetUserFlags           = "account.set_flags"
+	ActionSetSupport             = "account.set_support"
+	ActionSetUsername            = "account.set_username"
+	ActionSetUserColor           = "account.set_color"
+	ActionSetUserEmojiStatus     = "account.set_emoji_status"
+	ActionSetProfile             = "account.set_profile"
+	ActionSetPhone               = "account.set_phone"
+	ActionSetLoginEmail          = "account.set_login_email"
+	ActionSetAccountAvatar       = "account.set_avatar"
+	ActionSetAccountAvatarVideo  = "account.set_avatar_video"
+	ActionSetChannelAvatar       = "channel.set_avatar"
+	ActionSetChannelUsername     = "channel.set_username"
+	ActionSetChannelSettings     = "channel.set_settings"
+	ActionSetChannelColor        = "channel.set_color"
+	ActionSetChannelEmojiStatus  = "channel.set_emoji_status"
+	ActionSetChannelVerified     = "channel.set_verified"
+	ActionSetChannelFlags        = "channel.set_flags"
+	ActionSetChannelFeedExcluded = "channel.set_feed_excluded"
+	ActionRevokeSessions         = "account.revoke_sessions"
+	ActionDeletePrivateMessages  = "messages.delete_private_messages"
+	ActionDeletePrivateHistory   = "messages.delete_private_history"
+	ActionCreateBot              = "bot.create"
+	ActionCreateBroadcast        = "broadcast.create"
+	ActionDeleteBot              = "bot.delete"
+	ActionSetBotInfo             = "bot.set_info"
+	ActionExportBotToken         = "bot.export_token"
+	ActionSetStickerSetArchived  = "stickers.set_archived"
+	ActionSetStickerSetSortOrder = "stickers.set_sort_order"
+	ActionRenameStickerSet       = "stickers.rename"
+	ActionDeleteStickerSet       = "stickers.delete"
+	ActionCreateStickerSet       = "stickers.create"
+	ActionAddStickerToSet        = "stickers.add_sticker"
+	ActionRemoveStickerFromSet   = "stickers.remove_sticker"
+	ActionCreateGifCatalogEntry  = "gif_catalog.create"
+	ActionSetGifCatalogEnabled   = "gif_catalog.set_enabled"
+	ActionSetGifCatalogSortOrder = "gif_catalog.set_sort_order"
+	ActionSetGifCatalogCategory  = "gif_catalog.set_category"
+	ActionImportGifPacks         = "gif_packs.import"
+	ActionDeleteGifCatalogEntry  = "gif_catalog.delete"
 
 	ActionCreateStarGiftCatalogEntry  = "star_gift_catalog.create"
 	ActionSetStarGiftCatalogEnabled   = "star_gift_catalog.set_enabled"
@@ -81,7 +88,8 @@ const (
 	// Manual storage purge: admin-chosen categories + optional age cutoff,
 	// independent of the automatic retention sweep's config-derived
 	// selection. See StorageService's doc comment.
-	ActionManualPurgeStorage = "storage.manual_purge"
+	ActionManualPurgeStorage  = "storage.manual_purge"
+	ActionPurgeStorageOrphans = "storage.purge_orphans"
 	// Collectible (Fragment-style) username lifecycle.
 	ActionMintCollectibleUsername     = "usernames.collectible.mint"
 	ActionTransferCollectibleUsername = "usernames.collectible.transfer"
@@ -232,7 +240,9 @@ type UsersService interface {
 	SetVerified(ctx context.Context, userID int64, verified bool) (domain.User, error)
 	SetScamFake(ctx context.Context, userID int64, scam, fake bool) (domain.User, error)
 	SetSupport(ctx context.Context, userID int64, support bool) (domain.User, error)
-	UpdateUsername(ctx context.Context, userID int64, username string) (domain.User, error)
+	// AdminUpdateUsername sets a username without the self-service
+	// reserved-name check (config.ReservedUsernames): admins may assign them.
+	AdminUpdateUsername(ctx context.Context, userID int64, username string) (domain.User, error)
 	UpdateColor(ctx context.Context, userID int64, forProfile bool, color domain.PeerColor) (domain.User, error)
 	UpdateEmojiStatus(ctx context.Context, userID int64, status domain.UserEmojiStatus) (domain.User, error)
 	UpdateProfile(ctx context.Context, userID int64, update domain.UserProfileUpdate) (domain.User, error)
@@ -296,6 +306,11 @@ type ChannelsService interface {
 	AdminSetColor(ctx context.Context, channelID int64, forProfile bool, color domain.ChannelPeerColor) (domain.Channel, error)
 	AdminSetEmojiStatus(ctx context.Context, channelID int64, status domain.ChannelEmojiStatus) (domain.Channel, error)
 	AdminSetPhoto(ctx context.Context, channelID int64, photo domain.Photo) (domain.Channel, error)
+}
+
+// FeedModerationService is the operator's control over For You.
+type FeedModerationService interface {
+	SetChannelFeedExcluded(ctx context.Context, channelID int64, excluded bool) (bool, error)
 }
 
 type ChannelNotifier interface {
@@ -372,6 +387,34 @@ type PremiumService interface {
 // so the new balance reaches the client on its next Stars/Wallet read.
 type StarsService interface {
 	Credit(ctx context.Context, userID, amount int64, reason domain.StarsTransactionReason, peer domain.Peer, title, desc string) (domain.StarsBalance, error)
+	Debit(ctx context.Context, userID, amount int64, reason domain.StarsTransactionReason, peer domain.Peer, title, desc string) (domain.StarsBalance, error)
+	// CountStarsAllUsers counts the accounts GrantStarsAll would credit.
+	CountStarsAllUsers(ctx context.Context) (int64, error)
+	// GrantStarsAll credits every real account in one transaction.
+	GrantStarsAll(ctx context.Context, amount int64, title, desc string) (int64, error)
+}
+
+// AccountDeletionService executes the logical account tombstone (the same
+// store path moderation and the scheduled deletions use).
+type AccountDeletionService interface {
+	ExecuteAccountDeletion(ctx context.Context, userID int64, source domain.AccountDeletionSource, reason string, now time.Time) (domain.AccountDeletionResult, error)
+}
+
+// AccountDeletionNotifier runs the post-commit half of an account deletion:
+// closing the revoked sessions and invalidating cached projections.
+type AccountDeletionNotifier interface {
+	NotifyModerationAccountDeletion(ctx context.Context, result domain.AccountDeletionResult)
+}
+
+// ChannelJoiner joins one account into one channel (channels.Service).
+type ChannelJoiner interface {
+	JoinChannel(ctx context.Context, userID, channelID int64, date int) (domain.CreateChannelResult, error)
+}
+
+// AutoSubscribeCandidates lists the accounts the auto-subscribe backfill
+// joins: real users only (not bots, not deleted, not system accounts).
+type AutoSubscribeCandidates interface {
+	AutoSubscribeCandidateUserIDs(ctx context.Context) ([]int64, error)
 }
 
 type GifCatalogService interface {
@@ -384,15 +427,20 @@ type GifCatalogService interface {
 	AdminSetGifCatalogEnabled(ctx context.Context, id int64, enabled bool) (bool, error)
 	AdminSetGifCatalogSortOrder(ctx context.Context, id int64, order int) (bool, error)
 	AdminSetGifCatalogCategory(ctx context.Context, id int64, category string) (bool, error)
-	// AdminAutoCategorizeGifCatalog runs files.ClassifyGifCategory over every
-	// currently-uncategorized entry's title and returns how many got a
-	// category assigned.
-	AdminAutoCategorizeGifCatalog(ctx context.Context) (int, error)
-	// AdminDeleteUncategorizedGifs removes every catalog entry with no
-	// category, plus its document/blob when nothing else references it.
-	// Returns (catalog entries deleted, documents actually deleted).
-	AdminDeleteUncategorizedGifs(ctx context.Context) (int, int, error)
 	AdminDeleteGifCatalogEntry(ctx context.Context, id int64) (bool, error)
+}
+
+// GifPackImporter is the server's GIF packs folder (*gifpack.Folder bound to
+// TELESRV_GIF_PACKS_DIR): rescan it (the same import every start runs),
+// upload a pack into it -- stage and check, preview, confirm -- and remove
+// a pack from it.
+type GifPackImporter interface {
+	ImportGifPacks(ctx context.Context, dryRun bool) ([]gifpack.Result, error)
+	Stage(ctx context.Context, fileName string, archive io.Reader) (gifpack.Upload, error)
+	GetUpload(ctx context.Context, uploadID string) (gifpack.Upload, error)
+	UploadGif(ctx context.Context, uploadID, gifID string) ([]byte, bool, error)
+	Install(ctx context.Context, uploadID string, dryRun bool) (gifpack.InstallResult, error)
+	Remove(ctx context.Context, packID string, dryRun bool) (gifpack.RemoveResult, error)
 }
 
 // StarGiftCatalogService is the operator-facing slice of the StarGift
@@ -455,6 +503,14 @@ type StarGiftCatalogService interface {
 // automatic retention sweep's config-derived categories/age. See
 // internal/app/files.Service.ManualPurge's doc comment for the exact
 // deletion semantics (identical to "hard" retention mode).
+// StorageMaintenance is the optional orphan-reclaim half of the files
+// service: blob objects no file_blobs row references. The Storage dependency
+// is asserted to it, so no extra wiring is needed.
+type StorageMaintenance interface {
+	StorageOrphanReport(ctx context.Context, limit int) (domain.StorageOrphanReport, error)
+	PurgeStorageOrphans(ctx context.Context, dryRun bool, limit int) (domain.PurgeStorageOrphansResult, error)
+}
+
 type StorageService interface {
 	// CountManualPurgeCandidates is the dry-run preview: an exact count of
 	// how many documents/photos the selection would purge. before == nil
@@ -469,8 +525,14 @@ type StorageService interface {
 // owner-scoped /newbot flow: a bot is a users row (is_bot=true) plus a bots row
 // owned by ownerUserID, and the returned token is shown once to the operator.
 type BotService interface {
-	CreateBot(ctx context.Context, ownerUserID int64, name, username string) (domain.User, string, error)
+	// AdminCreateBot creates a bot without the self-service reserved-name
+	// check (config.ReservedUsernames): admins may assign them.
+	AdminCreateBot(ctx context.Context, ownerUserID int64, name, username string) (domain.User, string, error)
 	DeleteBot(ctx context.Context, botUserID int64) (domain.User, error)
+	// GetBotInfo/SetBotInfo read and write a bot's display name, about (profile
+	// bio) and description (shown before the chat is started).
+	GetBotInfo(ctx context.Context, botUserID int64) (name, about, description string, err error)
+	SetBotInfo(ctx context.Context, botUserID int64, upd domain.BotInfoUpdate) (int, error)
 	// AdminExportBotToken returns a non-system bot's current token with no
 	// ownership check. Used by ExportBotToken; the token never enters the
 	// audit/replay record (see CommandResult.transientDetails).
@@ -527,13 +589,16 @@ type AccountRatingService interface {
 }
 
 type Dependencies struct {
-	Commands               CommandRepository
-	Restrictions           RestrictionStore
-	Auth                   AuthService
-	Revoker                AuthKeyRevoker
-	Users                  UsersService
-	Premium                PremiumService
-	Stars                  StarsService
+	Commands     CommandRepository
+	Restrictions RestrictionStore
+	Auth         AuthService
+	Revoker      AuthKeyRevoker
+	Users        UsersService
+	Premium      PremiumService
+	Stars        StarsService
+	// CryptoPay is the crypto payment receiver's manual actions (credit,
+	// resolve); see cryptopay.go.
+	CryptoPay              CryptoPayService
 	UserNotifier           UserNotifier
 	UserModerationNotifier UserModerationNotifier
 	FreezeNotifier         AccountFreezeNotifier
@@ -543,6 +608,10 @@ type Dependencies struct {
 	Photos                 AvatarResolver
 	StickerSets            StickerSetsService
 	GifCatalog             GifCatalogService
+	GifPacks               GifPackImporter
+	StickerPacks           StickerPackImporter
+	Wallpapers             WallpaperGalleryService  // app/wallpapers.Gallery: the wallpaper gallery
+	WallpaperFiles         WallpaperDocumentService // files.Service: stores gallery uploads
 	Storage                StorageService
 	Bots                   BotService
 	Emoji                  EmojiService
@@ -566,7 +635,18 @@ type Dependencies struct {
 	// GiftPacks is the operator's uploaded-pack shelf, which holds archives
 	// and never touches the catalog by itself.
 	GiftPacks GiftPackLibrary
-	Now       func() time.Time
+	// AccountDeletion + AccountDeletionNotifier back the admin "Delete
+	// account" command; both are required for it.
+	AccountDeletion         AccountDeletionService
+	AccountDeletionNotifier AccountDeletionNotifier
+	// ChannelJoiner, AutoSubscribeCandidates and AutoSubscribeChannels back
+	// the auto-subscribe backfill (TELESRV_AUTOSUBSCRIBE_CHANNELS).
+	ChannelJoiner           ChannelJoiner
+	AutoSubscribeCandidates AutoSubscribeCandidates
+	AutoSubscribeChannels   []int64
+	// Feed backs "Remove from For You" on a channel.
+	Feed FeedModerationService
+	Now  func() time.Time
 }
 
 type Service struct {
@@ -577,15 +657,21 @@ type Service struct {
 	users                  UsersService
 	premium                PremiumService
 	stars                  StarsService
+	cryptoPay              CryptoPayService
 	userNotifier           UserNotifier
 	userModerationNotifier UserModerationNotifier
 	freezeNotifier         AccountFreezeNotifier
 	channels               ChannelsService
 	channelNotifier        ChannelNotifier
+	feed                   FeedModerationService
 	messages               MessagesService
 	photos                 AvatarResolver
 	stickerSets            StickerSetsService
 	gifCatalog             GifCatalogService
+	gifPacks               GifPackImporter
+	stickerPacks           StickerPackImporter
+	wallpapers             WallpaperGalleryService
+	wallpaperFiles         WallpaperDocumentService
 	storage                StorageService
 	bots                   BotService
 	emoji                  EmojiService
@@ -598,6 +684,11 @@ type Service struct {
 	rating                 AccountRatingService
 	starGifts              StarGiftCatalogService
 	giftPacks              GiftPackLibrary
+	accountDeletion        AccountDeletionService
+	accountDeletionNotify  AccountDeletionNotifier
+	channelJoiner          ChannelJoiner
+	autoSubscribeUsers     AutoSubscribeCandidates
+	autoSubscribeChannels  []int64
 	now                    func() time.Time
 }
 
@@ -628,6 +719,9 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	if deps.Stars != nil {
 		s.stars = deps.Stars
 	}
+	if deps.CryptoPay != nil {
+		s.cryptoPay = deps.CryptoPay
+	}
 	if deps.UserNotifier != nil {
 		s.userNotifier = deps.UserNotifier
 	}
@@ -643,6 +737,9 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	if deps.ChannelNotifier != nil {
 		s.channelNotifier = deps.ChannelNotifier
 	}
+	if deps.Feed != nil {
+		s.feed = deps.Feed
+	}
 	if deps.Messages != nil {
 		s.messages = deps.Messages
 	}
@@ -654,6 +751,18 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	}
 	if deps.GifCatalog != nil {
 		s.gifCatalog = deps.GifCatalog
+	}
+	if deps.GifPacks != nil {
+		s.gifPacks = deps.GifPacks
+	}
+	if deps.StickerPacks != nil {
+		s.stickerPacks = deps.StickerPacks
+	}
+	if deps.Wallpapers != nil {
+		s.wallpapers = deps.Wallpapers
+	}
+	if deps.WallpaperFiles != nil {
+		s.wallpaperFiles = deps.WallpaperFiles
 	}
 	if deps.Storage != nil {
 		s.storage = deps.Storage
@@ -690,6 +799,21 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	}
 	if deps.GiftPacks != nil {
 		s.giftPacks = deps.GiftPacks
+	}
+	if deps.AccountDeletion != nil {
+		s.accountDeletion = deps.AccountDeletion
+	}
+	if deps.AccountDeletionNotifier != nil {
+		s.accountDeletionNotify = deps.AccountDeletionNotifier
+	}
+	if deps.ChannelJoiner != nil {
+		s.channelJoiner = deps.ChannelJoiner
+	}
+	if deps.AutoSubscribeCandidates != nil {
+		s.autoSubscribeUsers = deps.AutoSubscribeCandidates
+	}
+	if deps.AutoSubscribeChannels != nil {
+		s.autoSubscribeChannels = append([]int64(nil), deps.AutoSubscribeChannels...)
 	}
 	if deps.Now != nil {
 		s.now = deps.Now
@@ -911,11 +1035,7 @@ type SetGifCatalogCategoryRequest struct {
 	Category string `json:"category"`
 }
 
-type AutoCategorizeGifCatalogRequest struct {
-	CommandMeta
-}
-
-type DeleteUncategorizedGifsRequest struct {
+type ImportGifPacksRequest struct {
 	CommandMeta
 }
 
@@ -960,6 +1080,33 @@ type GrantStarsRequest struct {
 	Amount int64 `json:"amount"`
 }
 
+// DebitStarsRequest takes Stars away from one account; the balance never
+// goes negative.
+type DebitStarsRequest struct {
+	CommandMeta
+	UserID int64 `json:"user_id"`
+	Amount int64 `json:"amount"`
+}
+
+// GrantStarsAllRequest credits Amount to every real account (no user_id:
+// the store resolves the audience in one statement).
+type GrantStarsAllRequest struct {
+	CommandMeta
+	Amount int64 `json:"amount"`
+}
+
+type DeleteAccountRequest struct {
+	CommandMeta
+	UserID int64 `json:"user_id"`
+}
+
+// AutoSubscribeBackfillRequest joins every existing real account into
+// ChannelIDs, or the configured TELESRV_AUTOSUBSCRIBE_CHANNELS when empty.
+type AutoSubscribeBackfillRequest struct {
+	CommandMeta
+	ChannelIDs []int64 `json:"channel_ids,omitempty"`
+}
+
 type UpsertPremiumPlanRequest struct {
 	CommandMeta
 	Months          int    `json:"months"`
@@ -1002,6 +1149,14 @@ type SetChannelFlagsRequest struct {
 	Fake      bool  `json:"fake"`
 }
 
+// SetChannelFeedExcludedRequest takes a channel out of the For You feed
+// (Excluded) or puts it back. The channel itself keeps working.
+type SetChannelFeedExcludedRequest struct {
+	CommandMeta
+	ChannelID int64 `json:"channel_id"`
+	Excluded  bool  `json:"excluded"`
+}
+
 type SetSupportRequest struct {
 	CommandMeta
 	UserID  int64 `json:"user_id"`
@@ -1022,6 +1177,17 @@ type SetProfileRequest struct {
 	UserID    int64  `json:"user_id"`
 	FirstName string `json:"first_name"`
 	LastName  string `json:"last_name"`
+}
+
+// SetBotInfoRequest edits a bot's display name, about and description. It is a
+// partial patch: a nil field is left unchanged, an empty about/description
+// clears it.
+type SetBotInfoRequest struct {
+	CommandMeta
+	BotUserID   int64   `json:"bot_user_id"`
+	Name        *string `json:"name,omitempty"`
+	About       *string `json:"about,omitempty"`
+	Description *string `json:"description,omitempty"`
 }
 
 type SetPhoneRequest struct {
@@ -1504,6 +1670,198 @@ func (s *Service) GrantStars(ctx context.Context, req GrantStarsRequest) (Comman
 	})
 }
 
+// DebitStars takes Amount Stars from one account (ported from gramsrv
+// dbe38ec4/8338e210). An insufficient balance fails with
+// domain.ErrStarsInsufficient; the balance never goes negative.
+func (s *Service) DebitStars(ctx context.Context, req DebitStarsRequest) (CommandResult, error) {
+	if req.UserID <= 0 {
+		return CommandResult{}, fmt.Errorf("user_id is required")
+	}
+	if req.Amount <= 0 || req.Amount > maxStarsGrant {
+		return CommandResult{}, fmt.Errorf("amount must be between 1 and %d", maxStarsGrant)
+	}
+	if s == nil || s.stars == nil || s.users == nil {
+		return CommandResult{}, fmt.Errorf("stars dependency is not configured")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionDebitStars, req.UserID, domain.Peer{}, req, func() (CommandResult, error) {
+		_, found, err := s.users.AdminUser(ctx, req.UserID)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		if !found {
+			return CommandResult{}, domain.ErrUserNotFound
+		}
+		details := map[string]any{"user_id": req.UserID, "amount": req.Amount}
+		if req.DryRun {
+			return CommandResult{Message: "dry-run completed", Details: details}, nil
+		}
+		balance, err := s.stars.Debit(ctx, req.UserID, req.Amount, domain.StarsReasonAdjust, domain.Peer{},
+			"Admin debit", strings.TrimSpace(req.CommandMeta.Reason))
+		if err != nil {
+			if errors.Is(err, domain.ErrStarsInsufficient) {
+				return CommandResult{}, fmt.Errorf("balance is lower than %d Stars", req.Amount)
+			}
+			return CommandResult{}, err
+		}
+		details["balance"] = balance.Balance
+		return CommandResult{Message: "stars debited", Details: details}, nil
+	})
+}
+
+// GrantStarsAll credits Amount to every real account in one transaction
+// (gramsrv a808e55e). Dry-run only counts the audience. Clients are not
+// pushed one by one -- they see the new balance on their next Stars read.
+func (s *Service) GrantStarsAll(ctx context.Context, req GrantStarsAllRequest) (CommandResult, error) {
+	if req.Amount <= 0 || req.Amount > maxStarsGrant {
+		return CommandResult{}, fmt.Errorf("amount must be between 1 and %d", maxStarsGrant)
+	}
+	if s == nil || s.stars == nil {
+		return CommandResult{}, fmt.Errorf("stars dependency is not configured")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionGrantStarsAll, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		details := map[string]any{"amount": req.Amount}
+		if req.DryRun {
+			count, err := s.stars.CountStarsAllUsers(ctx)
+			if err != nil {
+				return CommandResult{}, err
+			}
+			details["eligible_users"] = count
+			return CommandResult{Message: "dry-run completed", Details: details}, nil
+		}
+		count, err := s.stars.GrantStarsAll(ctx, req.Amount, "Admin grant", strings.TrimSpace(req.CommandMeta.Reason))
+		if err != nil {
+			return CommandResult{}, err
+		}
+		details["users_credited"] = count
+		return CommandResult{Message: fmt.Sprintf("stars credited to %d accounts", count), Details: details}, nil
+	})
+}
+
+// DeleteAccount tombstones one account through the same store path as a
+// moderation deletion (gramsrv a32a3138): username retired, NFT usernames
+// vaulted, photos deactivated, sessions revoked. The post-commit notifier
+// closes the live sessions and drops cached projections.
+func (s *Service) DeleteAccount(ctx context.Context, req DeleteAccountRequest) (CommandResult, error) {
+	if req.UserID <= 0 {
+		return CommandResult{}, fmt.Errorf("user_id is required")
+	}
+	if domain.IsSystemUserID(req.UserID) {
+		return CommandResult{}, fmt.Errorf("system accounts cannot be deleted")
+	}
+	if s == nil || s.users == nil || s.accountDeletion == nil || s.accountDeletionNotify == nil {
+		return CommandResult{}, fmt.Errorf("admin account deletion is not configured")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionDeleteAccount, req.UserID, domain.Peer{}, req, func() (CommandResult, error) {
+		u, found, err := s.users.AdminUser(ctx, req.UserID)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		if !found {
+			return CommandResult{}, domain.ErrUserNotFound
+		}
+		if u.Bot {
+			return CommandResult{}, fmt.Errorf("bots are deleted from the Bots page")
+		}
+		details := map[string]any{
+			"previous_deleted": u.Deleted,
+			"username":         u.Username,
+			"would_change":     !u.Deleted,
+		}
+		if req.DryRun {
+			return CommandResult{Message: "dry-run completed", Details: details}, nil
+		}
+		reason := "admin account deletion"
+		if r := strings.TrimSpace(req.Reason); r != "" {
+			reason = "admin: " + r
+		}
+		result, err := s.accountDeletion.ExecuteAccountDeletion(ctx, req.UserID, domain.AccountDeletionManual, reason, s.now().UTC())
+		if err != nil {
+			return CommandResult{}, err
+		}
+		details["revoked_authorizations"] = len(result.RevokedAuthorizations)
+		details["vaulted_collectible_usernames"] = result.VaultedCollectibleUsernames
+		if result.Changed {
+			s.accountDeletionNotify.NotifyModerationAccountDeletion(ctx, result)
+			return CommandResult{Message: "account deleted", Details: details}, nil
+		}
+		return CommandResult{Message: "account was already deleted", Details: details}, nil
+	})
+}
+
+// AutoSubscribeBackfill joins every existing real account into the
+// auto-subscribe channels, mirroring the sign-up hook for accounts created
+// before it was configured (gramsrv cmd/subscribebackfill). Joins are
+// idempotent: members are counted as already joined. It keeps running if the
+// operator closes the page, so the audit row always records the totals.
+func (s *Service) AutoSubscribeBackfill(ctx context.Context, req AutoSubscribeBackfillRequest) (CommandResult, error) {
+	if s == nil || s.channelJoiner == nil || s.autoSubscribeUsers == nil || s.channels == nil {
+		return CommandResult{}, fmt.Errorf("auto-subscribe backfill is not configured")
+	}
+	channelIDs := req.ChannelIDs
+	if len(channelIDs) == 0 {
+		channelIDs = s.autoSubscribeChannels
+	}
+	if len(channelIDs) == 0 {
+		return CommandResult{}, fmt.Errorf("no channels: set TELESRV_AUTOSUBSCRIBE_CHANNELS or pass channel_ids")
+	}
+	for _, id := range channelIDs {
+		if id <= 0 {
+			return CommandResult{}, fmt.Errorf("channel ids must be positive")
+		}
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionAutoSubscribeBackfill, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		work := context.WithoutCancel(ctx)
+		channels := make([]map[string]any, 0, len(channelIDs))
+		for _, id := range channelIDs {
+			ch, err := s.channels.GetChannelByID(work, id)
+			if err != nil {
+				return CommandResult{}, fmt.Errorf("channel %d: %w", id, err)
+			}
+			if ch.Deleted {
+				return CommandResult{}, fmt.Errorf("channel %d is deleted", id)
+			}
+			channels = append(channels, map[string]any{"id": id, "title": ch.Title, "username": ch.Username})
+		}
+		users, err := s.autoSubscribeUsers.AutoSubscribeCandidateUserIDs(work)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		details := map[string]any{"channels": channels, "accounts": len(users)}
+		if req.DryRun {
+			return CommandResult{Message: "dry-run completed", Details: details}, nil
+		}
+		now := int(s.now().Unix())
+		var joined, already, requested, failed int
+		var firstErr string
+		for _, channelID := range channelIDs {
+			for _, userID := range users {
+				_, err := s.channelJoiner.JoinChannel(work, userID, channelID, now)
+				switch {
+				case err == nil:
+					joined++
+				case errors.Is(err, domain.ErrUserAlreadyParticipant):
+					already++
+				case errors.Is(err, domain.ErrInviteRequestSent):
+					requested++
+				default:
+					failed++
+					if firstErr == "" {
+						firstErr = fmt.Sprintf("user %d channel %d: %v", userID, channelID, err)
+					}
+				}
+			}
+		}
+		details["joined"] = joined
+		details["already_member"] = already
+		details["join_requests"] = requested
+		details["failed"] = failed
+		if firstErr != "" {
+			details["first_error"] = firstErr
+		}
+		return CommandResult{Message: fmt.Sprintf("joined %d memberships (%d already members, %d failed)", joined, already, failed), Details: details}, nil
+	})
+}
+
 // UpsertPremiumPlan creates or edits one Premium month option. It never runs
 // as a dry-run preview: there is no user-facing side effect to simulate,
 // only a price/duration/visibility change to the catalog itself.
@@ -1588,7 +1946,11 @@ func (s *Service) SetVerified(ctx context.Context, req SetVerifiedRequest) (Comm
 			return CommandResult{}, err
 		}
 		details["updated_verified"] = updated.Verified
-		if err := s.notifyUserChanged(ctx, updated); err != nil {
+		// The badge is a peer flag like scam/fake: the owner's own sessions on every
+		// device and the online accounts that already see the peer (contacts and
+		// private dialogs) get the fresh User at once through the same non-PTS
+		// updateUser fan-out, instead of only the owner's sessions.
+		if err := s.notifyUserModerationFlagsChanged(ctx, updated); err != nil {
 			details["notify_error"] = err.Error()
 		}
 		return CommandResult{Message: "verified updated", Details: details}, nil
@@ -1689,10 +2051,11 @@ func (s *Service) SetUsername(ctx context.Context, req SetUsernameRequest) (Comm
 		if req.DryRun {
 			return CommandResult{Message: "dry-run completed", Details: details}, nil
 		}
-		updated, err := s.users.UpdateUsername(ctx, req.UserID, username)
+		updated, err := s.users.AdminUpdateUsername(ctx, req.UserID, username)
 		if err != nil {
 			return CommandResult{}, err
 		}
+		domain.SetSystemBotProfile(updated)
 		details["updated_username"] = updated.Username
 		if err := s.notifyUserChanged(ctx, updated); err != nil {
 			details["notify_error"] = err.Error()
@@ -1852,7 +2215,9 @@ func (s *Service) SetAccountAvatar(ctx context.Context, req SetAccountAvatarRequ
 	if req.UserID <= 0 {
 		return CommandResult{}, fmt.Errorf("user_id is required")
 	}
-	if domain.IsSystemUserID(req.UserID) {
+	// Built-in bots are editable; the official service account's avatar
+	// belongs to Server Settings -> Server identity.
+	if domain.IsSystemUserID(req.UserID) && !domain.IsSystemBotID(req.UserID) {
 		return CommandResult{}, fmt.Errorf("system user avatar cannot be changed")
 	}
 	if s == nil || s.users == nil || s.photos == nil {
@@ -1880,6 +2245,7 @@ func (s *Service) SetAccountAvatar(ctx context.Context, req SetAccountAvatarRequ
 		if _, _, err := s.photos.SetCurrentProfilePhotoKind(ctx, domain.PeerTypeUser, req.UserID, domain.ProfilePhotoKindProfile, photo.ID, int(s.now().Unix())); err != nil {
 			return CommandResult{Details: details}, err
 		}
+		domain.SetSystemBotPhoto(req.UserID, photo)
 		details["photo_id"] = strconv.FormatInt(photo.ID, 10)
 		if err := s.notifyUserChanged(ctx, u); err != nil {
 			details["notify_error"] = err.Error()
@@ -1898,7 +2264,9 @@ func (s *Service) SetAccountAvatarVideo(ctx context.Context, req SetAccountAvata
 	if req.UserID <= 0 {
 		return CommandResult{}, fmt.Errorf("user_id is required")
 	}
-	if domain.IsSystemUserID(req.UserID) {
+	// Built-in bots are editable; the official service account's avatar
+	// belongs to Server Settings -> Server identity.
+	if domain.IsSystemUserID(req.UserID) && !domain.IsSystemBotID(req.UserID) {
 		return CommandResult{}, fmt.Errorf("system user avatar cannot be changed")
 	}
 	if s == nil || s.users == nil || s.photos == nil {
@@ -1926,6 +2294,7 @@ func (s *Service) SetAccountAvatarVideo(ctx context.Context, req SetAccountAvata
 		if _, _, err := s.photos.SetCurrentProfilePhotoKind(ctx, domain.PeerTypeUser, req.UserID, domain.ProfilePhotoKindProfile, photo.ID, int(s.now().Unix())); err != nil {
 			return CommandResult{Details: details}, err
 		}
+		domain.SetSystemBotPhoto(req.UserID, photo)
 		details["photo_id"] = strconv.FormatInt(photo.ID, 10)
 		if err := s.notifyUserChanged(ctx, u); err != nil {
 			details["notify_error"] = err.Error()
@@ -2085,7 +2454,7 @@ func (s *Service) CreateBot(ctx context.Context, req CreateBotRequest) (CommandR
 		if req.DryRun {
 			return CommandResult{Message: "bot creation validated", Details: details}, nil
 		}
-		bot, token, err := s.bots.CreateBot(ctx, req.OwnerUserID, name, username)
+		bot, token, err := s.bots.AdminCreateBot(ctx, req.OwnerUserID, name, username)
 		if err != nil {
 			return CommandResult{Details: details}, err
 		}
@@ -2139,6 +2508,85 @@ func (s *Service) DeleteBot(ctx context.Context, req DeleteBotRequest) (CommandR
 			details["notify_error"] = err.Error()
 		}
 		return CommandResult{Message: "bot deleted", Details: details}, nil
+	})
+}
+
+// SetBotInfo edits a bot's display name, about and description. Built-in bots
+// are allowed: their stored identity overrides the compiled seed.
+func (s *Service) SetBotInfo(ctx context.Context, req SetBotInfoRequest) (CommandResult, error) {
+	if s == nil || s.bots == nil || s.users == nil {
+		return CommandResult{}, fmt.Errorf("admin bot dependency is not configured")
+	}
+	if req.BotUserID <= 0 {
+		return CommandResult{}, fmt.Errorf("bot_user_id is required")
+	}
+	update := domain.BotInfoUpdate{}
+	for _, field := range []struct {
+		label    string
+		value    *string
+		max      int
+		required bool
+		set      *bool
+		out      *string
+	}{
+		{"name", req.Name, domain.MaxBotNameLength, true, &update.SetName, &update.Name},
+		{"about", req.About, domain.MaxBotAboutLen, false, &update.SetAbout, &update.About},
+		{"description", req.Description, domain.MaxBotDescriptionLen, false, &update.SetDescription, &update.Description},
+	} {
+		if field.value == nil {
+			continue
+		}
+		value := strings.TrimSpace(*field.value)
+		if field.required && value == "" {
+			return CommandResult{}, fmt.Errorf("bot %s is required", field.label)
+		}
+		if utf8.RuneCountInString(value) > field.max {
+			return CommandResult{}, fmt.Errorf("bot %s must be at most %d characters", field.label, field.max)
+		}
+		*field.set, *field.out = true, value
+	}
+	if !update.SetName && !update.SetAbout && !update.SetDescription {
+		return CommandResult{}, fmt.Errorf("nothing to change: name, about or description is required")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionSetBotInfo, req.BotUserID, domain.Peer{}, req, func() (CommandResult, error) {
+		u, found, err := s.users.AdminUser(ctx, req.BotUserID)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		if !found || !u.Bot {
+			return CommandResult{}, domain.ErrBotNotFound
+		}
+		name, about, description, err := s.bots.GetBotInfo(ctx, req.BotUserID)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		details := map[string]any{"bot_user_id": req.BotUserID}
+		if update.SetName {
+			details["previous_name"], details["new_name"] = name, update.Name
+		}
+		if update.SetAbout {
+			details["previous_about"], details["new_about"] = about, update.About
+		}
+		if update.SetDescription {
+			details["previous_description"], details["new_description"] = description, update.Description
+		}
+		if req.DryRun {
+			return CommandResult{Message: "bot info update validated", Details: details}, nil
+		}
+		if _, err := s.bots.SetBotInfo(ctx, req.BotUserID, update); err != nil {
+			return CommandResult{Details: details}, err
+		}
+		updated, found, err := s.users.AdminUser(ctx, req.BotUserID)
+		if err != nil || !found {
+			// The write is committed; only the live refresh is degraded.
+			details["notify_error"] = "bot info saved, but the updated profile could not be reloaded"
+			return CommandResult{Message: "bot info updated", Details: details}, nil
+		}
+		domain.SetSystemBotProfile(updated)
+		if err := s.notifyUserChanged(ctx, updated); err != nil {
+			details["notify_error"] = err.Error()
+		}
+		return CommandResult{Message: "bot info updated", Details: details}, nil
 	})
 }
 
@@ -2637,6 +3085,41 @@ func (s *Service) SetChannelFlags(ctx context.Context, req SetChannelFlagsReques
 			details["notify_error"] = err.Error()
 		}
 		return CommandResult{Message: "channel flags updated", Details: details}, nil
+	})
+}
+
+// SetChannelFeedExcluded takes a broadcast channel out of For You or puts it
+// back; subscribers and the Added feed are not affected.
+func (s *Service) SetChannelFeedExcluded(ctx context.Context, req SetChannelFeedExcludedRequest) (CommandResult, error) {
+	if req.ChannelID <= 0 {
+		return CommandResult{}, fmt.Errorf("channel_id is required")
+	}
+	if s == nil || s.channels == nil || s.feed == nil {
+		return CommandResult{}, fmt.Errorf("admin feed dependency is not configured")
+	}
+	target := domain.Peer{Type: domain.PeerTypeChannel, ID: req.ChannelID}
+	return s.runCommand(ctx, req.CommandMeta, ActionSetChannelFeedExcluded, 0, target, req, func() (CommandResult, error) {
+		ch, err := s.channels.GetChannelByID(ctx, req.ChannelID)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		if !ch.Broadcast || ch.Megagroup || ch.Monoforum {
+			return CommandResult{}, domain.ErrChannelInvalid
+		}
+		details := map[string]any{"title": ch.Title, "username": ch.Username, "excluded": req.Excluded}
+		if req.DryRun {
+			return CommandResult{Message: "dry-run completed", Details: details}, nil
+		}
+		changed, err := s.feed.SetChannelFeedExcluded(ctx, req.ChannelID, req.Excluded)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		details["changed"] = changed
+		msg := "channel is back in For You"
+		if req.Excluded {
+			msg = "channel removed from For You"
+		}
+		return CommandResult{Message: msg, Details: details}, nil
 	})
 }
 
@@ -3296,7 +3779,7 @@ func (s *Service) CreateGifCatalogEntry(ctx context.Context, req CreateGifCatalo
 		if err != nil {
 			return CommandResult{Details: details}, err
 		}
-		if len(entries) >= domain.MaxGifCatalogEntries {
+		if len(entries) >= domain.MaxGifCatalogSize {
 			return CommandResult{Details: details}, domain.ErrGifCatalogFull
 		}
 		if req.DryRun {
@@ -3364,48 +3847,35 @@ func (s *Service) SetGifCatalogCategory(ctx context.Context, req SetGifCatalogCa
 	})
 }
 
-func (s *Service) AutoCategorizeGifCatalog(ctx context.Context, req AutoCategorizeGifCatalogRequest) (CommandResult, error) {
-	if s == nil || s.gifCatalog == nil {
-		return CommandResult{}, fmt.Errorf("gif catalog service is not configured")
+// ImportGifPacks imports the GIF packs in the server's packs folder now,
+// without waiting for a restart. A dry run reports what each pack would do.
+func (s *Service) ImportGifPacks(ctx context.Context, req ImportGifPacksRequest) (CommandResult, error) {
+	if s == nil || s.gifPacks == nil {
+		return CommandResult{}, fmt.Errorf("gif pack import is not configured")
 	}
-	return s.runCommand(ctx, req.CommandMeta, ActionAutoCategorizeGifCatalog, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		details := map[string]any{}
-		if req.DryRun {
-			return CommandResult{Message: "gif catalog auto-categorize validated", Details: details}, nil
+	return s.runCommand(ctx, req.CommandMeta, ActionImportGifPacks, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		results, err := s.gifPacks.ImportGifPacks(ctx, req.DryRun)
+		details := map[string]any{"packs": results}
+		if err != nil {
+			return CommandResult{Details: details}, err
 		}
-		count, err := s.gifCatalog.AdminAutoCategorizeGifCatalog(ctx)
-		details["categorized"] = count
-		return CommandResult{Message: "gif catalog auto-categorized", Details: details}, err
-	})
-}
-
-func (s *Service) DeleteUncategorizedGifs(ctx context.Context, req DeleteUncategorizedGifsRequest) (CommandResult, error) {
-	if s == nil || s.gifCatalog == nil {
-		return CommandResult{}, fmt.Errorf("gif catalog service is not configured")
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionDeleteUncategorizedGifs, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		details := map[string]any{}
-		if req.DryRun {
-			// A real count, not just "validated" -- this is a bulk delete, and
-			// an operator confirming it deserves to know how many entries
-			// they're about to lose before they do.
-			entries, err := s.gifCatalog.AdminListGifCatalog(ctx)
-			if err != nil {
-				return CommandResult{}, err
+		failed := 0
+		for _, r := range results {
+			if r.Error != "" {
+				failed++
 			}
-			uncategorized := 0
-			for _, e := range entries {
-				if e.Category == "" {
-					uncategorized++
-				}
-			}
-			details["would_delete"] = uncategorized
-			return CommandResult{Message: fmt.Sprintf("would delete %d uncategorized gif(s)", uncategorized), Details: details}, nil
 		}
-		deletedEntries, deletedDocuments, err := s.gifCatalog.AdminDeleteUncategorizedGifs(ctx)
-		details["deleted_entries"] = deletedEntries
-		details["deleted_documents"] = deletedDocuments
-		return CommandResult{Message: "uncategorized gifs deleted", Details: details}, err
+		verb := "imported"
+		if req.DryRun {
+			verb = "checked"
+		}
+		// A failed pack is counted once, under "failed", never also as
+		// imported/checked.
+		msg := fmt.Sprintf("%d gif pack(s) %s", len(results)-failed, verb)
+		if failed > 0 {
+			msg += fmt.Sprintf(", %d failed", failed)
+		}
+		return CommandResult{Message: msg, Details: details}, nil
 	})
 }
 
@@ -3488,6 +3958,65 @@ func (s *Service) ManualPurgeStorage(ctx context.Context, req ManualPurgeStorage
 		details["purged_photos"] = purgedPhotos
 		details["bytes_reclaimed"] = bytesReclaimed
 		return CommandResult{Message: fmt.Sprintf("purged %d document(s) and %d photo(s)", purgedDocs, purgedPhotos), Details: details}, err
+	})
+}
+
+// PurgeStorageOrphansRequest reclaims up to Limit unreferenced blob objects
+// on the active backend (0 = the files service default).
+type PurgeStorageOrphansRequest struct {
+	CommandMeta
+	Limit int `json:"limit,omitempty"`
+}
+
+func (s *Service) storageMaintenance() (StorageMaintenance, error) {
+	if s == nil || s.storage == nil {
+		return nil, fmt.Errorf("storage service is not configured")
+	}
+	m, ok := s.storage.(StorageMaintenance)
+	if !ok {
+		return nil, fmt.Errorf("storage maintenance is not available")
+	}
+	return m, nil
+}
+
+// StorageOrphans is the read-only orphan report: what the active backend
+// holds that no file_blobs row references. Nothing is written or audited.
+func (s *Service) StorageOrphans(ctx context.Context, limit int) (domain.StorageOrphanReport, error) {
+	m, err := s.storageMaintenance()
+	if err != nil {
+		return domain.StorageOrphanReport{}, err
+	}
+	return m.StorageOrphanReport(ctx, limit)
+}
+
+// PurgeStorageOrphans deletes unreferenced blob bytes, re-checking every
+// object right before its delete. A dry run runs the same checks and deletes
+// nothing, so its counts are what the real run would do now.
+func (s *Service) PurgeStorageOrphans(ctx context.Context, req PurgeStorageOrphansRequest) (CommandResult, error) {
+	m, err := s.storageMaintenance()
+	if err != nil {
+		return CommandResult{}, err
+	}
+	if req.Limit < 0 {
+		return CommandResult{}, fmt.Errorf("limit must not be negative")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionPurgeStorageOrphans, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		res, err := m.PurgeStorageOrphans(ctx, req.DryRun, req.Limit)
+		details := map[string]any{
+			"scanned":     res.Scanned,
+			"deleted":     res.Deleted,
+			"skipped":     res.Skipped,
+			"failed":      res.Failed,
+			"freed_bytes": res.FreedBytes,
+		}
+		if res.FirstError != "" {
+			details["first_error"] = res.FirstError
+		}
+		verb := "deleted"
+		if req.DryRun {
+			verb = "would delete"
+		}
+		return CommandResult{Message: fmt.Sprintf("%s %d unreferenced object(s), %d skipped, %d failed", verb, res.Deleted, res.Skipped, res.Failed), Details: details}, err
 	})
 }
 

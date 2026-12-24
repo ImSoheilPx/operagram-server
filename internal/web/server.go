@@ -48,6 +48,25 @@ type Config struct {
 	// the listener so discovery/auth/token and public links share the exact
 	// externally registered origin behind one reverse proxy.
 	TelegramLogin http.Handler
+	// MapTiles serves GET /maptiles/{z}/{x}/{y}.png (internal/maptiles). The
+	// app config advertises it under PublicBaseURL, which the reverse proxy
+	// forwards to this listener. Optional.
+	MapTiles http.Handler
+	// MiniApps serves /miniapps/... (internal/miniapps): the built-in bots'
+	// Mini App pages and their APIs. The menu buttons point at it under
+	// PublicBaseURL. It sets its own security headers (the pages must be
+	// embeddable by the web client), so it is routed before the public
+	// headers wrapper. Optional.
+	MiniApps http.Handler
+	// CryptoCheckout serves /pay/... (internal/app/cryptopay/checkout): the
+	// crypto checkout page the apps open from their Top Up / Gift Stars
+	// screens. It sets its own headers (the web client frames it), so it is
+	// routed before the public headers wrapper. Optional.
+	CryptoCheckout http.Handler
+	// Terms serves this server's own terms pages (internal/terms): /tos,
+	// /tos/stars, /tos/premium. Registered before the t.me-style username
+	// route, which would otherwise read "/tos" as a username. Optional.
+	Terms http.Handler
 }
 
 type StickerSetResolver interface {
@@ -170,7 +189,7 @@ func newHandler(cfg Config, logger *zap.Logger) (http.Handler, error) {
 	if strings.TrimSpace(cfg.DownloadURL) == "" {
 		cfg.DownloadURL = links.DefaultDownloadURL
 	}
-	if cfg.DownloadURL, err = links.ValidateBaseURL(cfg.DownloadURL); err != nil {
+	if cfg.DownloadURL, err = links.ValidateLinkURL(cfg.DownloadURL); err != nil {
 		return nil, fmt.Errorf("download URL: %w", err)
 	}
 	if logger == nil {
@@ -214,6 +233,8 @@ func newHandler(cfg Config, logger *zap.Logger) (http.Handler, error) {
 	mux.HandleFunc("GET /_public/assets/fonts/{file}", h.brandFont)
 	mux.HandleFunc("GET /_public/avatar/{username}/{photoID}", h.publicAvatar)
 	mux.HandleFunc("GET /_public/invite-avatar/{hash}/{photoID}", h.publicInviteAvatar)
+	mux.HandleFunc("GET /_public/sticker/{shortName}/{docID}", h.publicStickerFile)
+	mux.HandleFunc("GET /_public/sticker/{shortName}/{docID}/thumb", h.publicStickerThumb)
 	mux.HandleFunc("GET /addstickers/{shortName}", h.addStickers)
 	mux.HandleFunc("GET /addemoji/{shortName}", h.addEmoji)
 	mux.HandleFunc("GET /addlist/{slug}", h.addList)
@@ -235,9 +256,48 @@ func newHandler(cfg Config, logger *zap.Logger) (http.Handler, error) {
 		mux.Handle("GET /js/telegram-widget.js", cfg.TelegramLogin)
 		mux.Handle("POST /telegram-widget/resolve", cfg.TelegramLogin)
 	}
+	if cfg.MapTiles != nil {
+		mux.Handle("GET /maptiles/{z}/{x}/{file}", cfg.MapTiles)
+	}
+	if cfg.Terms != nil {
+		mux.Handle("GET /tos", cfg.Terms)
+		mux.Handle("GET /tos/{$}", cfg.Terms)
+		mux.Handle("GET /tos/{page}", cfg.Terms)
+		mux.Handle("GET /tos/{page}/{$}", cfg.Terms)
+	}
 	mux.HandleFunc("GET /{username}", h.usernameLink)
 	mux.HandleFunc("GET /{username}/{$}", h.usernameLink)
-	return publicSecurityHeaders(mux), nil
+	return prefixRoute(miniAppsRoute(publicSecurityHeaders(mux), cfg.MiniApps), "/pay/", cfg.CryptoCheckout), nil
+}
+
+// prefixRoute sends paths under prefix (which ends in "/") to h and
+// everything else to next. With no h it is just next.
+func prefixRoute(next http.Handler, prefix string, h http.Handler) http.Handler {
+	if h == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, prefix) {
+			h.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// miniAppsRoute sends /miniapps and /miniapps/... to miniApps and everything
+// else to next. With no mini apps handler it is just next.
+func miniAppsRoute(next, miniApps http.Handler) http.Handler {
+	if miniApps == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/miniapps" || strings.HasPrefix(r.URL.Path, "/miniapps/") {
+			miniApps.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 type handler struct {
@@ -655,20 +715,31 @@ func (h *handler) serveSet(w http.ResponseWriter, r *http.Request, pathKind stri
 		count = len(docs)
 	}
 	app := h.appURL(canonicalKind, set.ShortName)
-	data := pageData{
+	items, more := h.setPreviewItems(set, docs)
+	data := setPageData{
 		AppName:      h.appName,
 		Title:        fallbackTitle(set),
 		KindLabel:    kindLabel(set),
 		Subtitle:     fmt.Sprintf("@%s · %d %s", set.ShortName, count, itemNoun(set, count)),
-		Description:  "This page opens the app so you can preview and install the set. Files are still fetched by the app through MTProto.",
+		Description:  "Open in " + h.appName + " to add this set.",
 		CanonicalURL: h.publicURL(canonicalKind, set.ShortName),
+		HomeURL:      h.publicBaseURL + "/",
 		AppURL:       template.URL(app),
 		DownloadURL:  h.downloadURL,
+		Emoji:        canonicalKind == "addemoji",
+		Items:        items,
+		More:         more,
+	}
+	for _, item := range items {
+		if item.ThumbURL != "" {
+			data.OGImage = item.ThumbURL
+			break
+		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=60")
-	if err := landingTemplate.Execute(w, data); err != nil {
-		http.Error(w, "render sticker set page failed", http.StatusInternalServerError)
+	if err := stickerSetTemplate.Execute(w, data); err != nil {
+		h.logger.Error("Render sticker set page failed", zap.String("short_name", set.ShortName), zap.Error(err))
 	}
 }
 
@@ -1095,7 +1166,7 @@ func publicWebAppURL(webBaseURL, legacyURL string) string {
 
 func publicSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; font-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; font-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -1163,7 +1234,7 @@ func fallbackTitle(set domain.StickerSet) string {
 func kindLabel(set domain.StickerSet) string {
 	switch {
 	case set.Kind == domain.StickerSetKindEmoji || set.Emojis:
-		return "custom emoji set"
+		return "emoji set"
 	case set.Kind == domain.StickerSetKindMasks || set.Masks:
 		return "mask set"
 	default:
@@ -1174,9 +1245,9 @@ func kindLabel(set domain.StickerSet) string {
 func itemNoun(set domain.StickerSet, count int) string {
 	if set.Kind == domain.StickerSetKindEmoji || set.Emojis {
 		if count == 1 {
-			return "custom emoji"
+			return "emoji"
 		}
-		return "custom emoji"
+		return "emoji"
 	}
 	if count == 1 {
 		return "sticker"

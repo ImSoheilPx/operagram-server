@@ -269,41 +269,12 @@ func (r *Router) onMessagesGetEmojiStickers(ctx context.Context, hash int64) (tg
 	return r.allStickersForKind(ctx, hash, domain.StickerSetKindEmoji)
 }
 
+// onMessagesGetEmojiStickerGroups serves the category strip of the sticker
+// search: the emoji groups with a greeting group after Cheers and a premium
+// group at the end, as Telegram serves it. A group's emoticons find the
+// stickers.
 func (r *Router) onMessagesGetEmojiStickerGroups(ctx context.Context, hash int) (tg.MessagesEmojiGroupsClass, error) {
-	empty := func() tg.MessagesEmojiGroupsClass {
-		return &tg.MessagesEmojiGroups{Hash: 0, Groups: []tg.EmojiGroupClass{}}
-	}
-	if r.deps.Files == nil {
-		return empty(), nil
-	}
-	sets := r.stickerCatalogSets(ctx, domain.StickerSetKindEmoji)
-	visible := make([]domain.StickerSet, 0, len(sets))
-	for _, set := range sets {
-		if set.ID == 0 || set.Archived {
-			continue
-		}
-		visible = append(visible, set)
-	}
-	if len(visible) == 0 {
-		return empty(), nil
-	}
-	catalogHash := emojiStickerGroupsHash(visible)
-	if hash != 0 && hash == catalogHash {
-		return &tg.MessagesEmojiGroupsNotModified{}, nil
-	}
-	iconEmojiID := emojiStickerGroupIconID(visible)
-	if iconEmojiID == 0 {
-		return empty(), nil
-	}
-	return &tg.MessagesEmojiGroups{
-		Hash: catalogHash,
-		Groups: []tg.EmojiGroupClass{
-			&tg.EmojiGroupPremium{
-				Title:       "Premium",
-				IconEmojiID: iconEmojiID,
-			},
-		},
-	}, nil
+	return tdesktop.EmojiStickerGroups(hash), nil
 }
 
 func (r *Router) onMessagesGetMaskStickers(ctx context.Context, hash int64) (tg.MessagesAllStickersClass, error) {
@@ -444,11 +415,16 @@ func (r *Router) onMessagesGetFeaturedEmojiStickers(ctx context.Context, hash in
 	return r.featuredStickersForKind(ctx, hash, domain.StickerSetKindEmoji)
 }
 
+// onMessagesGetOldFeaturedStickers returns the trending sets that are no longer
+// among the current ones. messages.getFeaturedStickers already returns the whole
+// catalog, so none are old: clients append these pages after the current list
+// (tdesktop sticker panel, Android TrendingStickersLayout), and any set returned
+// here is shown twice.
 func (r *Router) onMessagesGetOldFeaturedStickers(ctx context.Context, req *tg.MessagesGetOldFeaturedStickersRequest) (tg.MessagesFeaturedStickersClass, error) {
-	if req == nil {
-		return r.onMessagesGetFeaturedStickers(ctx, 0)
-	}
-	return r.onMessagesGetFeaturedStickers(ctx, req.Hash)
+	return &tg.MessagesFeaturedStickers{
+		Sets:   []tg.StickerSetCoveredClass{},
+		Unread: []int64{},
+	}, nil
 }
 
 // featuredStickersForKind 把已 seed 的（未归档）贴纸/emoji 集作为 trending 呈现。
@@ -463,6 +439,12 @@ func (r *Router) featuredStickersForKind(ctx context.Context, hash int64, kind d
 	visible := make([]domain.StickerSet, 0, len(sets))
 	for _, s := range sets {
 		if s.ID == 0 || s.Archived {
+			continue
+		}
+		// Trending only promotes the server's own sets: packs users or bots made
+		// (stickers.createStickerSet / Bot API) stay installable by link and
+		// searchable, but never get advertised to everyone.
+		if !featuredServerSet(s) || s.FeaturedHidden {
 			continue
 		}
 		visible = append(visible, s)
@@ -491,6 +473,12 @@ func (r *Router) featuredStickersForKind(ctx context.Context, hash int64, kind d
 		Sets:   covered,
 		Unread: []int64{},
 	}, nil
+}
+
+// featuredServerSet reports whether a set belongs to the server itself (seeded
+// from the server's catalog), not to a user or a bot.
+func featuredServerSet(s domain.StickerSet) bool {
+	return s.CreatorUserID == 0 && s.CreatorBotID == 0
 }
 
 // resolveFeaturedCovers 批量解析所有 featured 集的前若干封面文档（一次查询）。
@@ -597,31 +585,6 @@ func featuredStickerSetsHash(sets []domain.StickerSet) int64 {
 		values = append(values, set.ID)
 	}
 	return int64(tdesktopCountHash(values))
-}
-
-func emojiStickerGroupsHash(sets []domain.StickerSet) int {
-	values := make([]int64, 0, len(sets)*2)
-	for _, set := range sets {
-		if set.ID == 0 || set.Archived {
-			continue
-		}
-		values = append(values, set.ID, int64(set.Hash))
-	}
-	return int(tdesktopCountHash(values) & 0x7fffffff)
-}
-
-func emojiStickerGroupIconID(sets []domain.StickerSet) int64 {
-	for _, set := range sets {
-		if set.ThumbDocumentID != 0 {
-			return set.ThumbDocumentID
-		}
-		for _, id := range set.DocumentIDs {
-			if id != 0 {
-				return id
-			}
-		}
-	}
-	return 0
 }
 
 func boolHashValue(v bool) int64 {

@@ -15,24 +15,45 @@ import {
   Magnifier,
   MapPin,
   PaperPlane,
+  Person,
   PersonGear,
   Pulse,
   Server,
   ShieldCheck,
   Smartphone,
-  Star
+  Star,
+  TriangleExclamation
 } from "@gravity-ui/icons";
 import { ChevronDown, CircleCheck, CircleOff, CircleX, Download, ImageOff, ImagePlus, Loader2, RefreshCw, Trash2, Upload, X } from "../components/icons";
+import { SignInMethodForm, changeImpact, presetLabel } from "../components/SignInMethod";
+import { envValues, formFromEnv, isSignInGroup, presetChanges, presetFor } from "../lib/signInPresets";
+import {
+  ArrowDownToLine,
+  Bucket,
+  CreditCard,
+  Display,
+  GearPlay,
+  Layers,
+  LogoGithub,
+  LogoWebhook,
+  Microphone,
+  Picture,
+  PlugConnection,
+  Sparkles,
+} from "@gravity-ui/icons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ComponentType, SVGProps } from "react";
 import { createPortal } from "react-dom";
 import { api, errorMessage } from "../api";
 import { ActionButton } from "../components/ActionButton";
 import { Meter, Sparkline } from "../components/charts";
 import { StorageSettings, isStorageGroup } from "../components/StorageSettings";
 import { useServerUpdate } from "../components/pageHeader";
-import { Alert, LoadingSurface, PageFrame, SectionHead } from "../components/ui";
+import { Alert, LoadingSurface, Metric, PageFrame, SectionHead } from "../components/ui";
+import { issueForKey, useConfigIssues } from "../components/ConfigIssues";
 import { formatBytes } from "../lib/format";
-import type { DashboardResponse, EnvGroup, ServerIdentity, ServerStatus } from "../types";
+import type { DashboardResponse, EnvGroup, ServerIdentity, ServerStatus, ServiceStatus, SignInOverview } from "../types";
+import { withBase } from "../lib/base";
 
 // Server Settings: identity, login messages, every .env group and the live
 // status/restart/update controls. See cmd/telesrv-admin/serversettings.go for
@@ -42,23 +63,29 @@ import type { DashboardResponse, EnvGroup, ServerIdentity, ServerStatus } from "
 // on the right. Each .env group is its own section with its own Save, which
 // sends only the fields that changed -- the old single list of every key with
 // one Save at the bottom made a one-field change a scroll-and-hunt.
-type SettingsSection = "status" | "identity" | "messages" | `env:${string}`;
+type SettingsSection = "status" | "identity" | "signin" | "messages" | `env:${string}`;
 
-export function ServerSettingsPage() {
+export function ServerSettingsPage({ focusKey = "" }: { focusKey?: string }) {
   // Status first: it is what the overview's "Update now" links to.
   const [section, setSection] = useState<SettingsSection>("status");
   const [groups, setGroups] = useState<EnvGroup[]>([]);
   const [envError, setEnvError] = useState("");
-  const [search, setSearch] = useState("");
+  // "Fix" on the invalid-setting banner opens this page with ?key=: the
+  // search then shows exactly that field, marked with its problem.
+  const [search, setSearch] = useState(focusKey);
+  useEffect(() => { if (focusKey) setSearch(focusKey); }, [focusKey]);
+  const { refresh: refreshIssues } = useConfigIssues();
 
   const loadEnv = useCallback(async () => {
     setEnvError("");
+    // A save may have fixed (or caused) an invalid setting.
+    refreshIssues();
     try {
       setGroups(await api.serverEnv());
     } catch (err) {
       setEnvError(errorMessage(err));
     }
-  }, []);
+  }, [refreshIssues]);
 
   useEffect(() => { void loadEnv(); }, [loadEnv]);
 
@@ -78,6 +105,9 @@ export function ServerSettingsPage() {
   }, [groups, needle]);
 
   const activeGroup = section.startsWith("env:") ? groups.find((g) => `env:${g.title}` === section) : undefined;
+  // The phone, email and SMTP groups live under Sign-in method (its Advanced
+  // part), not as sections of their own; a search still finds their keys.
+  const navGroups = groups.filter((g) => !isSignInGroup(g));
 
   return (
     <PageFrame title={"Settings"}>
@@ -89,9 +119,10 @@ export function ServerSettingsPage() {
           </label>
           <SettingsNavItem icon={<Pulse />} label={"Status"} active={!needle && section === "status"} onClick={() => { setSearch(""); setSection("status"); }} />
           <SettingsNavItem icon={<Server />} label={"Identity"} active={!needle && section === "identity"} onClick={() => { setSearch(""); setSection("identity"); }} />
+          <SettingsNavItem icon={<Person />} label={"Sign-in method"} active={!needle && section === "signin"} onClick={() => { setSearch(""); setSection("signin"); }} />
           <SettingsNavItem icon={<Envelope />} label={"Login messages"} active={!needle && section === "messages"} onClick={() => { setSearch(""); setSection("messages"); }} />
-          {groups.length > 0 && <div className="settings-nav-label">{"Configuration"}</div>}
-          {groups.map((group) => (
+          {navGroups.length > 0 && <div className="settings-nav-label">{"Configuration"}</div>}
+          {navGroups.map((group) => (
             <SettingsNavItem
               key={group.title}
               icon={envGroupIcon(group.title)}
@@ -115,6 +146,8 @@ export function ServerSettingsPage() {
             <ServicesTab />
           ) : section === "identity" ? (
             <IdentitySection />
+          ) : section === "signin" ? (
+            groups.length > 0 ? <SignInMethodSection groups={groups} onSaved={loadEnv} /> : !envError && <LoadingSurface label={"Loading settings..."} />
           ) : section === "messages" ? (
             <LoginNotificationsSection />
           ) : activeGroup && isStorageGroup(activeGroup) ? (
@@ -186,6 +219,28 @@ function EnvGroupPanel({ group, onSaved, showTitle }: { group: EnvGroup; onSaved
   }, [values, initial, group]);
   const changedCount = Object.keys(changed).length;
 
+  // The save-time check, run as the operator types: a value the server would
+  // refuse is pointed out at its field and Save stays off until it is fixed.
+  const { issues } = useConfigIssues();
+  const [check, setCheck] = useState<{ key?: string; error?: string } | null>(null);
+  const changedJSON = JSON.stringify(changed);
+  useEffect(() => {
+    if (changedCount === 0) {
+      setCheck(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      api.validateServerEnv(changed)
+        .then((result) => { if (!cancelled) setCheck(result.ok ? null : { key: result.key, error: result.error }); })
+        .catch(() => { if (!cancelled) setCheck(null); });
+    }, 400);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+    // changedJSON stands for changed: a new object every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [changedJSON, changedCount]);
+  const checkOnField = check?.key ? group.fields.some((f) => f.key === check.key) : false;
+
   return (
     <section className="section-block settings-panel">
       {showTitle && <SectionHead title={group.title} text={group.description || undefined} />}
@@ -195,11 +250,17 @@ function EnvGroupPanel({ group, onSaved, showTitle }: { group: EnvGroup; onSaved
           const effective = value || field.default_value;
           const toggle = isBoolValue(effective) && (isBoolValue(field.default_value) || isBoolValue(value));
           const dirty = field.key in changed;
+          // What is wrong with this field: the live check of the edit, else
+          // (while untouched) what the server reported about the saved value.
+          const problem = check?.key === field.key
+            ? check.error
+            : !dirty ? issueForKey(issues, field.key)?.problem : undefined;
           return (
-            <div key={field.key} className={`settings-field ${dirty ? "dirty" : ""}`.trim()}>
+            <div key={field.key} className={`settings-field ${dirty ? "dirty" : ""} ${problem ? "invalid" : ""}`.trim()}>
               <div className="settings-field-text">
                 <span className="settings-field-key mono">{field.key}</span>
                 {field.description && <span className="settings-field-desc">{field.description}</span>}
+                {problem && <span className="settings-field-error" role="alert">{problem}</span>}
               </div>
               <div className="settings-field-control">
                 {toggle ? (
@@ -242,6 +303,7 @@ function EnvGroupPanel({ group, onSaved, showTitle }: { group: EnvGroup; onSaved
           );
         })}
       </div>
+      {check?.error && !checkOnField && <Alert>{check.error}</Alert>}
       <div className="settings-save-row">
         <span className="settings-save-note">
           {changedCount > 0
@@ -256,11 +318,126 @@ function EnvGroupPanel({ group, onSaved, showTitle }: { group: EnvGroup; onSaved
           label={changedCount > 0 ? `Save ${changedCount} change${changedCount === 1 ? "" : "s"}` : "Save"}
           path="/api/actions/update-server-env"
           payload={() => ({ values: changed })}
-          disabled={changedCount === 0}
+          disabled={changedCount === 0 || Boolean(check?.error)}
           onDone={onSaved}
         />
       </div>
     </section>
+  );
+}
+
+// --- Sign-in method ---------------------------------------------------
+
+// SignInMethodSection: how people sign up and sign in, as a choice of presets
+// (lib/signInPresets.ts) over the phone, email and SMTP .env keys. Saving
+// writes only the keys the preset changes, through the same update-server-env
+// action as every other section; the raw groups stay under Advanced.
+function SignInMethodSection({ groups, onSaved }: { groups: EnvGroup[]; onSaved: () => void }) {
+  const values = useMemo(() => envValues(groups), [groups]);
+  const initial = useMemo(() => formFromEnv(values), [values]);
+  const [form, setForm] = useState(initial);
+  useEffect(() => setForm(initial), [initial]);
+  const [overview, setOverview] = useState<SignInOverview | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [savedPending, setSavedPending] = useState(false);
+  const restartWatcher = useAdminRestartWatcher();
+
+  const loadOverview = useCallback(() => {
+    api.signInOverview().then(setOverview).catch(() => undefined);
+  }, []);
+  useEffect(() => { loadOverview(); }, [loadOverview]);
+
+  const current = initial.method;
+  const changes = presetChanges(values, form);
+  const changedCount = Object.keys(changes).length;
+  const problems = changedCount > 0 ? presetFor(form.method).problems(form) : [];
+  const impact = changeImpact(current, form, overview?.accounts);
+  useEffect(() => setAcknowledged(false), [form.method]);
+  const counts = overview?.accounts;
+  const advancedGroups = groups.filter(isSignInGroup);
+  // Secrets never appear in the dialog's request preview.
+  const redact = Object.keys(changes).filter((k) => /PASSWORD|SECRET/.test(k));
+
+  return (
+    <div className="signin-settings">
+      <section className="section-block settings-panel">
+        <SectionHead title={"Sign-in method"} text={"How people create an account and sign in on this server. The apps follow this setting."} />
+        <div className="metric-row signin-metrics">
+          <Metric label={"In use"} value={presetLabel(current)} tone="good" />
+          <Metric label={"Accounts"} value={counts ? counts.accounts.toLocaleString() : "…"} loading={!overview} />
+          <Metric label={"Email accounts"} value={counts ? counts.email_signup.toLocaleString() : "…"} loading={!overview} />
+          <Metric label={"Phone accounts"} value={counts ? (counts.phone_with_email + counts.phone_only).toLocaleString() : "…"} loading={!overview} />
+        </div>
+        <SignInMethodForm form={form} onChange={setForm} current={current} />
+
+        {impact.lines.length > 0 && (
+          <div className="signin-impact">
+            <div className="signin-impact-head">
+              <TriangleExclamation />
+              <strong>{`Switching to ${presetLabel(form.method).toLowerCase()} sign-in affects existing accounts`}</strong>
+            </div>
+            <ul>
+              {impact.lines.map((line) => <li key={line}>{line}</li>)}
+            </ul>
+            {impact.ack && (
+              <label className="checkline">
+                <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.target.checked)} />
+                {" I understand which accounts will no longer be able to sign in on a new device"}
+              </label>
+            )}
+          </div>
+        )}
+        {problems.length > 0 && (
+          <ul className="signin-problems">
+            {problems.map((p) => <li key={p}>{p}</li>)}
+          </ul>
+        )}
+
+        <div className="settings-save-row">
+          <span className="settings-save-note">
+            {changedCount > 0
+              ? `${changedCount} setting${changedCount === 1 ? "" : "s"} to change · applies on the next restart`
+              : savedPending
+                ? "Saved. Restart the server to apply it."
+                : "Saved to .env; changes apply on the next restart."}
+          </span>
+          {changedCount > 0 && <button className="btn" type="button" onClick={() => setForm(initial)}>{"Discard"}</button>}
+          {changedCount === 0 && savedPending ? (
+            <ActionButton
+              tone="primary"
+              label={"Restart now"}
+              icon={<RefreshCw size={15} />}
+              path="/api/actions/restart-server"
+              payload={() => ({})}
+              onDone={() => void restartWatcher.watch()}
+            />
+          ) : (
+            <ActionButton
+              tone="warn"
+              label={changedCount > 0 ? `Save sign-in method` : "Save"}
+              path="/api/actions/update-server-env"
+              payload={() => ({ values: changes })}
+              previewRedact={redact}
+              disabled={changedCount === 0 || problems.length > 0 || (impact.ack && !acknowledged)}
+              onDone={() => { setSavedPending(true); onSaved(); loadOverview(); }}
+            />
+          )}
+        </div>
+      </section>
+
+      <details className="signin-advanced">
+        <summary>
+          <span className="signin-advanced-title">{"Advanced"}</span>
+          <span className="signin-advanced-hint">{"Every phone, email and SMTP setting, one by one"}</span>
+          <ChevronDown size={16} className="signin-advanced-chevron" />
+        </summary>
+        <div className="signin-advanced-body">
+          {advancedGroups.map((group) => <EnvGroupPanel key={group.title} group={group} onSaved={onSaved} showTitle />)}
+        </div>
+      </details>
+      {restartWatcher.waiting && <RestartOverlay timedOut={false} onDismiss={restartWatcher.dismiss} logLines={restartWatcher.logLines} />}
+      {restartWatcher.timedOut && <RestartOverlay timedOut={true} onDismiss={restartWatcher.dismiss} logLines={restartWatcher.logLines} />}
+    </div>
   );
 }
 
@@ -399,7 +576,14 @@ function LoginNotificationsSection() {
           <p style={{ color: "var(--muted)", marginTop: 0 }}>
             {"Sent from the official system account on every completed sign-in. Use "}
             <code>{"{{server_name}}"}</code>
-            {" to insert the server's configured name."}
+            {" to insert the server's configured name. Per-login placeholders: "}
+            <code>{"{{name}}"}</code>{", "}
+            <code>{"{{device}}"}</code>{", "}
+            <code>{"{{os}}"}</code>{", "}
+            <code>{"{{app}}"}</code>{", "}
+            <code>{"{{ip}}"}</code>{", "}
+            <code>{"{{location}}"}</code>{" (country when GeoIP is on, else the IP), "}
+            <code>{"{{time}}"}</code>{" (UTC)."}
           </p>
           <label className="form-field">
             <span>
@@ -653,6 +837,7 @@ const STARTUP_LOG_STEPS: { match: RegExp; label: string }[] = [
   { match: /media seed phase complete phase=sticker_sets/, label: "Seeded sticker sets" },
   { match: /media seed phase complete phase=effects/, label: "Seeded message effects" },
   { match: /media seed phase complete phase=emoji_group_icons/, label: "Seeded emoji group icons" },
+  { match: /system pack (installed|import complete)/, label: "Installed the built-in stickers and emoji" },
   { match: /telesrv service ready/, label: "Server is up and serving" }
 ];
 
@@ -705,7 +890,7 @@ export function useAdminRestartWatcher() {
           // LoginPage's onLogin uses for the same reason. replaceState
           // (not pushState) so this doesn't add a "the tab that was open
           // before the restart" entry to browser history either.
-          window.history.replaceState(null, "", "/");
+          window.history.replaceState(null, "", withBase("/"));
           window.location.reload();
           return;
         }
@@ -755,6 +940,17 @@ export function useAdminRestartWatcher() {
 // the .env editor's groups use.
 export function RestartOverlay({ timedOut, onDismiss, logLines }: { timedOut: boolean; onDismiss: () => void; logLines?: string[] }) {
   const [logExpanded, setLogExpanded] = useState(false);
+  // A ticking clock: the last log line can stay the same for a while (a
+  // slow first start), and a frozen screen reads as hung even though the
+  // watcher keeps polling and moves on by itself once the server is up.
+  const [startedAt] = useState(() => Date.now());
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const elapsedSeconds = Math.max(0, Math.floor((now - startedAt) / 1000));
+  const elapsed = `${Math.floor(elapsedSeconds / 60)}:${String(elapsedSeconds % 60).padStart(2, "0")}`;
   const hasLog = !!logLines && logLines.length > 0;
   // Before the new process has written its first log line at all -- the
   // built-in PostgreSQL may still be starting (downloaded on its very first
@@ -796,7 +992,7 @@ export function RestartOverlay({ timedOut, onDismiss, logLines }: { timedOut: bo
                 className="btn primary"
                 type="button"
                 onClick={() => {
-                  window.history.replaceState(null, "", "/");
+                  window.history.replaceState(null, "", withBase("/"));
                   window.location.reload();
                 }}
               >
@@ -812,6 +1008,7 @@ export function RestartOverlay({ timedOut, onDismiss, logLines }: { timedOut: bo
             <h2 className="restart-overlay-heading">{"Restarting"}</h2>
             <div className="loader-bar restart-overlay-progress" />
             {currentStatus && <p className="restart-overlay-status">{currentStatus}</p>}
+            <p className="restart-overlay-status">{`Waiting for the server · ${elapsed} -- this page continues by itself once it is up`}</p>
             {logToggle}
             {log}
           </div>
@@ -878,6 +1075,9 @@ const LIVE_POLL_MS = 4000;
 // reflects reality without an operator having to click twice.
 function UpdateButton({ onUpdateStarted }: { onUpdateStarted: () => void }) {
   const [behind, setBehind] = useState<number | null>(null);
+  // An install made from a release archive has no commits to pull; it
+  // updates to the newest published release instead.
+  const [release, setRelease] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -889,9 +1089,14 @@ function UpdateButton({ onUpdateStarted }: { onUpdateStarted: () => void }) {
     try {
       const result = await api.checkServerUpdates();
       setBehind(result.commits_behind);
-      setMessage(result.commits_behind > 0
-        ? `${result.commits_behind} new commit${result.commits_behind === 1 ? "" : "s"} pulled from GitHub.`
-        : "Already up to date.");
+      setRelease(result.release_available && result.release_latest ? result.release_latest : null);
+      if (result.release_available && result.release_latest) {
+        setMessage(`Release ${result.release_latest} is available.`);
+      } else {
+        setMessage(result.commits_behind > 0
+          ? `${result.commits_behind} new commit${result.commits_behind === 1 ? "" : "s"} pulled from GitHub.`
+          : "Already up to date.");
+      }
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -902,7 +1107,7 @@ function UpdateButton({ onUpdateStarted }: { onUpdateStarted: () => void }) {
   useEffect(() => { void check(); }, [check]);
 
   const commits = behind ?? 0;
-  const hasUpdates = commits > 0;
+  const hasUpdates = commits > 0 || release !== null;
 
   if (hasUpdates) {
     return (
@@ -910,7 +1115,7 @@ function UpdateButton({ onUpdateStarted }: { onUpdateStarted: () => void }) {
         compact
         tone="danger"
         icon={<Download size={15} />}
-        label={`Update (${commits})`}
+        label={release ? `Update to ${release}` : `Update (${commits})`}
         path="/api/actions/update-server"
         payload={() => ({})}
         onDone={onUpdateStarted}
@@ -960,7 +1165,18 @@ function ServicesTab() {
   }, [load]);
 
   const loading = status === null && !statusError;
-  const allUp = Boolean(status?.ServerAlive && status?.AdminAlive);
+  const services = status?.services ?? [];
+  const ownServices = services.filter((service) => !service.remote);
+  const externalServices = services.filter((service) => service.remote);
+  const downServices = services.filter((service) => !service.up).length;
+  const allUp = Boolean(status?.ServerAlive && status?.AdminAlive) && downServices === 0;
+  const headline = !status?.ServerAlive
+    ? "The server is stopped"
+    : !status?.AdminAlive
+      ? "The admin panel is not running"
+      : downServices > 0
+        ? `${downServices} ${downServices === 1 ? "service needs" : "services need"} attention`
+        : "Everything is running";
   const snap = host?.host;
   const history = host?.host_history ?? [];
   const memPct = snap?.Ready && snap.MemTotalBytes > 0 ? (snap.MemUsedBytes / snap.MemTotalBytes) * 100 : 0;
@@ -977,7 +1193,7 @@ function ServicesTab() {
           <section className={`status-hero ${allUp ? "up" : "down"}`}>
             <span className="status-hero-dot" aria-hidden="true" />
             <div className="status-hero-text">
-              <strong>{allUp ? "Everything is running" : status?.ServerAlive ? "The admin panel is not running" : "The server is stopped"}</strong>
+              <strong>{headline}</strong>
               {releaseUpdate && <span>{`${releaseUpdate} is available`}</span>}
             </div>
             <div className="status-hero-actions">
@@ -995,11 +1211,25 @@ function ServicesTab() {
 
           {status && (
             <section className="section-block settings-panel">
-              <SectionHead title={"Processes"} />
-              <div className="process-list">
-                <ProcessRow name={"Server"} detail={"MTProto, web client, public pages"} alive={status.ServerAlive} pid={status.ServerPID} />
-                <ProcessRow name={"Admin panel"} detail={"This console"} alive={status.AdminAlive} pid={status.AdminPID} />
-                <ProcessRow name={"Supervisor"} detail={"operagram-ctl, restarts the others"} alive={status.CtlAlive} pid={status.CtlPID} />
+              <SectionHead title={"Processes and services"} />
+              <div className="service-grid">
+                <ServiceTile icon={Server} name={"Server"} detail={"MTProto, web client, public pages"} state={status.ServerAlive ? "running" : "stopped"} pid={status.ServerPID} />
+                <ServiceTile icon={Display} name={"Admin panel"} detail={"This console"} state={status.AdminAlive ? "running" : "stopped"} pid={status.AdminPID} />
+                <ServiceTile icon={GearPlay} name={"Supervisor"} detail={"operagram-ctl, restarts the others"} state={status.CtlAlive ? "running" : "stopped"} pid={status.CtlPID} />
+                {ownServices.map((service) => (
+                  <ServiceTile key={service.id} icon={serviceIcon(service.id)} name={service.name} detail={service.detail} state={service.state} pid={service.pid} note={service.note} />
+                ))}
+              </div>
+            </section>
+          )}
+
+          {externalServices.length > 0 && (
+            <section className="section-block settings-panel">
+              <SectionHead title={"External services"} />
+              <div className="service-grid">
+                {externalServices.map((service) => (
+                  <ServiceTile key={service.id} icon={serviceIcon(service.id)} name={service.name} detail={service.detail} state={service.state} pid={service.pid} note={service.note} />
+                ))}
               </div>
             </section>
           )}
@@ -1038,16 +1268,61 @@ function ServicesTab() {
   );
 }
 
-function ProcessRow({ name, detail, alive, pid }: { name: string; detail: string; alive: boolean; pid: number }) {
+type TileState = ServiceStatus["state"] | "stopped";
+
+const TILE_STATE_LABELS: Record<TileState, string> = {
+  running: "Running",
+  reachable: "Reachable",
+  down: "Down",
+  not_ready: "Not ready",
+  stopped: "Stopped",
+};
+
+type TileIcon = ComponentType<SVGProps<SVGSVGElement>>;
+
+// serviceIcon picks a glyph by the row id services.go gives each service.
+function serviceIcon(id: string): TileIcon {
+  if (id.startsWith("ai:")) return Sparkles;
+  const icons: Record<string, TileIcon> = {
+    database: Database,
+    transcription: Microphone,
+    "speech-models": Smartphone,
+    "speech-models-source": ArrowDownToLine,
+    mail: Envelope,
+    "otp-webhook": LogoWebhook,
+    "object-storage": Bucket,
+    "bot-api": FaceRobot,
+    "crypto-payments": CreditCard,
+    "map-tiles": Layers,
+    mapbox: Picture,
+    places: MapPin,
+    geoip: Globe,
+    "update-service": ArrowsRotateRight,
+    "release-check": LogoGithub,
+  };
+  return icons[id] ?? PlugConnection;
+}
+
+// ServiceTile is one square of the status grid: what it is, whether it
+// works, and its pid where this machine runs it (the three processes and
+// the built-in database -- services reached by URL have none).
+function ServiceTile({ icon: Icon, name, detail, state, pid, note }: { icon: TileIcon; name: string; detail: string; state: TileState; pid?: number; note?: string }) {
+  const up = state === "running" || state === "reachable";
   return (
-    <div className={`process-row ${alive ? "up" : "down"}`}>
-      <span className="process-dot" aria-hidden="true" />
-      <div className="process-text">
+    <article className={`service-tile ${up ? "up" : "down"}`}>
+      <header className="service-tile-head">
+        <span className="service-tile-icon" aria-hidden="true">
+          <Icon width={20} height={20} />
+        </span>
+        <span className={`badge ${up ? "good" : "danger"}`}>{TILE_STATE_LABELS[state] ?? (up ? "Running" : "Down")}</span>
+      </header>
+      <div className="service-tile-text">
         <strong>{name}</strong>
-        <span>{detail}</span>
+        <span title={detail}>{detail}</span>
       </div>
-      <span className="process-pid mono">{alive && pid ? `pid ${pid}` : ""}</span>
-      <span className={`badge ${alive ? "good" : "danger"}`}>{alive ? "Running" : "Stopped"}</span>
-    </div>
+      {(up ? Boolean(pid) : Boolean(note)) && (
+        <footer className={`service-tile-foot${up ? " mono" : " problem"}`}>{up ? `pid ${pid}` : note}</footer>
+      )}
+    </article>
   );
 }

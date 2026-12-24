@@ -122,8 +122,9 @@ type RouterHooks interface {
 // TextDraftPusher 推送 @ChatBot AI 流式回复的 transient 文本草稿，由 rpc 层转换为
 // UpdateUserTyping/sendMessageTextDraftAction。它独立于普通 bot hooks，避免 BotFather
 // 和 @Stickers 的测试/依赖被 AI 对话能力污染。
+// entities 是草稿已渲染的 Markdown 格式（UTF-16 偏移）。
 type TextDraftPusher interface {
-	PushBotTextDraft(ctx context.Context, botUserID, userID, randomID int64, text string)
+	PushBotTextDraft(ctx context.Context, botUserID, userID, randomID int64, text string, entities []domain.MessageEntity)
 }
 
 // replyLockStripes 是回复串行化条带数：同一用户的 BotFather 回复落同一条带、
@@ -132,21 +133,37 @@ const replyLockStripes = 256
 
 // Service 提供 bot 账号业务。
 type Service struct {
-	users                     store.UserStore
-	bots                      store.BotStore
-	messages                  store.MessageStore
-	blocker                   blockChecker
-	channels                  publicChannelUsernameResolver
-	stickers                  stickerSetCreator
-	installer                 userStickerSetInstaller
-	aiChat                    aiChatGenerator
-	verification              verificationApplications
-	customVerification        customVerifications
-	verifierTargets           verifierBotTargets
-	gifCatalog                gifCatalogSource
-	premium                   premiumSource
-	stars                     starsClaimSource
-	starsMonthlyClaim         int64
+	starRefDisabled    bool // wave4-misc: TELESRV_STARREF_ENABLED=false
+	users              store.UserStore
+	bots               store.BotStore
+	messages           store.MessageStore
+	blocker            blockChecker
+	channels           publicChannelUsernameResolver
+	stickers           stickerSetCreator
+	installer          userStickerSetInstaller
+	aiChat             aiChatGenerator
+	verification       verificationApplications
+	customVerification customVerifications
+	verifierTargets    verifierBotTargets
+	gifCatalog         gifCatalogSource
+	premium            premiumSource
+	stars              starsClaimSource
+	// venues backs the @geo venue search bot (venuebot.go); nil answers every
+	// query with no places. venueLimiter/venueRatePerMin bound lookups per user.
+	venues          venueSearcher
+	venueLimiter    store.RateLimiter
+	venueRatePerMin int
+	// cryptoPay is @premiumbot's "Buy Stars" with crypto (premiumbot_crypto.go);
+	// nil or disabled hides it.
+	cryptoPay cryptoPaySource
+	// cryptoNPCheckouts: @premiumbot's open NOWPayments checkouts per user
+	// and package, so tapping a package again reuses its invoice.
+	cryptoNPMu        sync.Mutex
+	cryptoNPCheckouts map[premiumNPKey]premiumNPCheckout
+	starsMonthlyClaim int64
+	// starsPaidOnly: Premium and collectible usernames take purchased Stars
+	// only (the payment stores enforce it; the bot explains it).
+	starsPaidOnly             bool
 	starsMonthlyClaimCooldown time.Duration
 	telegramLogin             *telegramloginapp.Service
 	hooks                     RouterHooks
@@ -156,12 +173,37 @@ type Service struct {
 	log                       *zap.Logger
 	now                       func() time.Time
 	chatBotStreamThrottle     time.Duration
-	publicBaseURL             string
+	// chatBotKnowledge is the operator's extra @ChatBot knowledge
+	// (TELESRV_CHATBOT_KNOWLEDGE_FILE); chatBotKnowledgeReplace drops the
+	// built-in OperaGram knowledge in its favour. See WithChatBotKnowledge.
+	chatBotKnowledge        string
+	chatBotKnowledgeReplace bool
+	publicBaseURL           string
+	// premiumMiniAppURL is the @premiumbot mini app ("Open app" button); empty
+	// hides the button. See WithPremiumMiniAppURL.
+	premiumMiniAppURL string
+	// starsTermsURL / premiumTermsURL are this server's own terms pages
+	// (internal/terms), linked from the @premiumbot buy and about pages;
+	// empty links none. See WithTermsURLs.
+	starsTermsURL   string
+	premiumTermsURL string
+	// @premiumbot's collectible username shop (premiumbot_usernames.go): the
+	// registry it mints into, the price list and the on/off switch.
+	usernameRegistry     collectibleUsernameRegistry
+	usernamePrices       domain.CollectibleUsernamePrices
+	usernameSalesEnabled bool
+	usernameSaleLocks    [usernameSaleLockStripes]sync.Mutex
+	// botAPIURL is the public Bot API base URL shown with every token.
+	botAPIURL string
 	// hideThirdPartyVerification mirrors config.HideThirdPartyVerification: while
 	// true, HandlesBot refuses VerifierBotUserID so @marksbot never answers a
 	// message. The feature is not fully finished and defaults to hidden; see the
 	// config field's doc comment.
 	hideThirdPartyVerification bool
+	// reserved mirrors config.ReservedUsernames: self-service bot creation
+	// (BotFather /newbot, bots.createBot) and bots.checkUsername treat these
+	// names as taken. AdminCreateBot does not consult it.
+	reserved domain.ReservedUsernameSet
 	// dialogLimiter bounds how often one applicant can drive a service-bot dialog.
 	// The verification service already rate-limits application creation; this is the
 	// separate bound on dialog traffic itself, so a script cannot spin the state
@@ -262,6 +304,13 @@ func WithGifCatalogSource(c gifCatalogSource) Option {
 // cooldown; amount<=0 leaves the command reporting itself unavailable (see
 // starsClaimSource/SetStarsSource -- the source dependency is wired
 // separately, post-construction).
+// WithStarsPaidOnly tells @PremiumBot that Premium and collectible usernames
+// are payable only with purchased Stars, so it shows that budget and explains
+// a refusal.
+func WithStarsPaidOnly(on bool) Option {
+	return func(s *Service) { s.starsPaidOnly = on }
+}
+
 func WithStarsMonthlyClaim(amount int64, cooldown time.Duration) Option {
 	return func(s *Service) {
 		s.starsMonthlyClaim = amount
@@ -330,6 +379,14 @@ func WithCustomVerification(v customVerifications) Option {
 // WithHideThirdPartyVerification mirrors config.HideThirdPartyVerification:
 // while true, HandlesBot refuses VerifierBotUserID, so @marksbot never
 // receives or answers a message.
+// WithReservedUsernames mirrors config.ReservedUsernames: self-service bot
+// creation refuses these names as occupied (see Service.reserved).
+func WithReservedUsernames(names []string) Option {
+	return func(s *Service) {
+		s.reserved = domain.NewReservedUsernameSet(names)
+	}
+}
+
 func WithHideThirdPartyVerification(hidden bool) Option {
 	return func(s *Service) {
 		s.hideThirdPartyVerification = hidden
@@ -380,6 +437,22 @@ func WithAIChatStreamThrottle(d time.Duration) Option {
 			s.chatBotStreamThrottle = d
 		}
 	}
+}
+
+// WithChatBotKnowledge adds the operator's knowledge (already loaded with
+// LoadChatBotKnowledgeFile) to @ChatBot's system prompt. replace drops the
+// built-in OperaGram knowledge instead of appending to it.
+func WithChatBotKnowledge(knowledge string, replace bool) Option {
+	return func(s *Service) {
+		s.chatBotKnowledge = strings.TrimSpace(knowledge)
+		s.chatBotKnowledgeReplace = replace && s.chatBotKnowledge != ""
+	}
+}
+
+// WithBotAPIURL makes BotFather show the public Bot API base URL next to a
+// token, so bot owners know where to send requests on this server.
+func WithBotAPIURL(url string) Option {
+	return func(s *Service) { s.botAPIURL = strings.TrimRight(strings.TrimSpace(url), "/") }
 }
 
 func WithPublicBaseURL(baseURL string) Option {
@@ -486,6 +559,8 @@ func NewService(users store.UserStore, bots store.BotStore, messages store.Messa
 		now:                   time.Now,
 		chatBotStreamThrottle: defaultChatBotStreamThrottle,
 		publicBaseURL:         links.DefaultPublicBaseURL,
+		usernamePrices:        domain.MustParseCollectibleUsernamePrices(domain.DefaultCollectibleUsernamePrices),
+		usernameSalesEnabled:  true,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -570,13 +645,21 @@ func uniqueBotUserIDs(ids []int64) []int64 {
 }
 
 // CheckUsername 校验 bot username 语法与全局可见入口占用（users + public channels）。
+// config.ReservedUsernames 中的名字对自助创建一律视为已占用。
 func (s *Service) CheckUsername(ctx context.Context, ownerUserID int64, username string) (bool, error) {
+	return s.checkUsername(ctx, ownerUserID, username, true)
+}
+
+func (s *Service) checkUsername(ctx context.Context, ownerUserID int64, username string, enforceReserved bool) (bool, error) {
 	if s == nil || s.users == nil || ownerUserID == 0 {
 		return false, domain.ErrBotUsernameInvalid
 	}
 	username = strings.TrimSpace(strings.TrimPrefix(username, "@"))
 	if !domain.ValidBotUsername(username) {
 		return false, domain.ErrBotUsernameInvalid
+	}
+	if enforceReserved && s.reserved.Contains(username) {
+		return false, nil
 	}
 	if _, found, err := s.users.ByUsername(ctx, username); err != nil {
 		return false, err
@@ -595,7 +678,24 @@ func (s *Service) CheckUsername(ctx context.Context, ownerUserID int64, username
 
 // CreateBot 创建一个新 bot 账号：users 行（is_bot, bot_info_version=1, 无 phone）+
 // bots 行（owner、token）。返回新账号与完整 token（唯一一次返回明文的途径之一）。
+// 自助路径（BotFather /newbot、bots.createBot）：保留名返回 ErrUsernameOccupied。
 func (s *Service) CreateBot(ctx context.Context, ownerUserID int64, name, username string) (domain.User, string, error) {
+	return s.createBot(ctx, ownerUserID, name, username, true)
+}
+
+// AdminCreateBot is CreateBot for the admin panel/API: an operator may give a
+// bot a config.ReservedUsernames name on purpose, so the reserved list is not
+// consulted. Every other check (syntax, occupied, per-owner limit) applies.
+func (s *Service) AdminCreateBot(ctx context.Context, ownerUserID int64, name, username string) (domain.User, string, error) {
+	return s.createBot(ctx, ownerUserID, name, username, false)
+}
+
+func (s *Service) createBot(ctx context.Context, ownerUserID int64, name, username string, enforceReserved bool) (domain.User, string, error) {
+	return s.createBotManagedBy(ctx, ownerUserID, name, username, enforceReserved, 0) // wave5-managed
+}
+
+// createBotManagedBy creates a bot; managerBotID is its manager bot, or 0.
+func (s *Service) createBotManagedBy(ctx context.Context, ownerUserID int64, name, username string, enforceReserved bool, managerBotID int64) (domain.User, string, error) {
 	if s == nil || s.users == nil || s.bots == nil || ownerUserID == 0 {
 		return domain.User{}, "", domain.ErrBotNameInvalid
 	}
@@ -607,7 +707,7 @@ func (s *Service) CreateBot(ctx context.Context, ownerUserID int64, name, userna
 	if !domain.ValidBotUsername(username) {
 		return domain.User{}, "", domain.ErrBotUsernameInvalid
 	}
-	ok, err := s.CheckUsername(ctx, ownerUserID, username)
+	ok, err := s.checkUsername(ctx, ownerUserID, username, enforceReserved)
 	if err != nil {
 		return domain.User{}, "", err
 	}
@@ -638,6 +738,7 @@ func (s *Service) CreateBot(ctx context.Context, ownerUserID int64, name, userna
 	}, domain.BotProfile{
 		OwnerUserID: ownerUserID,
 		TokenSecret: secret,
+		Managed:     domain.ManagedBotSettings{ManagerBotID: managerBotID}, // wave5-managed
 	})
 	if err != nil {
 		return domain.User{}, "", err
@@ -680,7 +781,7 @@ func (s *Service) DeleteBot(ctx context.Context, botUserID int64) (domain.User, 
 	}
 	deleter, ok := s.bots.(botAccountDeleter)
 	if !ok {
-		return domain.User{}, fmt.Errorf("bot deletion is not supported by the configured store")
+		return domain.User{}, domain.ErrBotDeletionUnsupported
 	}
 	// Session revocation is part of the deletion invariant: a deleted bot must
 	// never retain an authenticated connection. Fail closed before tombstoning
@@ -745,6 +846,13 @@ func (s *Service) RevokeBotToken(ctx context.Context, ownerUserID, botUserID int
 	if !found || profile.OwnerUserID != ownerUserID || botUserID == domain.BotFatherUserID {
 		return "", domain.ErrBotNotFound
 	}
+	return s.rotateBotToken(ctx, profile) // wave5-managed
+}
+
+// rotateBotToken gives the bot a new token and ends the sessions of the old
+// one. The caller has checked who may do it.
+func (s *Service) rotateBotToken(ctx context.Context, profile domain.BotProfile) (string, error) {
+	botUserID := profile.BotUserID
 	secret, err := randomTokenSecret()
 	if err != nil {
 		return "", err
@@ -754,6 +862,7 @@ func (s *Service) RevokeBotToken(ctx context.Context, ownerUserID, botUserID int
 	}
 	s.invalidateBotProfileCache(botUserID)
 	token := domain.FormatBotToken(botUserID, secret)
+	defer s.notifyManagedBotUpdated(ctx, profile) // wave5-managed
 	// 撤销已登录 session：旧 token 已不可重新登录，但已建立的连接仍持有 auth_key，
 	// 必须主动失效（删 authorization + 断连），否则旧持有者继续以 bot 身份操作。
 	// secret 已轮换不可回滚，故失败时仍返回新 token，但透出 ErrBotSessionsNotRevoked
@@ -771,17 +880,9 @@ func (s *Service) RevokeBotToken(ctx context.Context, ownerUserID, botUserID int
 // BotFather /setcommands 共用收口）。校验命令名/描述/数量；写库（含 version bump）
 // 成功后给在线相关用户推 updateBotCommands。返回 bump 后的 bot_info_version。
 func (s *Service) SetBotCommands(ctx context.Context, botUserID int64, commands []domain.BotCommand) (int, error) {
-	if len(commands) > domain.MaxBotCommands {
-		return 0, domain.ErrBotCommandInvalid
-	}
-	clean := make([]domain.BotCommand, 0, len(commands))
-	for _, c := range commands {
-		cmd := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(c.Command, "/")))
-		desc := strings.TrimSpace(c.Description)
-		if !domain.ValidBotCommandName(cmd) || desc == "" || len(desc) > domain.MaxBotCommandDescriptionLen {
-			return 0, domain.ErrBotCommandInvalid
-		}
-		clean = append(clean, domain.BotCommand{Command: cmd, Description: desc, Ephemeral: c.Ephemeral})
+	clean, err := cleanBotCommands(commands)
+	if err != nil {
+		return 0, err
 	}
 	// 同值短路：bot 框架启动时普遍无条件重发相同命令集，跳过可避免无意义的
 	// bot_info_version bump（驱动全体客户端多打一轮 getFullUser）与多余推送。
@@ -879,24 +980,9 @@ func (s *Service) GetBotInfo(ctx context.Context, botUserID int64) (name, about,
 
 // SetBotMenuButton 设置 bot 的 menu button（per-bot 全局），返回新 bot_info_version。
 func (s *Service) SetBotMenuButton(ctx context.Context, botUserID int64, button domain.BotMenuButton) (int, error) {
-	switch button.Type {
-	case domain.BotMenuButtonDefault, domain.BotMenuButtonCommands:
-		button.Text, button.URL = "", ""
-	case domain.BotMenuButtonWebView:
-		button.Text = strings.TrimSpace(button.Text)
-		button.URL = strings.TrimSpace(button.URL)
-		if button.Text == "" || len(button.Text) > domain.MaxBotMenuButtonTextLen ||
-			button.URL == "" || len(button.URL) > domain.MaxBotMenuButtonURLLen {
-			return 0, domain.ErrBotMenuButtonInvalid
-		}
-		// 强制 https（对齐官方 BUTTON_URL_INVALID）：menu button URL 经
-		// userFull.bot_info.menu_button 下发给所有交互用户的客户端 webview 入口，
-		// 拒绝 javascript:/file:/intent: 等非 https scheme，防 bot 投毒。
-		if u, err := url.Parse(button.URL); err != nil || u.Scheme != "https" || u.Host == "" {
-			return 0, domain.ErrBotMenuButtonInvalid
-		}
-	default:
-		return 0, domain.ErrBotMenuButtonInvalid
+	button, err := normalizeBotMenuButton(button)
+	if err != nil {
+		return 0, err
 	}
 	version, err := s.bots.UpdateBotMenuButton(ctx, botUserID, button)
 	if err != nil {
@@ -909,6 +995,48 @@ func (s *Service) SetBotMenuButton(ctx context.Context, botUserID int64, button 
 	}
 	s.invalidateBotReadCaches(ctx, botUserID)
 	return version, nil
+}
+
+// normalizeBotMenuButton validates a menu button and drops the fields its
+// type does not use.
+func normalizeBotMenuButton(button domain.BotMenuButton) (domain.BotMenuButton, error) {
+	switch button.Type {
+	case domain.BotMenuButtonDefault, domain.BotMenuButtonCommands:
+		button.Text, button.URL = "", ""
+	case domain.BotMenuButtonWebView:
+		button.Text = strings.TrimSpace(button.Text)
+		button.URL = strings.TrimSpace(button.URL)
+		if button.Text == "" || len(button.Text) > domain.MaxBotMenuButtonTextLen ||
+			button.URL == "" || len(button.URL) > domain.MaxBotMenuButtonURLLen {
+			return domain.BotMenuButton{}, domain.ErrBotMenuButtonInvalid
+		}
+		// 强制 https（对齐官方 BUTTON_URL_INVALID）：menu button URL 经
+		// userFull.bot_info.menu_button 下发给所有交互用户的客户端 webview 入口，
+		// 拒绝 javascript:/file:/intent: 等非 https scheme，防 bot 投毒。
+		if u, err := url.Parse(button.URL); err != nil || u.Scheme != "https" || u.Host == "" {
+			return domain.BotMenuButton{}, domain.ErrBotMenuButtonInvalid
+		}
+	default:
+		return domain.BotMenuButton{}, domain.ErrBotMenuButtonInvalid
+	}
+	return button, nil
+}
+
+// cleanBotCommands validates a command list and normalizes the names.
+func cleanBotCommands(commands []domain.BotCommand) ([]domain.BotCommand, error) {
+	if len(commands) > domain.MaxBotCommands {
+		return nil, domain.ErrBotCommandInvalid
+	}
+	clean := make([]domain.BotCommand, 0, len(commands))
+	for _, c := range commands {
+		cmd := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(c.Command, "/")))
+		desc := strings.TrimSpace(c.Description)
+		if !domain.ValidBotCommandName(cmd) || desc == "" || len(desc) > domain.MaxBotCommandDescriptionLen {
+			return nil, domain.ErrBotCommandInvalid
+		}
+		clean = append(clean, domain.BotCommand{Command: cmd, Description: desc, Ephemeral: c.Ephemeral})
+	}
+	return clean, nil
 }
 
 // GetBotMenuButton 返回 bot 的 menu button。

@@ -10,6 +10,7 @@ import (
 	"telesrv/internal/branding"
 	androidcompat "telesrv/internal/compat/android"
 	"telesrv/internal/compat/tdesktop"
+	"telesrv/internal/domain"
 )
 
 // registerHelp 注册 help.* RPC handler（DC 配置、最近 DC）。
@@ -25,7 +26,7 @@ func (r *Router) registerHelp(d *tlprofile.Dispatcher) {
 		}, nil
 	})
 	registerRPC[*tg.HelpGetInviteTextRequest](d, tlprofile.SemanticMethodHelpGetInviteText, func(ctx context.Context, layerRequest *tg.HelpGetInviteTextRequest) (any, error) {
-		return &tg.HelpInviteText{Message: "Join me on " + branding.ProductName() + "."}, nil
+		return &tg.HelpInviteText{Message: inviteDownloadURL(r.cfg.PublicSiteURL, r.cfg.PublicDownloadURL)}, nil
 	})
 	registerRPC[*tg.HelpSaveAppLogRequest](d, tlprofile.SemanticMethodHelpSaveAppLog, func(ctx context.Context, _ *tg.HelpSaveAppLogRequest) (any, error) {
 		return r.onHelpSaveAppLog(ctx)
@@ -42,11 +43,13 @@ func (r *Router) registerHelp(d *tlprofile.Dispatcher) {
 			return tdesktop.AppConfig(hash), nil
 		}
 		userID, _ := UserIDFrom(ctx)
-		cfg, notModified, err := r.deps.Help.GetAppConfig(ctx, userID, hash)
+		cfg, _, err := r.deps.Help.GetAppConfig(ctx, userID, hash)
 		if err != nil {
 			return nil, internalErr()
 		}
-		if notModified {
+		// money-screens: crypto checkout keys follow the admin panel at runtime.
+		cfg = withCryptoStarsAppConfig(cfg, r.cryptoTopup())
+		if hash != 0 && hash == cfg.Hash {
 			return &tg.HelpAppConfigNotModified{}, nil
 		}
 		return &tg.HelpAppConfig{Hash: cfg.Hash, Config: tgJSONValue(cfg.JSON)}, nil
@@ -172,6 +175,12 @@ func (r *Router) onHelpDismissSuggestion(ctx context.Context, req *tg.HelpDismis
 	return androidcompat.DismissSuggestion(req.Suggestion), nil
 }
 
+// premiumPromoSectionFilter is implemented by the help service: it drops the
+// videos of Premium features this server hides (TELESRV_PREMIUM_PROMO_HIDE).
+type premiumPromoSectionFilter interface {
+	PremiumPromoSectionVisible(section string) bool
+}
+
 // onHelpGetPremiumPromo returns the viewer-specific Premium status plus the
 // immutable, startup-seeded video catalog. Period options intentionally remain
 // empty: telesrv has no subscription purchase backend and must not advertise
@@ -209,6 +218,36 @@ func (r *Router) onHelpGetPremiumPromo(ctx context.Context) (*tg.HelpPremiumProm
 		until := time.Unix(int64(u.PremiumUntil), 0)
 		promo.StatusText = branding.PremiumName() + " is active until " + until.Format("2006-01-02") + "."
 	}
+	if r.deps.Premium != nil {
+		// The Subscribe button opens the built-in Premium bot (appconfig
+		// premium_bot_username), so ship it with the promo.
+		botID := r.deps.Premium.BotUserID()
+		botUsers := r.domainUsersForIDs(ctx, userID, []int64{botID})
+		if len(botUsers) == 0 && botID == domain.PremiumBotUserID {
+			botUsers = []domain.User{domain.PremiumBotUser()}
+		}
+		promo.Users = tgUsersForViewer(userID, botUsers)
+		// Every client leaves the Subscribe button blank (and dead) without
+		// period options. TDesktop renders its own star currency and, with an
+		// empty bot_url, opens the Premium bot on click. The OperaGram mobile
+		// apps get XTR options whose bot_url opens the bot on the chosen plan.
+		// Other clients expect fiat currencies only.
+		switch {
+		case ClientTypeFrom(ctx) == ClientTypeTDesktop:
+			promo.PeriodOptions = r.premiumStarsPeriodOptions(ctx)
+		case mobilePremiumStarsOptionsSupported(ctx):
+			botUsername := ""
+			if botID == domain.PremiumBotUserID {
+				botUsername = domain.PremiumBotUser().Username
+			}
+			for _, u := range botUsers {
+				if u.ID == botID && u.Username != "" {
+					botUsername = u.Username
+				}
+			}
+			promo.PeriodOptions = r.premiumMobileStarsPeriodOptions(ctx, botUsername)
+		}
+	}
 	if r.deps.PremiumPromo != nil {
 		catalog, found, err := r.deps.PremiumPromo.PremiumPromo(ctx)
 		if err != nil {
@@ -218,8 +257,18 @@ func (r *Router) onHelpGetPremiumPromo(ctx context.Context) (*tg.HelpPremiumProm
 			if len(catalog.VideoSections) != len(catalog.Videos) {
 				return nil, internalErr()
 			}
-			promo.VideoSections = append([]string(nil), catalog.VideoSections...)
-			promo.Videos = tgDocuments(catalog.Videos)
+			sections, videos := catalog.VideoSections, catalog.Videos
+			if filter, ok := r.deps.Help.(premiumPromoSectionFilter); ok && filter != nil {
+				sections, videos = nil, nil
+				for i, section := range catalog.VideoSections {
+					if filter.PremiumPromoSectionVisible(section) {
+						sections = append(sections, section)
+						videos = append(videos, catalog.Videos[i])
+					}
+				}
+			}
+			promo.VideoSections = append([]string{}, sections...)
+			promo.Videos = tgDocuments(videos)
 		}
 	}
 	return promo, nil

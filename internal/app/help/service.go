@@ -1,6 +1,7 @@
 package help
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 
 	compatandroid "telesrv/internal/compat/android"
 	"telesrv/internal/domain"
+	"telesrv/internal/premiumtext"
 	"telesrv/internal/seed/catalog"
 	"telesrv/internal/store"
 )
@@ -44,14 +46,25 @@ const tdesktopClient = "tdesktop"
 //   - dialog_filters_enabled=true 必须显式下发：TDesktop settings_main.cpp:394 据此(或账号
 //     已有文件夹)才在 Settings 显示「Folders」入口，缺 key → 新账号看不到文件夹管理、无法
 //     建文件夹/采纳 getSuggestedDialogFilters 模板。
-//   - *_limit_default/_premium 双档限额对齐官方值；其中 about/dialogs_pinned/
-//     dialogs_folder_pinned 有服务端 enforcement 双档，其余（channels/saved_gifs/
-//     stickers_faved/dialog_filters/caption/fileparts 等）服务端为宽兜底或未 enforce，
-//     客户端按 self premium flag 自限。bots_create_limit 故意不下发（服务端统一 20，
-//     见 compatibility-matrix todo）；chatlist_update_period 与 chatlist 双档限额
-//     对齐 shared folders 最小真实实现。story 配额/商业化 key 不下发
-//     （功能全族未实现，下发会诱导客户端走进未实现路径）。stories_stealth_* 是客户端
-//     隐身模式本地 UI/乐观状态用的时间常量，与当前 bounded stealth update stub 保持一致。
+//   - The two-tier *_limit_default/_premium keys of domain.PremiumLimits
+//     (upload_max_fileparts, channels_limit, channels_public_limit,
+//     dialog_filters_limit, dialog_filters_chats_limit, caption_length_limit,
+//     saved_gifs_limit, stickers_faved_limit, dialogs_pinned_limit,
+//     dialogs_folder_pinned_limit, saved_dialogs_pinned_limit,
+//     about_length_limit) are all enforced server-side and configured per
+//     server (TELESRV_*_LIMIT_DEFAULT/_PREMIUM, TELESRV_UPLOAD_MAX_FILE_BYTES_*).
+//     The literals below are the code defaults; withPremiumLimits overwrites
+//     them with domain.CurrentPremiumLimits() on top of the default or an
+//     operator's DB row, so clients always show the limits the server
+//     enforces. bots_create_limit 故意不下发（服务端统一 20，见
+//     compatibility-matrix todo）；chatlist_update_period 与 chatlist 双档限额
+//     对齐 shared folders 最小真实实现。story 发布配额与语音转文字试用的 key
+//     见 premium_gating.go（服务端 enforce）。stories_stealth_* 是客户端
+//     隐身模式本地 UI/乐观状态用的时间常量，与 domain.StoryStealth*Period（真实 stealth mode 实现）一致；
+//     story_viewers_expire_period=86400：非 Premium 作者在 story 过期后该时长内保留完整观看者列表
+//     （domain.StoryViewersListGracePeriod）。
+//     autoarchive_setting_available=false：新非联系人会话自动归档+静音是 Premium 设置
+//     （客户端对 premium 或该 key=true 显示开关；服务端对非 premium 返回 AUTOARCHIVE_NOT_AVAILABLE）。
 //   - aicompose_tone_* 与 domain/app/ai 默认值一致：TDesktop/DrKLO 创建/预览 tone 时
 //     直接读取这些 key 做本地输入限制和示例数量。
 //   - gif_search_username="gif" must be present: the client's GIF picker
@@ -61,13 +74,22 @@ const tdesktopClient = "tdesktop"
 //     @gif system bot (domain.GifBotUserID), whose inline results are served
 //     synchronously in-process (see rpc.ServiceBotInlineResults) from the
 //     admin-curated gif_catalog table.
+//   - gif_search_emojies: the emoji sections of the GIF panel footer in
+//     TDesktop (tapping one searches @gif for that emoji), Telegram's list
+//     and order. Each section is drawn with that emoji's sticker from the
+//     AnimatedEmoji set, so a server without that seed shows only Recent.
+//   - stories_venue_search_username="geo": the story location sticker's place
+//     search (iOS StoriesConfiguration.venueSearchBot, default "foursquare")
+//     asks this bot; it is the built-in @geo (domain.VenueBotUsername), the same
+//     bot help.getConfig advertises as venue_search_username, answered
+//     in-process from OpenStreetMap (internal/venuesearch).
 //
 // WebK directly calls Array.some on fragment_prefixes while rendering user profiles,
 // so this compatibility key must always remain an array, even when it is empty.
-const tdesktopDefaultAppConfigBase = `{"chat_read_mark_expire_period":604800,"chat_read_mark_size_threshold":50,"pm_read_date_expire_period":604800,"quote_length_max":1024,"telegram_antispam_group_size_min":200,"telegram_antispam_user_id":"5434988373","fragment_prefixes":["888"],"forum_upgrade_participants_min":2,"reactions_default":{"_":"reactionEmoji","emoticon":"👍"},"reactions_uniq_max":11,"reactions_user_max_default":1,"reactions_user_max_premium":3,"reactions_in_chat_max":3,"boosts_channel_level_max":100,"rich_message_posting":"enabled","ephemeral_welcome_messages_max":5,"upload_markup_video":true,"emojies_send_dice":["🎲","🎯","🏀","⚽","⚽️","🎳","🎰"],"premium_purchase_blocked":false,"stars_purchase_blocked":false,"stargifts_blocked":false,"stargifts_pinned_to_top_limit":6,"giveaway_gifts_purchase_available":true,"giveaway_boosts_per_premium":4,"giveaway_countries_max":10,"giveaway_add_peers_max":10,"giveaway_period_max":604800,"stories_stealth_future_period":1500,"stories_stealth_past_period":300,"stories_stealth_cooldown_period":10800,"quick_replies_limit":100,"quick_reply_messages_limit":20,"business_chat_links_limit":100,"dialog_filters_enabled":true,"chatlist_update_period":3600,"chatlist_invites_limit_default":3,"chatlist_invites_limit_premium":20,"chatlists_joined_limit_default":2,"chatlists_joined_limit_premium":20,"about_length_limit_default":70,"about_length_limit_premium":140,"bot_verification_description_length_limit":128,"caption_length_limit_default":1024,"caption_length_limit_premium":4096,"channels_limit_default":500,"channels_limit_premium":1000,"channels_public_limit_default":10,"channels_public_limit_premium":20,"dialog_filters_limit_default":10,"dialog_filters_limit_premium":20,"dialog_filters_chats_limit_default":100,"dialog_filters_chats_limit_premium":200,"dialogs_pinned_limit_default":5,"dialogs_pinned_limit_premium":10,"dialogs_folder_pinned_limit_default":100,"dialogs_folder_pinned_limit_premium":200,"saved_dialogs_pinned_limit_default":5,"saved_dialogs_pinned_limit_premium":100,"saved_gifs_limit_default":200,"saved_gifs_limit_premium":400,"stickers_faved_limit_default":5,"stickers_faved_limit_premium":10,"recommended_channels_limit_default":10,"recommended_channels_limit_premium":100,"aicompose_tone_examples_num":3,"aicompose_tone_title_length_max":12,"aicompose_tone_prompt_length_max":1024,"aicompose_tone_saved_limit_default":5,"aicompose_tone_saved_limit_premium":20,"upload_max_fileparts_default":4000,"upload_max_fileparts_premium":8000,"gif_search_username":"gif"`
+const tdesktopDefaultAppConfigBase = `{"chat_read_mark_expire_period":604800,"chat_read_mark_size_threshold":50,"pm_read_date_expire_period":604800,"story_viewers_expire_period":86400,"autoarchive_setting_available":false,"quote_length_max":1024,"telegram_antispam_group_size_min":1000000000,"telegram_antispam_user_id":"5434988373","fragment_prefixes":["888"],"forum_upgrade_participants_min":2,"reactions_default":{"_":"reactionEmoji","emoticon":"👍"},"reactions_uniq_max":11,"reactions_user_max_default":1,"reactions_user_max_premium":3,"reactions_in_chat_max":3,"boosts_channel_level_max":100,"rich_message_posting":"enabled","ephemeral_welcome_messages_max":5,"upload_markup_video":true,"emojies_send_dice":["🎲","🎯","🏀","⚽","⚽️","🎳","🎰"],"premium_purchase_blocked":false,"stars_purchase_blocked":false,"stargifts_blocked":false,"stargifts_pinned_to_top_limit":6,"giveaway_gifts_purchase_available":true,"giveaway_boosts_per_premium":4,"giveaway_countries_max":10,"giveaway_add_peers_max":10,"giveaway_period_max":604800,"stories_stealth_future_period":1500,"stories_stealth_past_period":300,"stories_stealth_cooldown_period":10800,"quick_replies_limit":100,"quick_reply_messages_limit":20,"business_chat_links_limit":100,"dialog_filters_enabled":true,"chatlist_update_period":3600,"chatlist_invites_limit_default":3,"chatlist_invites_limit_premium":20,"chatlists_joined_limit_default":2,"chatlists_joined_limit_premium":20,"about_length_limit_default":70,"about_length_limit_premium":140,"bot_verification_description_length_limit":128,"caption_length_limit_default":1024,"caption_length_limit_premium":4096,"channels_limit_default":500,"channels_limit_premium":1000,"channels_public_limit_default":5,"channels_public_limit_premium":20,"dialog_filters_limit_default":10,"dialog_filters_limit_premium":30,"dialog_filters_chats_limit_default":100,"dialog_filters_chats_limit_premium":200,"dialogs_pinned_limit_default":5,"dialogs_pinned_limit_premium":10,"dialogs_folder_pinned_limit_default":100,"dialogs_folder_pinned_limit_premium":200,"saved_dialogs_pinned_limit_default":5,"saved_dialogs_pinned_limit_premium":100,"saved_gifs_limit_default":200,"saved_gifs_limit_premium":400,"stickers_faved_limit_default":5,"stickers_faved_limit_premium":10,"recommended_channels_limit_default":10,"recommended_channels_limit_premium":100,"aicompose_tone_examples_num":3,"aicompose_tone_title_length_max":12,"aicompose_tone_prompt_length_max":1024,"aicompose_tone_saved_limit_default":5,"aicompose_tone_saved_limit_premium":20,"upload_max_fileparts_default":512,"upload_max_fileparts_premium":2048,"settings_display_passkeys":true,"can_edit_factcheck":true,"factcheck_length_limit":1024,"gift_text_length_max":128,"stars_paid_reaction_amount_max":10000,"stars_paid_post_amount_max":25000,"stars_subscription_amount_max":10000,"starref_program_allowed":true,"starref_connect_allowed":true,"starref_min_commission_permille":1,"starref_max_commission_permille":900,"starref_start_param_prefixes":["_tgr_"],"wallet_available":false,"premium_bot_username":"premiumbot","gif_search_username":"gif","gif_search_emojies":["👍","🤔","😍","😡","🥳","😂","😮","🙄","😎","👎"],"stories_venue_search_username":"geo"`
 const tdesktopNoForwardsAppConfig = `,"no_forwards_request_expire_period":86400`
 
-const defaultAppConfigHash = 30 // 默认 app config 内容变更时必须递增，否则缓存端只会收到 notModified。
+const defaultAppConfigHash = 41 // 默认 app config 内容变更时必须递增，否则缓存端只会收到 notModified。
 
 // Service 提供客户端启动配置与国家区号目录。
 //
@@ -79,10 +101,22 @@ type Service struct {
 	appConfigs               store.AppConfigStore
 	countries                store.CountryStore
 	accountFreeze            AccountFreezeProvider
+	accountUsers             AccountUserProvider
 	mapboxToken              string
 	emailSignupEnable        bool
 	emailSignupPhonePrefixes []string
-	maxUploadFileBytes       int64
+	newsEnabled              bool
+	walletEnabled            bool
+	premiumLimits            *domain.PremiumLimits
+	premiumGating            domain.PremiumGatingLimits
+	transcribeTrials         TranscribeTrialProvider
+	mapTileURL               string
+	mapAttribution           string
+	premiumPromoHide         []string
+	premiumPromoSet          bool
+	translationsAvailable    bool
+	termsURLs                TermsURLs
+	starRefDisabled          bool // wave4-misc: TELESRV_STARREF_ENABLED=false
 
 	appConfigOnce  sync.Once
 	appConfigCache domain.AppConfig
@@ -105,11 +139,177 @@ func WithAccountFreezeProvider(provider AccountFreezeProvider) Option {
 	}
 }
 
+// AccountEmailKey is the per-account app config key carrying the email an
+// email-signup account signed up with, for clients that show it next to the
+// phone number (the web client's own-profile email row).
+const AccountEmailKey = "operagram_login_email"
+
+// legacyAccountEmailKey is what the server used to send. Android, desktop and
+// iOS builds up to O11 show that value in place of the account's own phone
+// number; the owner wants the number shown, so it is never sent again (and is
+// stripped from the base config like the other per-account keys).
+const legacyAccountEmailKey = "operagram_account_email"
+
+// AccountUserProvider looks up the requesting account for per-account app
+// config values.
+type AccountUserProvider interface {
+	ByID(ctx context.Context, id int64) (domain.User, bool, error)
+}
+
+func WithAccountUsers(provider AccountUserProvider) Option {
+	return func(s *Service) {
+		s.accountUsers = provider
+	}
+}
+
 // WithMapboxToken 设置 TDesktop appConfig 与地图缩略图代理共用的 Mapbox token。
 func WithMapboxToken(token string) Option {
 	return func(s *Service) {
 		s.mapboxToken = token
 	}
+}
+
+// App config keys for the OpenStreetMap tile proxy (internal/maptiles).
+// MapTileURLKey carries the absolute tile URL template on this server, e.g.
+// "https://me.owpengram.org/maptiles/{z}/{x}/{y}.png"; MapAttributionKey the
+// credit clients must show over the map. Both are absent when tiles are off
+// or the server's public address is unknown.
+const (
+	MapTileURLKey     = "operagram_map_tile_url"
+	MapAttributionKey = "operagram_map_attribution"
+)
+
+// WithMapTiles sets operagram_map_tile_url / operagram_map_attribution. An
+// empty tileURL leaves both keys out.
+func WithMapTiles(tileURL, attribution string) Option {
+	return func(s *Service) {
+		s.mapTileURL = strings.TrimSpace(tileURL)
+		s.mapAttribution = strings.TrimSpace(attribution)
+	}
+}
+
+// App config keys with the absolute URLs of this server's own terms pages
+// (internal/terms): the general Terms of Service, the Stars terms and the
+// Premium terms. All three are absent when the server does not serve them.
+const (
+	TOSURLKey        = "tos_url"
+	StarsTOSURLKey   = "stars_tos_url"
+	PremiumTOSURLKey = "premium_tos_url"
+)
+
+// TermsURLs are the terms page URLs advertised in the app config.
+type TermsURLs struct {
+	TOS     string
+	Stars   string
+	Premium string
+}
+
+// WithTermsURLs sets tos_url / stars_tos_url / premium_tos_url. An empty
+// TOS leaves all three keys out.
+func WithTermsURLs(urls TermsURLs) Option {
+	return func(s *Service) {
+		s.termsURLs = TermsURLs{
+			TOS:     strings.TrimSpace(urls.TOS),
+			Stars:   strings.TrimSpace(urls.Stars),
+			Premium: strings.TrimSpace(urls.Premium),
+		}
+	}
+}
+
+// WithClientFeatures sets the client sections this server turns on: the
+// app config's news_feed ("enabled"/"disabled", TELESRV_NEWS_ENABLED) and
+// wallet_available (TELESRV_WALLET_ENABLED). Both keys are always sent:
+// layer 235+ clients treat a missing news_feed as enabled.
+func WithClientFeatures(newsEnabled, walletEnabled bool) Option {
+	return func(s *Service) {
+		s.newsEnabled = newsEnabled
+		s.walletEnabled = walletEnabled
+	}
+}
+
+// WithTranslations sets translations_manual_enabled and
+// translations_auto_enabled ("enabled"/"disabled"): whether this server
+// translates at all (it needs a translation provider). Web K shows no
+// translate buttons unless the keys say "enabled"; Android shows them unless
+// they say "disabled", so both are always sent. Who may translate whole chats
+// (Premium, or channels with autotranslation) is decided by the clients and
+// enforced by messages.translateText.
+func WithTranslations(available bool) Option {
+	return func(s *Service) {
+		s.translationsAvailable = available
+	}
+}
+
+// WithPremiumLimits sets the two-tier limits advertised in the app config
+// (domain.PremiumLimits.AppConfigValues). Without it the service advertises
+// domain.CurrentPremiumLimits(), the limits every enforcement point reads.
+func WithPremiumLimits(limits domain.PremiumLimits) Option {
+	return func(s *Service) {
+		s.premiumLimits = &limits
+	}
+}
+
+func (s *Service) advertisedPremiumLimits() domain.PremiumLimits {
+	if s != nil && s.premiumLimits != nil {
+		return *s.premiumLimits
+	}
+	return domain.CurrentPremiumLimits()
+}
+
+// WithPremiumPromoHide sets the features left out of the app config key
+// premium_promo_order and of help.getPremiumPromo's videos
+// (TELESRV_PREMIUM_PROMO_HIDE). Without this option the code default
+// premiumtext.DefaultPromoHide applies.
+func WithPremiumPromoHide(hide []string) Option {
+	return func(s *Service) {
+		s.premiumPromoHide = append([]string(nil), hide...)
+		s.premiumPromoSet = true
+	}
+}
+
+func (s *Service) promoHide() []string {
+	if s == nil || !s.premiumPromoSet {
+		return premiumtext.DefaultPromoHide
+	}
+	return s.premiumPromoHide
+}
+
+// PremiumPromoSectionVisible reports whether a help.getPremiumPromo video
+// section belongs to a feature this server lists.
+func (s *Service) PremiumPromoSectionVisible(section string) bool {
+	return premiumtext.PromoSectionVisible(section, s.promoHide())
+}
+
+func premiumPromoOrderJSON(hide []string) string {
+	encoded, err := json.Marshal(premiumtext.PromoOrder(hide))
+	if err != nil {
+		return "[]"
+	}
+	return string(encoded)
+}
+
+// withPremiumPromoOrder sets premium_promo_order -- the Premium screen's
+// feature list, which Desktop, Android, iOS and Web all follow -- on top of
+// the code default or an operator's DB row. The hash moves only when the
+// list differs from what the config already carries.
+func withPremiumPromoOrder(cfg domain.AppConfig, hide []string) domain.AppConfig {
+	values := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(cfg.JSON, &values); err != nil {
+		return cfg
+	}
+	order := premiumPromoOrderJSON(hide)
+	if string(values["premium_promo_order"]) == order {
+		return cfg
+	}
+	values["premium_promo_order"] = json.RawMessage(order)
+	var body bytes.Buffer
+	enc := json.NewEncoder(&body)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(values); err != nil {
+		return cfg
+	}
+	hash := cfg.Hash + 6000023 + int(crc32.ChecksumIEEE([]byte(order))&0x3fffff)
+	return domain.AppConfig{Client: cfg.Client, Hash: hash, JSON: bytes.TrimRight(body.Bytes(), "\n")}
 }
 
 // WithEmailSignupEnable 下发 email_signup_enabled，供已适配的客户端在登录/注册入口
@@ -130,42 +330,6 @@ func WithEmailSignupPhonePrefixes(prefixes []string) Option {
 	}
 }
 
-// maxUploadFilePartBytes mirrors internal/app/files.MaxUploadPartBytes (not
-// imported to avoid pulling the whole files package into help just for one
-// constant): the wire size of one upload chunk, used to convert
-// TELESRV_STORAGE_MAX_UPLOAD_FILE_BYTES into the part-count unit
-// upload_max_fileparts_default/_premium are declared in.
-const maxUploadFilePartBytes = 524288
-
-// WithMaxUploadFileBytes overrides the stock upload_max_fileparts_default/
-// _premium app config keys (already in tdesktopDefaultAppConfigBase, values
-// 4000/8000 -- 2000/4000 MB at 512KB/part) with TELESRV_STORAGE_MAX_UPLOAD_FILE_BYTES's
-// part-count equivalent, when configured smaller than the protocol default.
-// tdesktop's Data::PremiumLimits::uploadMaxDefault/Premium already read
-// these two keys (data_premium_limits.cpp) and feed both the pre-upload size
-// check and its warning dialog (localimageloader.cpp's FileSizeLimit/
-// FileSizePremiumLimit, storage_media_prepare.cpp) -- so overriding the
-// number here is enough to make an adapted client warn about (and reject)
-// files above this self-hosted server's real ceiling, instead of only its
-// own hardcoded ~2/4GB assumption. 0 (unlimited, the default) leaves the
-// stock 4000/8000 values untouched.
-func WithMaxUploadFileBytes(bytes int64) Option {
-	return func(s *Service) {
-		s.maxUploadFileBytes = bytes
-	}
-}
-
-// maxUploadFileParts converts a configured byte ceiling to the number of
-// 512KB parts it takes to hold it, rounding up (a partial final part still
-// needs a whole slot) and never below 1.
-func maxUploadFileParts(bytes int64) int64 {
-	parts := (bytes + maxUploadFilePartBytes - 1) / maxUploadFilePartBytes
-	if parts < 1 {
-		return 1
-	}
-	return parts
-}
-
 // NewService 创建 help 服务。
 func NewService(appConfigs store.AppConfigStore, countries store.CountryStore, opts ...Option) *Service {
 	s := &Service{
@@ -180,14 +344,14 @@ func NewService(appConfigs store.AppConfigStore, countries store.CountryStore, o
 	return s
 }
 
-func defaultAppConfig(mapboxToken string, emailSignupEnable bool, emailSignupPhonePrefixes []string, maxUploadFileBytes int64) domain.AppConfig {
-	jsonBytes := defaultAppConfigJSON(mapboxToken, emailSignupEnable, emailSignupPhonePrefixes, maxUploadFileBytes)
-	return domain.AppConfig{Client: tdesktopClient, Hash: defaultAppConfigHashFor(mapboxToken, emailSignupEnable, emailSignupPhonePrefixes, maxUploadFileBytes), JSON: jsonBytes}
+func defaultAppConfig(mapboxToken string, emailSignupEnable bool, emailSignupPhonePrefixes []string) domain.AppConfig {
+	jsonBytes := defaultAppConfigJSON(mapboxToken, emailSignupEnable, emailSignupPhonePrefixes)
+	return domain.AppConfig{Client: tdesktopClient, Hash: defaultAppConfigHashFor(mapboxToken, emailSignupEnable, emailSignupPhonePrefixes), JSON: jsonBytes}
 }
 
-func defaultAppConfigJSON(mapboxToken string, emailSignupEnable bool, emailSignupPhonePrefixes []string, maxUploadFileBytes int64) []byte {
+func defaultAppConfigJSON(mapboxToken string, emailSignupEnable bool, emailSignupPhonePrefixes []string) []byte {
 	androidInvoiceBilling := `,"premium_playmarket_direct_currency_list":` + compatandroid.DirectInvoiceCurrenciesJSON()
-	base := tdesktopDefaultAppConfigBase + tdesktopNoForwardsAppConfig + androidInvoiceBilling
+	base := tdesktopDefaultAppConfigBase + tdesktopNoForwardsAppConfig + premiumGatingAppConfig + suggestedPostAppConfig + androidInvoiceBilling + `,"premium_promo_order":` + premiumPromoOrderJSON(premiumtext.DefaultPromoHide)
 	if emailSignupEnable {
 		base += `,"email_signup_enabled":true`
 		if len(emailSignupPhonePrefixes) > 0 {
@@ -195,11 +359,6 @@ func defaultAppConfigJSON(mapboxToken string, emailSignupEnable bool, emailSignu
 				base += `,"email_signup_phone_prefixes":` + string(prefixesJSON)
 			}
 		}
-	}
-	if maxUploadFileBytes > 0 {
-		parts := strconv.FormatInt(maxUploadFileParts(maxUploadFileBytes), 10)
-		base = strings.Replace(base, `"upload_max_fileparts_default":4000`, `"upload_max_fileparts_default":`+parts, 1)
-		base = strings.Replace(base, `"upload_max_fileparts_premium":8000`, `"upload_max_fileparts_premium":`+parts, 1)
 	}
 	if mapboxToken == "" {
 		return []byte(base + `}`)
@@ -212,16 +371,13 @@ func defaultAppConfigJSON(mapboxToken string, emailSignupEnable bool, emailSignu
 	return []byte(base + `,"tdesktop_config_map":{"maps":` + tokenJSON + `,"geo":` + tokenJSON + `,"bmaps":` + tokenJSON + `,"bgeo":` + tokenJSON + `}}`)
 }
 
-func defaultAppConfigHashFor(mapboxToken string, emailSignupEnable bool, emailSignupPhonePrefixes []string, maxUploadFileBytes int64) int {
+func defaultAppConfigHashFor(mapboxToken string, emailSignupEnable bool, emailSignupPhonePrefixes []string) int {
 	h := defaultAppConfigHash
 	if emailSignupEnable {
 		h += 1000003 // large odd offset so toggling the flag always changes the hash
 		if len(emailSignupPhonePrefixes) > 0 {
 			h += 1 + int(crc32.ChecksumIEEE([]byte(strings.Join(emailSignupPhonePrefixes, ",")))&0x3fffffff)
 		}
-	}
-	if maxUploadFileBytes > 0 {
-		h += 1 + int(crc32.ChecksumIEEE([]byte(strconv.FormatInt(maxUploadFileBytes, 10)))&0x3fffffff)
 	}
 	if mapboxToken == "" {
 		return h
@@ -250,7 +406,7 @@ func (s *Service) accountAppConfig(ctx context.Context, userID int64, base domai
 		return domain.AppConfig{}, fmt.Errorf("decode base app config: %w", err)
 	}
 	changed := false
-	for _, key := range []string{"freeze_since_date", "freeze_until_date", "freeze_appeal_url"} {
+	for _, key := range []string{"freeze_since_date", "freeze_until_date", "freeze_appeal_url", AccountEmailKey, legacyAccountEmailKey} {
 		if _, exists := values[key]; exists {
 			delete(values, key)
 			changed = true
@@ -270,6 +426,18 @@ func (s *Service) accountAppConfig(ctx context.Context, userID int64, base domai
 				changed = true
 			}
 		}
+		if s.transcribeTrialOverlay(ctx, userID, values) {
+			changed = true
+		}
+		// Best effort: a lookup failure only means the client keeps showing
+		// the display phone, so it must not fail the whole app config.
+		if s != nil && s.accountUsers != nil {
+			if user, found, err := s.accountUsers.ByID(ctx, userID); err == nil && found && user.SignupEmail != "" {
+				email, _ := json.Marshal(user.SignupEmail)
+				values[AccountEmailKey] = email
+				changed = true
+			}
+		}
 	}
 	if !changed {
 		return base, nil
@@ -286,14 +454,174 @@ func (s *Service) accountAppConfig(ctx context.Context, userID int64, base domai
 	return domain.AppConfig{Client: base.Client, Hash: overlayHash, JSON: body}, nil
 }
 
+// withClientFeatures sets news_feed and wallet_available on top of the code
+// default or an operator's DB row, so TELESRV_NEWS_ENABLED and
+// TELESRV_WALLET_ENABLED always win. Like email_signup_enabled, each enabled
+// feature adds its own large odd offset to the hash, so toggling either one
+// makes clients with a cached app config fetch the new one instead of getting
+// notModified (adding news_feed at all bumped defaultAppConfigHash).
+func withClientFeatures(cfg domain.AppConfig, newsEnabled, walletEnabled bool) domain.AppConfig {
+	values := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(cfg.JSON, &values); err != nil {
+		return cfg
+	}
+	hash := cfg.Hash
+	news, wallet := `"disabled"`, "false"
+	if newsEnabled {
+		news = `"enabled"`
+		hash += 2000029
+	}
+	if walletEnabled {
+		wallet = "true"
+		hash += 3000017
+	}
+	values["news_feed"] = json.RawMessage(news)
+	values["wallet_available"] = json.RawMessage(wallet)
+	var body bytes.Buffer
+	enc := json.NewEncoder(&body)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(values); err != nil {
+		return cfg
+	}
+	return domain.AppConfig{Client: cfg.Client, Hash: hash, JSON: bytes.TrimRight(body.Bytes(), "\n")}
+}
+
+// withPremiumLimits overwrites every two-tier limit key
+// (domain.PremiumLimits.AppConfigValues) with the enforced limits, on top of
+// the code default or an operator's DB row, so the advertised values always
+// match the server-side checks. When that changes the content, the hash
+// moves by a deterministic offset derived from the values so cached clients
+// refetch instead of getting notModified.
+func withPremiumLimits(cfg domain.AppConfig, limits domain.PremiumLimits) domain.AppConfig {
+	values := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(cfg.JSON, &values); err != nil {
+		return cfg
+	}
+	changed := false
+	var signature strings.Builder
+	for _, item := range limits.AppConfigValues() {
+		v := strconv.FormatInt(item.Value, 10)
+		signature.WriteString(item.Key)
+		signature.WriteByte('=')
+		signature.WriteString(v)
+		signature.WriteByte(';')
+		if string(values[item.Key]) == v {
+			continue
+		}
+		values[item.Key] = json.RawMessage(v)
+		changed = true
+	}
+	if !changed {
+		return cfg
+	}
+	var body bytes.Buffer
+	enc := json.NewEncoder(&body)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(values); err != nil {
+		return cfg
+	}
+	hash := cfg.Hash + 4000037 + int(crc32.ChecksumIEEE([]byte(signature.String()))&0x3fffff)
+	return domain.AppConfig{Client: cfg.Client, Hash: hash, JSON: bytes.TrimRight(body.Bytes(), "\n")}
+}
+
+// withMapTiles adds the tile URL template and attribution on top of the code
+// default or an operator's DB row. The hash moves by an offset derived from
+// both values, so cached clients refetch when they appear or change.
+func withMapTiles(cfg domain.AppConfig, tileURL, attribution string) domain.AppConfig {
+	if tileURL == "" {
+		return cfg
+	}
+	values := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(cfg.JSON, &values); err != nil {
+		return cfg
+	}
+	urlJSON, err := json.Marshal(tileURL)
+	if err != nil {
+		return cfg
+	}
+	values[MapTileURLKey] = urlJSON
+	if attribution != "" {
+		attrJSON, err := json.Marshal(attribution)
+		if err != nil {
+			return cfg
+		}
+		values[MapAttributionKey] = attrJSON
+	}
+	var body bytes.Buffer
+	enc := json.NewEncoder(&body)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(values); err != nil {
+		return cfg
+	}
+	hash := cfg.Hash + 5000011 + int(crc32.ChecksumIEEE([]byte(tileURL+"\x00"+attribution))&0x3fffff)
+	return domain.AppConfig{Client: cfg.Client, Hash: hash, JSON: bytes.TrimRight(body.Bytes(), "\n")}
+}
+
+// withTranslations sets translations_manual_enabled/translations_auto_enabled
+// on top of the code default or an operator's DB row. Turning translation on
+// moves the hash so cached clients refetch and show their translate buttons.
+func withTranslations(cfg domain.AppConfig, available bool) domain.AppConfig {
+	values := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(cfg.JSON, &values); err != nil {
+		return cfg
+	}
+	state := `"disabled"`
+	hash := cfg.Hash
+	if available {
+		state = `"enabled"`
+		hash += 6000013
+	}
+	values["translations_manual_enabled"] = json.RawMessage(state)
+	values["translations_auto_enabled"] = json.RawMessage(state)
+	var body bytes.Buffer
+	enc := json.NewEncoder(&body)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(values); err != nil {
+		return cfg
+	}
+	return domain.AppConfig{Client: cfg.Client, Hash: hash, JSON: bytes.TrimRight(body.Bytes(), "\n")}
+}
+
+// withTermsURLs adds the terms page URLs on top of the code default or an
+// operator's DB row. The hash moves by an offset derived from the URLs, so
+// cached clients refetch when they appear or change.
+func withTermsURLs(cfg domain.AppConfig, urls TermsURLs) domain.AppConfig {
+	if urls.TOS == "" {
+		return cfg
+	}
+	values := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(cfg.JSON, &values); err != nil {
+		return cfg
+	}
+	for key, value := range map[string]string{TOSURLKey: urls.TOS, StarsTOSURLKey: urls.Stars, PremiumTOSURLKey: urls.Premium} {
+		if value == "" {
+			continue
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return cfg
+		}
+		values[key] = encoded
+	}
+	var body bytes.Buffer
+	enc := json.NewEncoder(&body)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(values); err != nil {
+		return cfg
+	}
+	hash := cfg.Hash + 7000003 + int(crc32.ChecksumIEEE([]byte(urls.TOS+"\x00"+urls.Stars+"\x00"+urls.Premium))&0x3fffff)
+	return domain.AppConfig{Client: cfg.Client, Hash: hash, JSON: bytes.TrimRight(body.Bytes(), "\n")}
+}
+
 func (s *Service) loadAppConfig(ctx context.Context) domain.AppConfig {
 	if s == nil {
-		return defaultAppConfig("", false, nil, 0)
+		return withPremiumLimits(withClientFeatures(defaultAppConfig("", false, nil), false, false), domain.CurrentPremiumLimits())
 	}
-	defaultCfg := defaultAppConfig(s.mapboxToken, s.emailSignupEnable, s.emailSignupPhonePrefixes, s.maxUploadFileBytes)
+	defaultCfg := defaultAppConfig(s.mapboxToken, s.emailSignupEnable, s.emailSignupPhonePrefixes)
+	limits := s.advertisedPremiumLimits()
 	s.appConfigOnce.Do(func() {
 		if s.appConfigs == nil {
-			s.appConfigCache = defaultCfg
+			s.appConfigCache = withStarRefDisabled(withTermsURLs(withTranslations(withPremiumPromoOrder(withPremiumGating(withMapTiles(withPremiumLimits(withClientFeatures(defaultCfg, s.newsEnabled, s.walletEnabled), limits), s.mapTileURL, s.mapAttribution), s.premiumGating), s.promoHide()), s.translationsAvailable), s.termsURLs), s.starRefDisabled) // wave4-misc
 			return
 		}
 		cfg, found, err := s.appConfigs.GetAppConfig(ctx, tdesktopClient)
@@ -303,7 +631,7 @@ func (s *Service) loadAppConfig(ctx context.Context) domain.AppConfig {
 		if err != nil || !found || cfg.Hash < defaultAppConfigHash {
 			cfg = defaultCfg
 		}
-		s.appConfigCache = cfg
+		s.appConfigCache = withStarRefDisabled(withTermsURLs(withTranslations(withPremiumPromoOrder(withPremiumGating(withMapTiles(withPremiumLimits(withClientFeatures(cfg, s.newsEnabled, s.walletEnabled), limits), s.mapTileURL, s.mapAttribution), s.premiumGating), s.promoHide()), s.translationsAvailable), s.termsURLs), s.starRefDisabled) // wave4-misc
 	})
 	return s.appConfigCache
 }

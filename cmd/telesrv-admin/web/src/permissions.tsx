@@ -2,6 +2,7 @@ import { EyeOff, ShieldOff } from "./components/icons";
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import { StatusScreen } from "./components/StatusScreen";
 import type { Navigate } from "./routing";
+import type { AccountIdentity } from "./types";
 // Permission names exactly as the backend spells them
 // (cmd/telesrv-admin/security.go). "*" is the wildcard an operator configures for
 // a full-access session.
@@ -11,6 +12,8 @@ export const permissionRatingsRead = "ratings.read";
 export const permissionRatingsManage = "ratings.manage";
 export const permissionStarGiftsRead = "stargifts.read";
 export const permissionStarGiftsManage = "stargifts.manage";
+// Stars ledger audit (top balances, per-account history). Read-only.
+export const permissionStarsRead = "stars.read";
 export const permissionBotTokenRead = "bots.token.read";
 export const permissionVerificationReview = "verification.review";
 export const permissionVerificationRevoke = "verification.revoke";
@@ -31,15 +34,20 @@ export const permissionAuditRead = "audit.read";
 // block in security.go, which these must match exactly.
 export const permissionAccountsRead = "accounts.read";
 export const permissionChannelsRead = "channels.read";
+export const permissionChannelsManage = "channels.manage";
 export const permissionBotsRead = "bots.read";
+export const permissionBotsManage = "bots.manage";
 export const permissionMessagesRead = "messages.read";
 export const permissionMessagesManage = "messages.manage";
 export const permissionModerationReview = "moderation.review";
 export const permissionBroadcastsRead = "broadcasts.read";
 export const permissionStorageRead = "storage.read";
+export const permissionStorageManage = "storage.manage";
 export const permissionContentRead = "content.read";
+export const permissionContentManage = "content.manage";
 export const permissionUsernamesRead = "usernames.read";
 export const permissionDashboardRead = "dashboard.read";
+export const permissionDashboardManage = "dashboard.manage";
 
 // GET /api/session is read once at boot; the panel keeps the answer here so a
 // section the session may not use is hidden instead of rendered into a 403. This
@@ -52,25 +60,32 @@ type SessionFlags = {
   // granted (even "*"), because the feature is not fully finished rather than
   // merely restricted.
   hideThirdPartyVerification: boolean;
+  // Mirrors AdminSession.account_identity: what accounts on this server sign
+  // in with. Not a permission either -- it decides whether the panel shows an
+  // account's email or its phone, and whether a phone can be set.
+  accountIdentity: AccountIdentity;
 };
 
 const PermissionsContext = createContext<SessionFlags>({
   permissions: [],
-  hideThirdPartyVerification: true
+  hideThirdPartyVerification: true,
+  accountIdentity: "phone"
 });
 
 export function PermissionsProvider({
   permissions,
   hideThirdPartyVerification = true,
+  accountIdentity = "phone",
   children
 }: {
   permissions: readonly string[];
   hideThirdPartyVerification?: boolean;
+  accountIdentity?: AccountIdentity;
   children: ReactNode;
 }) {
   const value = useMemo(
-    () => ({ permissions, hideThirdPartyVerification }),
-    [permissions, hideThirdPartyVerification]
+    () => ({ permissions, hideThirdPartyVerification, accountIdentity }),
+    [permissions, hideThirdPartyVerification, accountIdentity]
   );
   return <PermissionsContext.Provider value={value}>{children}</PermissionsContext.Provider>;
 }
@@ -95,6 +110,12 @@ export function useCan(permission: string): boolean {
 // useCan, this is never overridden by a "*" session -- see SessionFlags.
 export function useThirdPartyVerificationHidden(): boolean {
   return useContext(PermissionsContext).hideThirdPartyVerification;
+}
+
+// useAccountIdentity reports whether accounts on this server sign in with an
+// email or a phone number (TELESRV_EMAIL_SIGNUP_ENABLE, as .env reads now).
+export function useAccountIdentity(): AccountIdentity {
+  return useContext(PermissionsContext).accountIdentity;
 }
 
 // PermissionGate is what a direct URL hits: without the right the operator gets
@@ -173,25 +194,27 @@ const permissionLabels: Record<string, { title: string; hint: string }> = {
   "channels.read": { title: "View groups and channels", hint: "Browse supergroups and channels" },
   "channels.manage": { title: "Edit groups and channels", hint: "Change settings, usernames and avatars" },
   "bots.read": { title: "View bots", hint: "Browse the bot list and their details" },
-  "bots.manage": { title: "Create and delete bots", hint: "Add new bots and remove existing ones" },
+  "bots.manage": { title: "Create and delete bots", hint: "Add new bots and remove existing ones, review attach menu bots" },
   "bots.token.read": { title: "Reveal bot tokens", hint: "Export a bot's live credential" },
   "messages.read": { title: "View messages", hint: "Read private and group message history" },
   "messages.manage": { title: "Delete messages", hint: "Remove messages and clear history" },
   "moderation.review": { title: "Handle reports", hint: "Work the moderation queue and decide cases" },
   "broadcasts.read": { title: "View broadcasts", hint: "See past and scheduled broadcasts" },
   "broadcasts.send": { title: "Send broadcasts", hint: "Deliver a message to many users at once" },
-  "content.read": { title: "View stickers, emoji and GIFs", hint: "Browse the packs and the GIF catalogue" },
-  "content.manage": { title: "Edit stickers, emoji and GIFs", hint: "Create, rename and remove packs and catalogue entries" },
+  "content.read": { title: "View stickers, emoji, GIFs and wallpapers", hint: "Browse the packs, the GIF catalogue and the wallpaper gallery" },
+  "content.manage": { title: "Edit stickers, emoji, GIFs and wallpapers", hint: "Create, rename and remove packs, catalogue entries and gallery wallpapers" },
   "usernames.read": { title: "View NFT usernames", hint: "Browse collectible usernames" },
   "usernames.manage": { title: "Manage NFT usernames", hint: "Mint, transfer and revoke collectible usernames" },
   "storage.read": { title: "View storage", hint: "See media usage per account" },
-  "storage.manage": { title: "Purge storage", hint: "Manually delete stored media" },
+  "storage.manage": { title: "Purge storage", hint: "Manually delete stored media and unreferenced objects" },
   "dashboard.read": { title: "View the dashboard", hint: "See the overview counters and server health" },
+  "dashboard.manage": { title: "Annotate the statistics", hint: "Add and delete day notes on the overview's history" },
   "premium.manage": { title: "Manage Premium", hint: "Grant, revoke and refund Premium" },
   "ratings.read": { title: "View account ratings", hint: "Browse the account-rating leaderboard" },
   "ratings.manage": { title: "Adjust account ratings", hint: "Recompute ratings and apply manual corrections" },
   "stargifts.read": { title: "View StarGift catalog", hint: "Browse the gift storefront" },
   "stargifts.manage": { title: "Manage StarGift catalog", hint: "Add gifts and change storefront visibility/order" },
+  "stars.read": { title: "View the Stars ledger", hint: "Top balances and each account's Stars history" },
   "verification.review": { title: "Verify accounts", hint: "Work the verification queue and grant badges" },
   "verification.revoke": { title: "Remove verification", hint: "Take a granted badge away (needs the right above too)" },
   "botverification.review": { title: "Handle third-party marks", hint: "Work the third-party verification queue" },
@@ -245,12 +268,12 @@ export const permissionGroups: { title: string; hint: string; permissions: strin
   {
     title: "Storage and overview",
     hint: "Media usage and the dashboard",
-    permissions: ["storage.read", "storage.manage", "dashboard.read"]
+    permissions: ["storage.read", "storage.manage", "dashboard.read", "dashboard.manage"]
   },
   {
     title: "Economy",
     hint: "Premium grants/refunds, the account-rating leaderboard, the StarGift catalog, and collectible usernames",
-    permissions: ["premium.manage", "ratings.read", "ratings.manage", "stargifts.read", "stargifts.manage", "usernames.read", "usernames.manage"]
+    permissions: ["premium.manage", "stars.read", "ratings.read", "ratings.manage", "stargifts.read", "stargifts.manage", "usernames.read", "usernames.manage"]
   },
   {
     title: "The console itself",

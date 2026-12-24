@@ -252,13 +252,18 @@ func (r *Router) lookupOwnerMessage(ctx context.Context, userID int64, id int) (
 	return list.Messages[0], true, nil
 }
 
-func draftClearUpdate(peer domain.Peer, topMessageID, date int) *tg.UpdateDraftMessage {
+// draftClearUpdate builds the "draft cleared" update. style is the chat's AI
+// style, which outlives the draft text (nil for none).
+func draftClearUpdate(peer domain.Peer, topMessageID, date int, style *domain.AIComposeStyle) *tg.UpdateDraftMessage {
 	peerTL := tgPeer(peer)
 	if peerTL == nil {
 		return nil
 	}
 	draft := &tg.DraftMessageEmpty{}
 	draft.SetDate(date)
+	if style != nil {
+		draft.SetAiStyle(tgAIComposeStyle(*style))
+	}
 	update := &tg.UpdateDraftMessage{Peer: peerTL, Draft: draft}
 	if topMessageID > 0 {
 		update.SetTopMsgID(topMessageID)
@@ -324,32 +329,6 @@ func (s forwardSource) userID() int64 {
 	return 0
 }
 
-func (r *Router) onMessagesGetOutboxReadDate(ctx context.Context, req *tg.MessagesGetOutboxReadDateRequest) (*tg.OutboxReadDate, error) {
-	userID, _, err := r.currentUserID(ctx)
-	if err != nil {
-		return nil, internalErr()
-	}
-	if userID == 0 || r.deps.Messages == nil {
-		return nil, messageIDInvalidErr()
-	}
-	peer, err := r.checkedDomainPeerFromInputPeer(ctx, userID, req.Peer)
-	if err != nil {
-		return nil, err
-	}
-	if peer.Type != domain.PeerTypeUser || peer.ID == 0 {
-		return nil, peerIDInvalidErr()
-	}
-	date, err := r.deps.Messages.GetOutboxReadDate(ctx, userID, domain.OutboxReadDateRequest{
-		OwnerUserID: userID,
-		Peer:        peer,
-		ID:          req.MsgID,
-	})
-	if err != nil {
-		return nil, messageReadDateErr(err)
-	}
-	return &tg.OutboxReadDate{Date: date}, nil
-}
-
 func (r *Router) onMessagesGetMessageReadParticipants(ctx context.Context, req *tg.MessagesGetMessageReadParticipantsRequest) ([]tg.ReadParticipantDate, error) {
 	userID, _, err := r.currentUserID(ctx)
 	if err != nil {
@@ -397,6 +376,8 @@ func messageReadDateErr(err error) error {
 		return messageIDInvalidErr()
 	case errors.Is(err, domain.ErrMessageNotReadYet):
 		return messageNotReadYetErr()
+	case isMessageTooOld(err):
+		return messageTooOldErr()
 	default:
 		return internalErr()
 	}
@@ -548,7 +529,7 @@ func (r *Router) validateInputPeerChannelAccess(ctx context.Context, userID int6
 	// 这类高频入口为一次纯 access check 触发完整 GetChannel 投影。
 	view, err := r.deps.Channels.ResolveChannel(ctx, userID, channelID)
 	if err != nil {
-		return channelInvalidErr(err)
+		return r.channelLookupErr(ctx, userID, ref, err)
 	}
 	if !inputChannelAccessHashMatches(ref, view.Channel) {
 		return channelInvalidErr(domain.ErrChannelPrivate)

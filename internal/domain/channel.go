@@ -133,6 +133,9 @@ const (
 	DefaultChannelRecommendationsLimit = 10
 	// MaxChannelRecommendationsLimit bounds one channels.getChannelRecommendations payload.
 	MaxChannelRecommendationsLimit = 100
+	// MinSimilarChannelCommonSubscribers is how many active subscribers a channel
+	// must share with the source channel to be listed as similar to it.
+	MinSimilarChannelCommonSubscribers = 2
 	// MaxDiscussionGroupsLimit limits the channels.getGroupsForDiscussion payload.
 	MaxDiscussionGroupsLimit = 200
 	// MaxChannelRepliesLimit limits one messages.getReplies page.
@@ -520,6 +523,10 @@ type ChannelMember struct {
 	// private linked discussion group without joining it. Guest must never be
 	// written to channel_members and is still projected to clients as left.
 	Guest bool
+	// SenderChatID is set (and UserID 0) when this entry is a banned sender
+	// channel rather than a user: the banned list and the admin log show it
+	// as a channelParticipantBanned with a channel peer. wave3-small.
+	SenderChatID int64 `json:",omitempty"`
 }
 
 // CanInviteUsers reports whether this active member may directly add users.
@@ -645,6 +652,12 @@ const (
 	// ChannelActionStarGiftUnique maps messageActionStarGiftUnique's
 	// admin-log snapshot for a channel-owned collectible gift.
 	ChannelActionStarGiftUnique ChannelMessageActionType = "star_gift_unique"
+	// ChannelActionSetMessagesTTL maps messageActionSetMessagesTTL: the
+	// auto-delete timer of the chat changed (TTLPeriod, 0 = off). wave3-small.
+	ChannelActionSetMessagesTTL ChannelMessageActionType = "set_messages_ttl"
+	// ChannelActionPinMessage maps messageActionPinMessage: someone pinned the
+	// message the service message replies to. wave3-small.
+	ChannelActionPinMessage ChannelMessageActionType = "pin_message"
 )
 
 // ChannelMessageAction describes a service action without depending on tg.*.
@@ -694,6 +707,11 @@ type ChannelMessageAction struct {
 	StarGiftUnique *MessageStarGiftUniqueAction
 	// Text 仅 custom_text 服务消息使用（messageActionCustomAction.message）。
 	Text string
+	// GameID/GameScore are used only by game_score (wave3-games).
+	GameID    int64 `json:",omitempty"`
+	GameScore int   `json:",omitempty"`
+	// TTLPeriod is the new auto-delete period of set_messages_ttl.
+	TTLPeriod int
 }
 
 // ChannelMessage is a single stored message in a channel/supergroup.
@@ -730,6 +748,8 @@ type ChannelMessage struct {
 	Media       *MessageMedia
 	// RichMessage 是 Layer 228 富文本消息（richMessage）快照，可选；普通消息恒 nil。
 	RichMessage *MessageRichMessage
+	// FactCheck 是 Layer 231 事实核查标签快照，可选；无标签的消息恒 nil。
+	FactCheck *FactCheck
 	// FromBoostsApplied 是发送时的 sender boost 数快照（message.from_boosts_applied）。
 	FromBoostsApplied int
 	TTLPeriod         int
@@ -875,6 +895,10 @@ type ChannelMessageReactions struct {
 	AsTags  bool
 	Results []ChannelMessageReactionCount
 	Recent  []ChannelMessagePeerReaction
+	// Paid is the paid reaction (Stars) aggregate (nil = none); the read path
+	// fills it from channel_message_paid_reactions and the tg conversion
+	// injects the ReactionPaid count + top reactors.
+	Paid *ChannelMessagePaidReactions
 }
 
 // SetChannelMessageReactionsRequest replaces the current user's reactions for one message.
@@ -1041,7 +1065,13 @@ const (
 	// 就地替换为已解析卡片（按 webPage id 关联，不标记「已编辑」）。与 edit_channel_message
 	// 同构（携频道 pts + 消息快照），difference/fan-out 复用，仅 tg 投影构造器不同。
 	ChannelUpdateWebPage ChannelUpdateEventType = "channel_web_page"
-	ChannelUpdateNoop    ChannelUpdateEventType = "noop"
+	// ChannelUpdateWidgetData maps updateMessageWidgetData for a channel message: a
+	// bot web widget's public/chat data is patched in place (body/entities/edit_date
+	// untouched, so the message is not marked edited). Like channel_web_page it is
+	// isomorphic to edit_channel_message (channel pts + message snapshot) and reuses
+	// difference/fan-out, differing only in the tg projection constructor.
+	ChannelUpdateWidgetData ChannelUpdateEventType = "channel_widget_data"
+	ChannelUpdateNoop       ChannelUpdateEventType = "noop"
 )
 
 // ChannelUpdateEvent is the channel-scoped durable update log entry.
@@ -1067,7 +1097,7 @@ func FilterChannelUpdateEventForAvailableMinID(event ChannelUpdateEvent, availab
 		return event, true
 	}
 	switch event.Type {
-	case ChannelUpdateNewMessage, ChannelUpdateEditMessage:
+	case ChannelUpdateNewMessage, ChannelUpdateEditMessage, ChannelUpdateWidgetData:
 		if event.Message.ID != 0 && event.Message.ID <= availableMinID {
 			return event, false
 		}
@@ -1635,6 +1665,10 @@ type SendChannelMessageRequest struct {
 	Action      *ChannelMessageAction
 	Date        int
 	TTLPeriod   int
+	// GuestBotID: a guest bot answers UserID's guest query. UserID's rights
+	// apply (slow mode excepted) and the bot is the message's author.
+	// wave5-guest
+	GuestBotID int64
 }
 
 // SendMonoforumMessageRequest 向频道私信(monoforum)发送一条消息。MonoforumID 是 monoforum
@@ -1720,6 +1754,10 @@ type ToggleSuggestedPostApprovalResult struct {
 	Published       *SendChannelMessageResult
 	Recipients      []int64
 	Duplicate       bool
+	// PayerStarsBalance is the payer's balance after an escrow or a refund
+	// moved Stars (nil when nothing moved), for updateStarsBalance.
+	// suggested-money
+	PayerStarsBalance *int64
 }
 
 // SuggestedPostLifecycleRequest bounds one worker pass; stores must use an
@@ -1987,6 +2025,10 @@ type EditChannelMessageRequest struct {
 	// 仅当目标当前 media 仍是 ID==ExpectedWebPageID 的 pending 链接预览才替换。
 	WebPageResolve    bool
 	ExpectedWebPageID int64
+	// WidgetData patches only a bot widget's public/chat data in place
+	// (messages.editMessageWidgetData) without marking the message edited; a
+	// ChannelUpdateWidgetData event is generated instead of edit_channel_message.
+	WidgetData *MessageWidgetDataPatch
 	// RetentionPurge 置位时为存储 retention 硬回收/主动淘汰的服务端内部编辑：
 	// 绕过普通的发送者/管理员编辑权限校验，仅由 internal/app/files 的
 	// retention purge 通知路径设置。见 EditMessageRequest.RetentionPurge。
@@ -2083,6 +2125,10 @@ type UpdateChannelPinnedMessageResult struct {
 	// UnpinEvent 携带单置顶替换时旧置顶的 unpin 事件（无则 Pts=0）。
 	UnpinEvent ChannelUpdateEvent
 	Recipients []int64
+	// ServiceMessage/ServiceEvent are the "pinned a message" service message
+	// a pin posts, as in Telegram (wave3-small); Pts 0 when none.
+	ServiceMessage ChannelMessage
+	ServiceEvent   ChannelUpdateEvent
 }
 
 // UnpinAllChannelMessagesRequest clears every pinned message in one channel.
@@ -2494,4 +2540,22 @@ type ChannelReadParticipantsResult struct {
 	Channel      Channel
 	Message      ChannelMessage
 	Participants []ChannelReadParticipant
+}
+
+// ReplyMentionUserID is the user a reply to m implicitly mentions (the @ badge and the
+// notification that pierces a muted group), or 0. Only a message shown as written by that
+// user counts: a channel post, a discussion group's automatic copy of one (From = the
+// channel, SenderUserID = the admin who posted it), an anonymous admin's message and one
+// sent as a channel all hide the admin, as in Telegram, so a reply to them mentions nobody.
+func (m ChannelMessage) ReplyMentionUserID() int64 {
+	if m.SenderUserID == 0 || m.Post {
+		return 0
+	}
+	if m.From.Type != PeerTypeUser || m.From.ID != m.SenderUserID {
+		return 0
+	}
+	if m.SendAs != nil && m.SendAs.ID != 0 && (m.SendAs.Type != PeerTypeUser || m.SendAs.ID != m.SenderUserID) {
+		return 0
+	}
+	return m.SenderUserID
 }

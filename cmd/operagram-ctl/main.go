@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -36,6 +37,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "operagram-ctl:", err)
 		os.Exit(1)
 	}
+	// Paths given on the command line (backup --out, verify/restore BUNDLE)
+	// are relative to where the operator typed them, not to the root.
+	startDir, _ = os.Getwd()
 	// Relative paths in .env (data/..., logs/...) are meant against the root,
 	// for this process and for the ones it starts.
 	if err := os.Chdir(absRoot); err != nil {
@@ -60,6 +64,12 @@ func main() {
 		err = cmdLogs(m)
 	case "update":
 		err = cmdUpdate(ctx, m)
+	case "backup":
+		err = cmdBackup(ctx, m, args[1:])
+	case "verify":
+		err = cmdVerify(args[1:])
+	case "restore":
+		err = cmdRestore(ctx, m, args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "operagram-ctl: unknown command %q\n\n", command)
 		usage()
@@ -86,8 +96,19 @@ Commands:
   restart  restart the server and the admin panel of a running operagram-ctl
   status   show whether operagram-ctl, the server and the admin panel are up
   logs     print the current run's startup log
-  update   git pull, rebuild, and restart the server and admin panel of a
+  update   update (git pull + rebuild, or for a release-archive install: download
+           and verify the newest release) and restart the server and admin panel of a
            running operagram-ctl
+  backup [--out DIR] [--no-media]
+           write a backup bundle (database, media, data/, .env and keys) to
+           DIR (default <root>/backups). With the built-in PostgreSQL the server is
+           paused for the database copy and started again right after.
+  verify BUNDLE
+           re-check every checksum and archive of a backup bundle
+  restore BUNDLE [--force]
+           put a backup bundle back; operagram-ctl must be stopped. Without
+           --force only an empty install is restored; with it, whatever would
+           be replaced is renamed to *.pre-restore-<time>, never deleted.
 `)
 }
 
@@ -98,13 +119,15 @@ func cmdRun(ctx context.Context, m *procctl.Manager) error {
 	// once).
 	firstRun := !m.StorageConfigured()
 
+	logf := func(format string, args ...any) {
+		fmt.Printf("%s  %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
+	}
+	// BootstrapEnv also migrates retired .env keys; say what it changed.
+	m.Logf = logf
+
 	generatedPassword, err := m.BootstrapEnv()
 	if err != nil {
 		return fmt.Errorf("bootstrap .env: %w", err)
-	}
-
-	logf := func(format string, args ...any) {
-		fmt.Printf("%s  %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
 	}
 
 	// printSummary prints the "Ready." block. On a fresh install the web client
@@ -188,6 +211,9 @@ func cmdRestart(m *procctl.Manager) error {
 func cmdUpdate(ctx context.Context, m *procctl.Manager) error {
 	log, err := m.Update(ctx)
 	fmt.Println(strings.TrimSpace(log))
+	if errors.Is(err, procctl.ErrAlreadyUpToDate) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

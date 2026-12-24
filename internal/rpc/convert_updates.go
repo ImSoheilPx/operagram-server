@@ -199,6 +199,29 @@ func tgChannelUpdate(viewerUserID int64, event domain.ChannelUpdateEvent) tg.Upd
 			Pts:       event.Pts,
 			PtsCount:  event.PtsCount,
 		}
+	case domain.ChannelUpdateWidgetData:
+		// In-place channel widget data patch: updateMessageWidgetData carries the
+		// channel peer plus the new public/chat data; the client swaps the widget
+		// data in place without touching edit_date.
+		widget := widgetMediaOf(event.Message.Media)
+		if widget == nil || event.Message.ID <= 0 {
+			return nil
+		}
+		peer := tgPeer(domain.Peer{Type: domain.PeerTypeChannel, ID: event.ChannelID})
+		if peer == nil {
+			return nil
+		}
+		update := &tg.UpdateMessageWidgetData{
+			Peer: peer, MsgID: event.Message.ID, Pts: event.Pts, PtsCount: event.PtsCount,
+		}
+		if widget.PublicData != "" || widget.PublicDataSet {
+			update.SetPublicData(widget.PublicData)
+			update.SetPublicDataHash(widget.PublicDataHash)
+		}
+		if widget.ChatData != "" {
+			update.SetChatData(widget.ChatData)
+		}
+		return update
 	case domain.ChannelUpdateDeleteMessages:
 		if len(event.MessageIDs) == 0 {
 			return nil
@@ -378,6 +401,10 @@ func tgOtherUpdateFromEvent(event domain.UpdateEvent) tg.UpdateClass {
 			if event.Date > 0 {
 				empty.SetDate(event.Date)
 			}
+			// A cleared draft keeps the chat's AI style (enrichDraftMessageEvent).
+			if event.Draft != nil && event.Draft.AIStyle != nil {
+				empty.SetAiStyle(tgAIComposeStyle(*event.Draft.AIStyle))
+			}
 			draft = empty
 		}
 		update := &tg.UpdateDraftMessage{Peer: peer, Draft: draft}
@@ -493,6 +520,30 @@ func tgOtherUpdateFromEvent(event domain.UpdateEvent) tg.UpdateClass {
 			return nil
 		}
 		return tgUpdateMessagePoll(pollPeer, event.Message.ID, media.Poll)
+	case domain.UpdateEventMessageWidgetData:
+		if event.Message.ID <= 0 || event.Message.ID > domain.MaxMessageBoxID {
+			return nil
+		}
+		widgetPeer := event.Message.Peer
+		if widgetPeer.Type == "" || widgetPeer.ID == 0 {
+			widgetPeer = event.Peer
+		}
+		peer := tgPeer(widgetPeer)
+		widget := widgetMediaOf(event.Message.Media)
+		if peer == nil || widget == nil {
+			return nil
+		}
+		update := &tg.UpdateMessageWidgetData{
+			Peer: peer, MsgID: event.Message.ID, Pts: event.Pts, PtsCount: event.PtsCount,
+		}
+		if widget.PublicData != "" || widget.PublicDataSet {
+			update.SetPublicData(widget.PublicData)
+			update.SetPublicDataHash(widget.PublicDataHash)
+		}
+		if widget.ChatData != "" {
+			update.SetChatData(widget.ChatData)
+		}
+		return update
 	case domain.UpdateEventDialogFilter:
 		update := &tg.UpdateDialogFilter{ID: event.FilterID}
 		if event.DialogFilter != nil {
@@ -572,6 +623,18 @@ func channelChatID(chat tg.ChatClass) (int64, bool) {
 }
 
 func tgChannelParticipantForUpdate(selfUserID int64, member domain.ChannelMember) tg.ChannelParticipantClass {
+	if member.UserID == 0 && member.SenderChatID != 0 { // wave3-small: a banned sender channel
+		if member.Status == domain.ChannelMemberKicked {
+			return &tg.ChannelParticipantBanned{
+				Left:         true,
+				Peer:         &tg.PeerChannel{ChannelID: member.SenderChatID},
+				KickedBy:     member.InviterUserID,
+				Date:         member.LeftAt,
+				BannedRights: tgChatBannedRights(member.BannedRights),
+			}
+		}
+		return &tg.ChannelParticipantLeft{Peer: &tg.PeerChannel{ChannelID: member.SenderChatID}}
+	}
 	if member.UserID == 0 {
 		return nil
 	}

@@ -112,15 +112,18 @@ func TestBotAPIInlineCallbackAndWebhookStateRoundTrip(t *testing.T) {
 	config := domain.BotAPIWebhook{
 		BotUserID: bot.ID, URL: "https://example.test/hook", SecretToken: "safe_secret",
 		MaxConnections: 8, AllowedUpdates: []domain.BotAPIUpdateKind{domain.BotAPIUpdateCallbackQuery}, AllowedUpdatesSet: true,
+		Certificate: []byte("-----BEGIN CERTIFICATE-----"), IPAddress: "203.0.113.7",
 	}
 	if err := s.SetBotAPIWebhook(ctx, config, false); err != nil {
 		t.Fatal(err)
 	}
 	stored, found, err := s.BotAPIWebhook(ctx, bot.ID)
 	if err != nil || !found || stored.URL != config.URL || stored.SecretToken != config.SecretToken ||
-		stored.MaxConnections != 8 || len(stored.AllowedUpdates) != 1 {
+		stored.MaxConnections != 8 || len(stored.AllowedUpdates) != 1 ||
+		!bytes.Equal(stored.Certificate, config.Certificate) || stored.IPAddress != "203.0.113.7" {
 		t.Fatalf("webhook=%#v found=%v err=%v", stored, found, err)
 	}
+	config.Certificate, config.IPAddress = nil, ""
 	config.URL = "https://example.test/reconfigured"
 	config.AllowedUpdates = nil
 	config.AllowedUpdatesSet = false
@@ -128,7 +131,8 @@ func TestBotAPIInlineCallbackAndWebhookStateRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	stored, found, err = s.BotAPIWebhook(ctx, bot.ID)
-	if err != nil || !found || stored.URL != config.URL || len(stored.AllowedUpdates) != 1 || stored.AllowedUpdates[0] != domain.BotAPIUpdateCallbackQuery {
+	if err != nil || !found || stored.URL != config.URL || len(stored.AllowedUpdates) != 1 || stored.AllowedUpdates[0] != domain.BotAPIUpdateCallbackQuery ||
+		stored.Certificate != nil || stored.IPAddress != "" {
 		t.Fatalf("preserved webhook=%#v found=%v err=%v", stored, found, err)
 	}
 	if acquired, err := s.AcquireBotAPIWebhookLease(ctx, bot.ID, "one", time.Minute); err != nil || !acquired {
@@ -207,6 +211,22 @@ func TestBotAPIPollLeaseCrossStoreInstance(t *testing.T) {
 	}
 	if acquired, err := b.AcquireBotAPIPollLease(ctx, bot.ID, "two", time.Minute); err != nil || !acquired {
 		t.Fatalf("successor acquire=%v err=%v", acquired, err)
+	}
+	// A newer getUpdates takes the lease over; the older one's renewal fails.
+	if err := a.TakeOverBotAPIPollLease(ctx, bot.ID, "three", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if renewed, err := b.RenewBotAPIPollLease(ctx, bot.ID, "two", time.Minute); err != nil || renewed {
+		t.Fatalf("taken-over renew=%v err=%v", renewed, err)
+	}
+	if renewed, err := a.RenewBotAPIPollLease(ctx, bot.ID, "three", time.Minute); err != nil || !renewed {
+		t.Fatalf("owner renew=%v err=%v", renewed, err)
+	}
+	if err := a.ReleaseBotAPIPollLease(ctx, bot.ID, "three"); err != nil {
+		t.Fatal(err)
+	}
+	if renewed, err := b.RenewBotAPIPollLease(ctx, bot.ID, "two", time.Minute); err != nil || renewed {
+		t.Fatalf("renew of a released lease=%v err=%v", renewed, err)
 	}
 }
 
@@ -471,5 +491,99 @@ func TestBotAPIEphemeralEnvelopeRoundTrip(t *testing.T) {
 	if err != nil || len(rows) != 2 || rows[0].SourcePts != 0 || rows[0].Ephemeral == nil ||
 		rows[0].Ephemeral.Message.Content.Message != "/private" || rows[1].Ephemeral.Message.Content.Message != "edited" {
 		t.Fatalf("rows=%+v err=%v", rows, err)
+	}
+}
+
+// The pre_checkout_query payload has to survive a real round trip. It has no peer,
+// message or pts, so nothing about the generic message columns can carry it, and a
+// store that silently drops it breaks every payment: the bot is never asked, the
+// 10 second gate closes, and the payer gets PAYMENT_FAILED.
+func TestBotAPIUpdatePreCheckoutRoundTrip(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	suffix := randomSuffix(t)
+
+	users := NewUserStore(pool)
+	botUser, err := users.Create(ctx, domain.User{
+		AccessHash: 941, Phone: "+1941" + suffix + "01", FirstName: "PreCheckoutBot",
+	})
+	if err != nil {
+		t.Fatalf("create bot user: %v", err)
+	}
+	payerUser, err := users.Create(ctx, domain.User{
+		AccessHash: 942, Phone: "+1942" + suffix + "01", FirstName: "PreCheckoutPayer",
+	})
+	if err != nil {
+		t.Fatalf("create payer: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+INSERT INTO bots (bot_user_id, owner_user_id, token_secret)
+VALUES ($1, $1, 'precheckout-test-secret')
+ON CONFLICT (bot_user_id) DO NOTHING`, botUser.ID); err != nil {
+		t.Fatalf("seed bot: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM bot_api_updates WHERE bot_user_id = $1", botUser.ID)
+		_, _ = pool.Exec(ctx, "DELETE FROM bots WHERE bot_user_id = $1", botUser.ID)
+	})
+
+	store := NewBotAPIUpdateStore(pool)
+	now := int(time.Now().Unix())
+	first := &domain.BotPreCheckoutQuery{
+		ID: 9001, BotUserID: botUser.ID, UserID: payerUser.ID,
+		Currency: "XTR", TotalAmount: 100, Payload: "pre-" + suffix,
+	}
+	_, created, err := store.EnqueueBotAPIUpdate(ctx, domain.EnqueueBotAPIUpdateRequest{
+		BotUserID: botUser.ID, Kind: domain.BotAPIUpdatePreCheckoutQuery, Date: now, PreCheckout: first,
+	})
+	if err != nil || !created {
+		t.Fatalf("enqueue = created %v, err %v, want created", created, err)
+	}
+
+	list, err := store.ListBotAPIUpdates(ctx, botUser.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("queued updates = %d, want 1", len(list))
+	}
+	if list[0].PreCheckout == nil {
+		t.Fatal("the pre-checkout payload did not survive the round trip")
+	}
+	got := *list[0].PreCheckout
+	if got.ID != first.ID || got.BotUserID != botUser.ID || got.UserID != payerUser.ID ||
+		got.Currency != "XTR" || got.TotalAmount != 100 || got.Payload != first.Payload {
+		t.Fatalf("payload = %+v, want %+v", got, *first)
+	}
+
+	// Two questions for the same bot must stay two updates: with no peer, message
+	// or pts to tell them apart, the deduplication key collapses them otherwise.
+	second := &domain.BotPreCheckoutQuery{
+		ID: 9002, BotUserID: botUser.ID, UserID: payerUser.ID,
+		Currency: "XTR", TotalAmount: 250, Payload: "pre2-" + suffix,
+	}
+	_, created, err = store.EnqueueBotAPIUpdate(ctx, domain.EnqueueBotAPIUpdateRequest{
+		BotUserID: botUser.ID, Kind: domain.BotAPIUpdatePreCheckoutQuery, Date: now, PreCheckout: second,
+	})
+	if err != nil || !created {
+		t.Fatalf("second enqueue = created %v, err %v, want created", created, err)
+	}
+	list, err = store.ListBotAPIUpdates(ctx, botUser.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("list again: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("queued updates = %d, want 2 distinct questions", len(list))
+	}
+
+	// A replay of the same query must not duplicate it.
+	_, created, err = store.EnqueueBotAPIUpdate(ctx, domain.EnqueueBotAPIUpdateRequest{
+		BotUserID: botUser.ID, Kind: domain.BotAPIUpdatePreCheckoutQuery, Date: now, PreCheckout: second,
+	})
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if created {
+		t.Fatal("replaying the same pre-checkout query created a duplicate")
 	}
 }

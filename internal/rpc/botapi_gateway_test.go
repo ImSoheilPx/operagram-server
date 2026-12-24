@@ -221,7 +221,7 @@ func TestBotAPISendMessageToSupergroupChatID(t *testing.T) {
 		Keyboard: [][]domain.MarkupButton{{{Type: domain.MarkupButtonText, Text: "Help"}}},
 		Resize:   true,
 	}
-	msg, err := r.BotAPISendMessage(ctx, bot.ID, chatID, "hello Group1 from bot api", nil, replyKeyboard, false, false, 0)
+	msg, err := r.BotAPISendMessage(ctx, bot.ID, chatID, "hello Group1 from bot api", nil, replyKeyboard, domain.BotAPISendOptions{})
 	if err != nil {
 		t.Fatalf("BotAPISendMessage: %v", err)
 	}
@@ -254,9 +254,10 @@ func TestBotAPIRichMessagePrivateSendEditAndPlainReplacement(t *testing.T) {
 	markup := &domain.MessageReplyMarkup{Type: domain.MessageReplyMarkupInline, Inline: [][]domain.MarkupButton{{{
 		Type: domain.MarkupButtonCallback, Text: "Info", Data: []byte("menu:info"),
 	}}}}
+	botAPITestStartBot(t, fixture.router, fixture.owner.ID, fixture.bot.ID)
 	sent, err := fixture.router.BotAPISendRichMessage(fixture.ctx, fixture.bot.ID, fixture.owner.ID, domain.BotAPIRichMessageInput{
 		HTML: `<h4>Admin</h4><p>Status: active</p>`, SkipEntityDetection: true,
-	}, markup, false, false, 0, 0)
+	}, markup, domain.BotAPISendOptions{})
 	if err != nil {
 		t.Fatalf("BotAPISendRichMessage: %v", err)
 	}
@@ -310,7 +311,7 @@ func TestBotAPIRichMessageSupergroupSendAndEdit(t *testing.T) {
 	}}}}
 	sent, err := fixture.router.BotAPISendRichMessage(fixture.ctx, fixture.bot.ID, chatID, domain.BotAPIRichMessageInput{
 		HTML: `<h4>Group menu</h4><p>Status: active</p>`, SkipEntityDetection: true,
-	}, markup, false, false, 0, 0)
+	}, markup, domain.BotAPISendOptions{})
 	if err != nil {
 		t.Fatalf("BotAPISendRichMessage channel: %v", err)
 	}
@@ -358,7 +359,7 @@ func privateBotAPIHistory(t *testing.T, fixture botAPIReceiveFixture, ownerID, p
 func TestBotAPISendMessageRejectsUnsupportedNegativeChatID(t *testing.T) {
 	r := New(Config{}, Deps{}, zaptest.NewLogger(t), clock.System)
 
-	_, err := r.BotAPISendMessage(context.Background(), 1234, -42, "hello", nil, nil, false, false, 0)
+	_, err := r.BotAPISendMessage(context.Background(), 1234, -42, "hello", nil, nil, domain.BotAPISendOptions{})
 	if err == nil || !strings.Contains(err.Error(), "CHAT_ID_INVALID") {
 		t.Fatalf("BotAPISendMessage err = %v, want CHAT_ID_INVALID", err)
 	}
@@ -369,7 +370,7 @@ func TestBotAPISendMessageMissingSupergroupReturnsChatIDInvalid(t *testing.T) {
 	r := New(Config{}, Deps{Channels: channelService}, zaptest.NewLogger(t), clock.System)
 
 	chatID := -botAPIChannelChatIDBase - 9999
-	_, err := r.BotAPISendMessage(context.Background(), 1234, chatID, "hello", nil, nil, false, false, 0)
+	_, err := r.BotAPISendMessage(context.Background(), 1234, chatID, "hello", nil, nil, domain.BotAPISendOptions{})
 	if err == nil || !strings.Contains(err.Error(), "CHAT_ID_INVALID") {
 		t.Fatalf("BotAPISendMessage err = %v, want CHAT_ID_INVALID", err)
 	}
@@ -614,6 +615,7 @@ type botAPIReceiveFixture struct {
 	router   *Router
 	channels *appchannels.Service
 	messages *appmessages.Service
+	users    *memory.UserStore
 }
 
 func newBotAPIReceiveFixture(t *testing.T, botChatHistory bool) botAPIReceiveFixture {
@@ -663,5 +665,6 @@ func newBotAPIReceiveFixture(t *testing.T, botChatHistory bool) botAPIReceiveFix
 		router:   router,
 		channels: channelsService,
 		messages: messagesService,
+		users:    userStore,
 	}
 }

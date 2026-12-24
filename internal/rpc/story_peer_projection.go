@@ -68,6 +68,7 @@ func (r *Router) applyStoryMaxIDsToChats(ctx context.Context, viewerUserID int64
 
 func (r *Router) tgMessagesDialogs(ctx context.Context, viewerUserID int64, list domain.DialogList) tg.MessagesDialogsClass {
 	list = r.withDialogNotifySettings(ctx, viewerUserID, list)
+	list = r.withDialogAIChatStyles(ctx, viewerUserID, list)
 	out := tgMessagesDialogs(viewerUserID, list)
 	switch v := out.(type) {
 	case *tg.MessagesDialogs:
@@ -80,6 +81,7 @@ func (r *Router) tgMessagesDialogs(ctx context.Context, viewerUserID int64, list
 
 func (r *Router) tgPeerDialogs(ctx context.Context, viewerUserID int64, list domain.DialogList, st domain.UpdateState) *tg.MessagesPeerDialogs {
 	list = r.withDialogNotifySettings(ctx, viewerUserID, list)
+	list = r.withDialogAIChatStyles(ctx, viewerUserID, list)
 	out := tgPeerDialogs(viewerUserID, list, st)
 	r.applyPeerReadModels(ctx, viewerUserID, out.Users, out.Chats)
 	return out
@@ -113,6 +115,7 @@ func (r *Router) tgResolvedChannelPeerWithStories(ctx context.Context, viewerUse
 
 func (r *Router) tgGlobalChannelMessages(ctx context.Context, viewerUserID int64, history domain.ChannelHistory) tg.MessagesMessagesClass {
 	r.maybeEnqueueExpiredChannelWebPageResolves(viewerUserID, history.Messages)
+	history.Messages = r.unlockPaidMediaChannelMessages(ctx, viewerUserID, history.Messages) // wave3-paidmedia
 	out := tgGlobalChannelMessages(viewerUserID, history)
 	r.applyPeerReadModelsToMessages(ctx, viewerUserID, out)
 	return out
@@ -120,6 +123,7 @@ func (r *Router) tgGlobalChannelMessages(ctx context.Context, viewerUserID int64
 
 func (r *Router) tgMessagesMessages(ctx context.Context, viewerUserID int64, list domain.MessageList) tg.MessagesMessagesClass {
 	r.maybeEnqueueExpiredPrivateWebPageResolves(list.Messages)
+	list.Messages = r.unlockPaidMediaMessages(ctx, viewerUserID, list.Messages) // wave3-paidmedia
 	out := tgMessagesMessages(viewerUserID, list)
 	r.applyPeerReadModelsToMessages(ctx, viewerUserID, out)
 	return out
@@ -127,6 +131,7 @@ func (r *Router) tgMessagesMessages(ctx context.Context, viewerUserID int64, lis
 
 func (r *Router) tgChannelHistoryMessages(ctx context.Context, viewerUserID int64, history domain.ChannelHistory) tg.MessagesMessagesClass {
 	r.maybeEnqueueExpiredChannelWebPageResolves(viewerUserID, history.Messages)
+	history.Messages = r.unlockPaidMediaChannelMessages(ctx, viewerUserID, history.Messages) // wave3-paidmedia
 	out := tgChannelHistoryMessages(viewerUserID, history)
 	if linked, ok := r.linkedDiscussionChat(ctx, viewerUserID, history.Channel.ID); ok {
 		switch value := out.(type) {
@@ -212,6 +217,7 @@ func (r *Router) tgStoryReactionUpdates(ctx context.Context, viewerUserID int64,
 }
 
 func (r *Router) tgUpdatesDifference(ctx context.Context, viewerUserID int64, diff domain.UpdateDifference) tg.UpdatesDifferenceClass {
+	diff = r.unlockPaidMediaDifference(ctx, viewerUserID, diff) // wave3-paidmedia
 	out := tgUpdatesDifference(viewerUserID, diff)
 	switch v := out.(type) {
 	case *tg.UpdatesDifference:
@@ -223,6 +229,7 @@ func (r *Router) tgUpdatesDifference(ctx context.Context, viewerUserID int64, di
 }
 
 func (r *Router) tgChannelDifference(ctx context.Context, viewerUserID int64, diff domain.ChannelDifference) tg.UpdatesChannelDifferenceClass {
+	diff = r.unlockPaidMediaChannelDifference(ctx, viewerUserID, diff) // wave3-paidmedia
 	out := tgChannelDifference(viewerUserID, diff)
 	switch v := out.(type) {
 	case *tg.UpdatesChannelDifference:
@@ -561,6 +568,7 @@ func appendUniqueTGChats(base []tg.ChatClass, extra ...tg.ChatClass) []tg.ChatCl
 func (r *Router) applyPeerReadModels(ctx context.Context, viewerUserID int64, users []tg.UserClass, chats []tg.ChatClass) {
 	r.applyStoryMaxIDsToPeerObjects(ctx, viewerUserID, users, chats)
 	r.applyPeerIdentitiesToPeerObjects(ctx, users, chats)
+	r.applyNewsSubscriptionsToChats(ctx, viewerUserID, chats)
 }
 
 func (r *Router) applyPeerIdentitiesToPeerObjects(ctx context.Context, users []tg.UserClass, chats []tg.ChatClass) {

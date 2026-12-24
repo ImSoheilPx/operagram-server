@@ -166,14 +166,6 @@
   note: Telegram Passport.
 
 # --- P1: clients call these in normal use -----------------------------------
-- match: payments.deleteStarGift
-  status: planned
-  priority: P1
-  note: Layer 232 "delete gift"; postponed in the 232 update.
-- match: account.setMainProfileTab
-  status: planned
-  priority: P1
-  note: Profile tab chosen by the owner (posts / gifts / media).
 - match: account.getAutoSaveSettings
   status: planned
   priority: P1
@@ -214,15 +206,19 @@
 - match: payments.getStarsTopupOptions
   status: planned
   priority: P2
-  note: Buy Stars screen; the Stars economy exists, the store options do not.
+  note: Top Up Balance packages of the crypto payment receiver (USD); empty while crypto payments are off.
 - match: payments.getStarsGiftOptions
   status: planned
   priority: P2
-  note: Gift Stars screen.
+  note: Gift Stars packages of the crypto payment receiver (USD); empty while crypto payments are off.
 - match: payments.getPaymentForm
   status: planned
   priority: P2
-  note: Bot invoices (Stars); fiat providers are out of scope.
+  note: Bot invoices in Stars; Stars top-up/gift open the server's crypto checkout page; card providers are out of scope.
+- match: payments.sendPaymentForm
+  status: planned
+  priority: P3
+  note: Settles bot Stars invoices and the crypto Top Up / gift checkout; card checkout answers NOT_IMPLEMENTED (out of scope).
 - match: payments.sendStarsForm
   status: planned
   priority: P2
@@ -231,18 +227,10 @@
   status: planned
   priority: P2
   note: Receipt of a paid invoice.
-- match: messages.getExtendedMedia
-  status: planned
-  priority: P2
-  note: Paid media in channels.
 - match: messages.sendPaidReaction
   status: planned
   priority: P2
-  note: Star reactions on channel posts.
-- match: messages.togglePaidReactionPrivacy
-  status: planned
-  priority: P2
-  note: Pair of messages.sendPaidReaction.
+  note: Star reactions on channel posts (internal Stars); NOT_IMPLEMENTED only without the channel paid-reaction store.
 - match: contacts.getSaved
   status: planned
   priority: P2
@@ -259,18 +247,6 @@
   status: planned
   priority: P2
   note: Block from the replies/comments bot.
-- match: stickers.changeSticker
-  status: planned
-  priority: P2
-  note: Edit emoji/keywords of a sticker in your set.
-- match: stickers.replaceSticker
-  status: planned
-  priority: P2
-  note: Replace a sticker in your set.
-- match: stickers.setStickerSetThumb
-  status: planned
-  priority: P2
-  note: Custom thumbnail for your sticker set.
 - match: account.uploadRingtone
   status: planned
   priority: P2
@@ -279,10 +255,6 @@
   status: planned
   priority: P2
   note: Custom notification sounds.
-- match: account.uploadWallPaper
-  status: planned
-  priority: P2
-  note: Custom chat wallpaper from a photo.
 - match: phone.inviteToGroupCall
   status: planned
   priority: P2
@@ -353,22 +325,10 @@
   status: planned
   priority: P3
   note: Giveaways.
-- match: messages.getFactCheck
-  status: planned
-  priority: P3
-  note: Fact checks on channel posts (gramsrv has an implementation to look at).
-- match: messages.editFactCheck
-  status: planned
-  priority: P3
-  note: Fact checks.
-- match: messages.deleteFactCheck
-  status: planned
-  priority: P3
-  note: Fact checks.
 - match: payments.getBankCardData
   status: planned
   priority: P3
-  note: Card number detection in messages.
+  note: Card brand detection from the number prefix, served locally.
 - match: messages.summarizeText
   status: planned
   priority: P3
@@ -378,9 +338,7 @@
   priority: P3
   note: Needs the translation backend.
 - match: messages.composeRichMessageWithAI
-  status: planned
-  priority: P3
-  note: Needs an AI backend.
+  note: Rewrites/translates the text blocks of a rich message keeping formatting, or writes one from a prompt (Premium; needs an AI provider, e.g. deploy/llm).
 - match: users.suggestBirthday
   status: planned
   priority: P3
@@ -389,37 +347,137 @@
   status: planned
   priority: P3
   note: Screenshot notice in secret chats.
+- match: messages.getShareThemeBackdrops
+  priority: P3
+  note: Empty backdrop catalog (no server palettes); answering at all stops the iOS QR studio retrying a 500 every 2 s.
+- match: messages.setShareTheme
+  status: planned
+  priority: P2
+  note: Saves the profile QR/share look picked in the iOS QR studio; iOS retries the 500 every 2 s until it is served.
+
+# --- Layers 234-237 (2026-12-09, operagram-td v1.9.0) --------------------------
+- match: feed.getFeed
+  note: 'News Added tab (filter 0): news-only subscriptions plus member broadcast channels of the chosen folders, newest first; other filters are empty.'
+- match: feed.readFeed
+  note: News Added tab read mark; also marks the member source channels read.
+- match: feed.getForYou
+  note: 'News For You: recent posts of public channels ranked by freshness, reach, reactions, interests and channel affinity; no repeats within a scroll session; query = search.'
+- match: feed.getSettings
+  note: News settings, stored per account.
+- match: feed.setSelectedTab
+  note: 'News settings: the open tab, stored per account.'
+- match: feed.setExpandedView
+  note: 'News settings: expanded view, stored per account.'
+- match: feed.setForYouSettings
+  note: 'News settings: For You translation languages, stored per account.'
+- match: feed.getHiddenChannels
+  note: Channels hidden from For You, stored per account (the query filter is not applied yet).
+- match: feed.setChannelHidden
+  note: Hide a channel from For You, stored per account.
+- match: feed.getInterestCategories
+  note: For You interest categories (server catalog, en/uk/ru titles), matched to channels by title and description keywords.
+- match: feed.setInterestCategories
+  note: For You interest categories, stored per account; unknown ids dropped.
+- match: feed.likePost
+  note: For You like, stored per account; raises the channel in the ranking.
+- match: feed.dislikePost
+  note: For You "not interested", stored per account; drops the post and lowers the channel.
+- match: messages.reportFeedEvents
+  note: Feed telemetry; opened posts/channels/links raise the channel's For You affinity, the raw events are not stored.
+- match: feed.translatePosts
+  status: planned
+  priority: P3
+  note: Answers TRANSLATIONS_DISABLED; needs the translation backend.
+- match: feed.getSponsoredMessages
+  note: No ads in News (sponsoredMessagesEmpty).
+- match: channels.editChannelNews
+  note: Move a public broadcast channel between the chat list and News (news-only subscription, channel.in_news).
+- match: messages.getTranscriptionModels
+  note: On-device speech models (tinyasr packs, tinylid, Silero VAD, tinypar) from upstream tinyasr (GPL-3.0), fetched by the server into blob storage; newest stored record per line for the client's library version, empty while none.
+- match: messages.transcribeAudio
+  note: Self-hosted whisper.cpp (TELESRV_ASR_URL, deploy/whisper/); voice notes and round videos, cached per document.
+- match: messages.rateTranscribedAudio
+  note: Acknowledged only; nothing trains on the votes.
+- match: messages.getVoipModels
+  note: Opus 1.6.1 DNN weights (DRED + deep PLC) bundled in the binary and seeded as a system document.
+- match: messages.reportNotSpam
+  status: planned
+  priority: P1
+  note: 'Spam flag on dialogs/peerSettings: "not spam" button.'
+- match: bots.getProfileWidgetPublicData
+  status: planned
+  priority: P1
+  note: HTML bot profile pages (tdesktop 7.5).
+- match: bots.getProfileWidgetQueryAnswer
+  status: planned
+  priority: P1
+  note: 'HTML bot profile pages: widget queries.'
+- match: bots.editProfileWidgetData
+  status: planned
+  priority: P1
+  note: 'HTML bot profile pages: bot edits its widget.'
+- match: bots.editProfileWidgetChatData
+  status: planned
+  priority: P1
+  note: 'HTML bot profile pages: per-chat widget data.'
+- match: bots.setBotSettings
+  status: planned
+  priority: P2
+  note: Bot settings from the bot profile.
+- match: messages.inviteUsersToBot
+  status: planned
+  priority: P2
+  note: Invite users to a bot (NOT_IMPLEMENTED in gramsrv too).
+- match: aicompose.setChatStyle
+  note: AI writing style per chat (Premium), synced to other sessions through the chat's draft (ai_style).
+- match: payments.getResaleStarGiftsMerged
+  status: planned
+  priority: P2
+  note: Resale gifts across collections.
+- match: payments.buyStarGiftOnchain
+  status: skip
+  note: TON decision pending (on-chain gifts).
+- match: payments.sendStarGiftOnchainOffer
+  status: skip
+  note: TON decision pending (on-chain gifts).
+- match: payments.acceptStarGiftOnchainOffer
+  status: skip
+  note: TON decision pending (on-chain gifts).
+- match: payments.declineStarGiftOnchainOffer
+  status: skip
+  note: TON decision pending (on-chain gifts).
+- match: payments.cancelStarGiftOnchainOffer
+  status: skip
+  note: TON decision pending (on-chain gifts).
+- match: payments.cancelStarGiftOnchainSale
+  status: skip
+  note: TON decision pending (on-chain gifts).
+- match: payments.updateStarGiftOnchainPrice
+  status: skip
+  note: TON decision pending (on-chain gifts).
+- match: payments.withdrawStarsRevenueToWallet
+  status: skip
+  note: TON decision pending (Stars revenue to a TON wallet).
+- match: account.requestSimBind
+  status: skip
+  note: SIM binding (mobile carrier check); our servers sign in by email, no SMS.
+- match: account.confirmSimBind
+  status: skip
+  note: SIM binding (mobile carrier check); our servers sign in by email, no SMS.
+- match: account.requestSimBindOutbound
+  status: skip
+  note: SIM binding (mobile carrier check); our servers sign in by email, no SMS.
+- match: account.confirmSimBindOutbound
+  status: skip
+  note: SIM binding (mobile carrier check); our servers sign in by email, no SMS.
+- match: account.getSimBindState
+  status: skip
+  note: SIM binding (mobile carrier check); our servers sign in by email, no SMS.
+- match: account.reportSimState
+  status: skip
+  note: SIM binding (mobile carrier check); our servers sign in by email, no SMS.
+- match: account.reportSimBindDiagnostics
+  status: skip
+  note: SIM binding (mobile carrier check); our servers sign in by email, no SMS.
 
 # --- Layer 233 (2026-11-08) -------------------------------------------------
-- match: messages.transcribeAudioFile
-  status: planned
-  priority: P2
-  note: Layer 233 transcription of an uploaded audio file; messages.transcribeAudio for voice messages already works.
-- match: messages.getTranscriptionLangs
-  status: planned
-  priority: P2
-  note: Layer 233 list of languages for audio transcription; pair of messages.transcribeAudioFile.
-- match: messages.getBotWidgetQueryAnswer
-  status: planned
-  priority: P3
-  note: Layer 233 bot message widgets (HTML widgets in messages); a new bot platform feature, not used by the clients yet.
-- match: messages.setBotWidgetQueryAnswer
-  status: planned
-  priority: P3
-  note: Layer 233 bot message widgets; bot side of messages.getBotWidgetQueryAnswer.
-- match: messages.editMessageWidgetData
-  status: planned
-  priority: P3
-  note: Layer 233 bot message widgets; updates a widget's data (emits updateMessageWidgetData, never to Layers 225-232).
-- match: messages.editInlineBotMessageWidgetData
-  status: planned
-  priority: P3
-  note: Layer 233 bot message widgets in inline messages.
-- match: messages.editWidgetData
-  status: planned
-  priority: P3
-  note: Layer 233 shared widget data by widget id.
-- match: messages.getWidgetPublicData
-  status: planned
-  priority: P3
-  note: Layer 233 public data of a message widget.

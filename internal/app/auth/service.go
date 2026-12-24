@@ -18,6 +18,7 @@ import (
 	mtcrypto "github.com/owpengram/owpengram-td/crypto"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/geoip"
 	"telesrv/internal/identity"
 	"telesrv/internal/otpdelivery"
 	"telesrv/internal/store"
@@ -144,10 +145,16 @@ type Service struct {
 	// emailSignupPhonePrefixes 是 SignUp 时随机挑选的账号展示号码号段前缀
 	// 列表（domain.NewEmailSignupDisplayPhone）；与 emailSignupEnabled 本身
 	// 用的合成 wire 号码前缀（固定 "888"，见 domain.EncodeEmailPhone）无关。
-	// 为空时退回默认 "888"。
+	// 为空时退回默认 "0"（domain.AnonymousPhonePrefix）。
 	emailSignupPhonePrefixes []string
+	// emailDomains (TELESRV_EMAIL_ALLOWED_DOMAINS) gates which email domains
+	// may create a new email-signup account; empty allows all. Existing
+	// accounts sign in regardless.
+	emailDomains domain.EmailDomainAllowlist
 	// premiumGrantMonths 是新注册账号默认赠送的会员月数；0 表示关闭赠送。
 	premiumGrantMonths int
+	// geo resolves {{location}} in login notices; nil leaves it as the IP.
+	geo geoip.Resolver
 	// starsGuard, when set (WithStarsGrantGuard), lets SignUp withhold the
 	// Stars starting grant for a device+IP fingerprint that already
 	// received one on a different account. nil skips the check entirely.
@@ -170,11 +177,28 @@ type Service struct {
 	// per-method) because the login-code message never varies by channel.
 	loginCodeMessageIdentity   *identity.Store
 	loginCodeMessageEnvDefault string
+	// autoSubscribeJoiner/IDs join every newly registered account into the
+	// configured channels (best effort). nil or empty disables it.
+	autoSubscribeJoiner AutoSubscribeJoiner
+	autoSubscribeIDs    []int64
 }
 
 type loginEmailStore interface {
 	LoginEmailByPhone(ctx context.Context, phone string) (string, bool, error)
 	SetLoginEmail(ctx context.Context, userID int64, email string) error
+}
+
+// loginEmailOwnerLookup is the optional loginEmailStore capability that finds
+// the account whose login email is a given address (account.Service).
+type loginEmailOwnerLookup interface {
+	LoginEmailOwner(ctx context.Context, email string) (int64, bool, error)
+}
+
+// loginEmailAvailability is the optional loginEmailStore capability
+// (account.Service) that reports whether email may become userID's login
+// email (userID 0: a new account), without writing anything.
+type loginEmailAvailability interface {
+	LoginEmailAvailable(ctx context.Context, userID int64, email string) error
 }
 
 type LoginEmailOptions struct {
@@ -196,6 +220,27 @@ type Option func(*Service)
 // WithLoginMessages 在新用户注册成功后写入官方系统账号的首条登录消息与会话摘要。
 // 已有账号的 app 验证码必须在 auth.sendCode/resendCode 阶段通过
 // WithLoginCodeDelivery 持久化，禁止在 signIn 成功后补发。
+// AutoSubscribeJoiner is the channel-join capability the sign-up
+// auto-subscribe hook needs; *channels.Service satisfies it.
+type AutoSubscribeJoiner interface {
+	JoinChannel(ctx context.Context, userID, channelID int64, date int) (domain.CreateChannelResult, error)
+}
+
+// WithAutoSubscribe joins every newly registered account into channelIDs
+// (TELESRV_AUTOSUBSCRIBE_CHANNELS). Ported from gramsrv e14c550d.
+func WithAutoSubscribe(joiner AutoSubscribeJoiner, channelIDs []int64) Option {
+	return func(s *Service) {
+		s.autoSubscribeJoiner = joiner
+		s.autoSubscribeIDs = channelIDs
+	}
+}
+
+// WithGeoIP lets login notices show a country/region for {{location}}. The
+// lookup only runs when the template actually uses {{location}}.
+func WithGeoIP(resolver geoip.Resolver) Option {
+	return func(s *Service) { s.geo = resolver }
+}
+
 func WithLoginMessages(messages store.MessageStore, dialogs store.DialogStore) Option {
 	return func(s *Service) {
 		s.messages = messages
@@ -352,6 +397,14 @@ func WithEmailSignup(enabled bool) Option {
 	}
 }
 
+// WithEmailAllowedDomains restricts new email-signup accounts to these email
+// domains (exact match, see domain.EmailDomainAllowlist). Empty = no limit.
+func WithEmailAllowedDomains(domains []string) Option {
+	return func(s *Service) {
+		s.emailDomains = domain.NewEmailDomainAllowlist(domains)
+	}
+}
+
 // WithEmailSignupPhonePrefixes 设置 SignUp 展示号码随机挑选的号段前缀列表
 // （见 emailSignupPhonePrefixes 字段注释）。
 func WithEmailSignupPhonePrefixes(prefixes []string) Option {
@@ -455,8 +508,13 @@ func (s *Service) UserID(ctx context.Context, authKeyID [8]byte) (int64, bool, e
 		return 0, false, nil
 	}
 	a, found, err := s.auths.ByAuthKey(ctx, authKeyID)
-	if err != nil || !found {
-		return 0, found, err
+	if err != nil {
+		return 0, false, err
+	}
+	if !found {
+		// A key with no login of its own may still be a secondary (media/file
+		// DC) key bound by auth.importAuthorization to a live parent login.
+		return s.importedUserID(ctx, authKeyID)
 	}
 	if a.PasswordPending {
 		// 两步验证未完成：业务鉴权视为未登录，仅允许 auth.checkPassword 继续。
@@ -519,7 +577,7 @@ func (s *Service) CompletePasswordSignIn(ctx context.Context, authKeyID [8]byte,
 	// deliberately skipped the welcome message while password_pending.
 	if a, found, err := s.auths.ByAuthKey(ctx, authKeyID); err == nil && found {
 		if u, found, err := s.users.ByID(ctx, a.UserID); err == nil && found {
-			s.recordWelcomeMessage(ctx, u)
+			s.recordWelcomeMessage(ctx, u, loginClientInfo(a))
 		}
 	}
 	return nil
@@ -553,6 +611,14 @@ func (s *Service) SendCode(ctx context.Context, phone string) (string, error) {
 	}
 	if s.emailSignupEnabled {
 		if email, ok := domain.DecodeEmailPhone(phone); ok {
+			// A new account may only be created with an allowed email
+			// domain (TELESRV_EMAIL_ALLOWED_DOMAINS); an existing account
+			// keeps signing in whatever its domain. PHONE_NUMBER_INVALID is
+			// what the email-signup screens of both clients show as
+			// "invalid email".
+			if !found && !s.emailDomains.Allows(email) {
+				return "", ErrPhoneNumberInvalid
+			}
 			return s.createEmailLoginCode(ctx, phone, email, issuedUserID)
 		}
 		// On an email-signup server new accounts are created by email only.
@@ -561,6 +627,13 @@ func (s *Service) SendCode(ctx context.Context, phone string) (string, error) {
 		// and letting it through would let anyone register made-up numbers.
 		// Existing phone accounts still sign in through the fallback below.
 		if !found {
+			return "", ErrPhoneNumberInvalid
+		}
+		// An existing real-phone account signs in through the login email it
+		// already has bound (resolved below), or by a real SMS code when an SMS
+		// gateway is configured. Without either there is no way to prove
+		// ownership: the phone-code fallback would hand out the fixed dev code.
+		if s.loginEmails == nil && s.phoneCodeSender == nil {
 			return "", ErrPhoneNumberInvalid
 		}
 	}
@@ -579,6 +652,21 @@ func (s *Service) SendCode(ctx context.Context, phone string) (string, error) {
 			return s.createEmailLoginCode(ctx, phone, email, issuedUserID)
 		}
 		if s.requireLoginEmailSetup() {
+			if issuedUserID != 0 {
+				// The setup flow proves nothing about the phone: whoever types
+				// an existing account's number could bind their own email to
+				// it and sign in. An existing account without a login email
+				// proves ownership by a phone code instead. An email-signup
+				// server without an SMS gateway has only the fixed dev code,
+				// so there it cannot sign in on a new device at all -- it binds
+				// an email from a logged-in session or uses QR login. Same
+				// error as an unknown number, so the answer does not reveal
+				// which numbers have accounts.
+				if s.emailSignupEnabled && s.phoneCodeSender == nil {
+					return "", ErrPhoneNumberInvalid
+				}
+				return s.createPhoneCode(ctx, phone, issuedUserID)
+			}
 			return s.createSetupRequiredCode(ctx, phone, issuedUserID)
 		}
 	}
@@ -610,10 +698,35 @@ func (s *Service) currentPhoneOwner(ctx context.Context, phone string) (domain.U
 	}
 	if s.emailSignupEnabled {
 		if email, ok := domain.DecodeEmailPhone(phone); ok {
-			return s.users.ByEmail(ctx, email)
+			return s.accountByEmail(ctx, email)
 		}
 	}
 	return s.users.ByPhone(ctx, phone)
+}
+
+// accountByEmail resolves email sign-in. The account whose signup email it
+// is comes first; otherwise an account registered with a phone number whose
+// login email (the code channel) it is. Those accounts used to be reachable
+// only by typing their number, and their numbers are anonymous placeholders
+// that may change, so the address they verified must reach them too.
+func (s *Service) accountByEmail(ctx context.Context, email string) (domain.User, bool, error) {
+	u, found, err := s.users.ByEmail(ctx, email)
+	if err != nil || found {
+		return u, found, err
+	}
+	lookup, ok := s.loginEmails.(loginEmailOwnerLookup)
+	if !ok || s.loginEmails == nil {
+		return domain.User{}, false, nil
+	}
+	userID, found, err := lookup.LoginEmailOwner(ctx, email)
+	if err != nil || !found || userID == 0 {
+		return domain.User{}, false, err
+	}
+	u, found, err = s.users.ByID(ctx, userID)
+	if err != nil || !found || u.Deleted || u.Bot {
+		return domain.User{}, false, err
+	}
+	return u, true, nil
 }
 
 func (s *Service) issuedOwnerMatches(ctx context.Context, phone string, issuedUserID int64) (bool, error) {
@@ -751,6 +864,12 @@ func (s *Service) rollbackUndeliveredCode(ctx context.Context, phoneCodeHash str
 }
 
 func (s *Service) createSetupRequiredCode(ctx context.Context, phone string, issuedUserID int64) (string, error) {
+	// Login-email setup is only for a number that has no account yet: for an
+	// existing account it would let anyone who knows the number take it over
+	// (see SendCode). Also guards ResendCode re-issuing an old setup record.
+	if issuedUserID != 0 {
+		return "", ErrPhoneNumberInvalid
+	}
 	hash, err := randomHex(8)
 	if err != nil {
 		return "", err
@@ -1321,7 +1440,7 @@ func (s *Service) finishSignIn(ctx context.Context, auth domain.Authorization, e
 	// 2FA accounts only really finish authorizing in CompletePasswordSignIn;
 	// firing the welcome message here too would notify about an attempt that
 	// never actually got past the password check.
-	s.recordWelcomeMessage(ctx, existing)
+	s.recordWelcomeMessage(ctx, existing, loginClientInfo(auth))
 	return existing, domain.Message{}, false, nil
 }
 
@@ -1436,24 +1555,38 @@ func (s *Service) SignUp(ctx context.Context, auth domain.Authorization, phone, 
 	if s.premiumGrantMonths > 0 {
 		newUser.PremiumUntil = int(time.Now().AddDate(0, s.premiumGrantMonths, 0).Unix())
 	}
+	// Email-signup accounts have no phone number of their own to fall back
+	// on — the email they just verified *is* their account identity — so
+	// the "login email" shown in Settings (account_passwords.login_email,
+	// the older recovery-email feature reused for delivery) must be
+	// populated too, or a freshly created account looks like it has none
+	// configured even though it plainly does.
+	loginEmail := ""
+	if rec.VerifiedEmail && strings.TrimSpace(rec.PendingEmail) != "" {
+		loginEmail = rec.PendingEmail
+	} else if newUser.SignupEmail != "" {
+		loginEmail = newUser.SignupEmail
+	}
+	// Check the login email before creating the row: a failure after Create
+	// used to leave an orphan user (row created, auth key never bound) that
+	// still owned the phone/email (EMAIL_IDENTITY_CONTRACT §7).
+	if loginEmail != "" && s.loginEmails != nil {
+		if checker, ok := s.loginEmails.(loginEmailAvailability); ok {
+			if err := checker.LoginEmailAvailable(ctx, 0, loginEmail); err != nil {
+				return domain.User{}, domain.Message{}, err
+			}
+		}
+	}
 	u, err := s.users.Create(ctx, newUser)
 	if err != nil {
 		return domain.User{}, domain.Message{}, err
 	}
-	if rec.VerifiedEmail && strings.TrimSpace(rec.PendingEmail) != "" && s.loginEmails != nil {
-		if err := s.loginEmails.SetLoginEmail(ctx, u.ID, rec.PendingEmail); err != nil {
-			return domain.User{}, domain.Message{}, err
-		}
-	} else if u.SignupEmail != "" && s.loginEmails != nil {
-		// Email-signup accounts have no phone number of their own to fall back
-		// on — the email they just verified *is* their account identity — so
-		// the "login email" shown in Settings (account_passwords.login_email,
-		// the older recovery-email feature reused for delivery) must be
-		// populated too, or a freshly created account looks like it has none
-		// configured even though it plainly does.
-		if err := s.loginEmails.SetLoginEmail(ctx, u.ID, u.SignupEmail); err != nil {
-			return domain.User{}, domain.Message{}, err
-		}
+	if loginEmail != "" && s.loginEmails != nil {
+		// Best effort once the account exists: it is complete without the
+		// login email (its identity is users.phone / users.signup_email), and
+		// failing here would strand the row unbound. Only a race with another
+		// account taking the same address since the check above gets here.
+		_ = s.loginEmails.SetLoginEmail(ctx, u.ID, loginEmail)
 	}
 	if err := s.bind(ctx, auth, u.ID); err != nil {
 		return domain.User{}, domain.Message{}, err
@@ -1482,7 +1615,8 @@ func (s *Service) SignUp(ctx context.Context, auth domain.Authorization, phone, 
 			return domain.User{}, domain.Message{}, err
 		}
 	}
-	s.recordWelcomeMessage(ctx, u)
+	s.recordWelcomeMessage(ctx, u, loginClientInfo(auth))
+	s.autoSubscribe(ctx, u.ID)
 	return u, loginMessage, nil
 }
 
@@ -1589,7 +1723,15 @@ func (s *Service) AcceptLoginToken(ctx context.Context, auth domain.Authorizatio
 
 // LogOut 解绑当前 auth_key 的授权。
 func (s *Service) LogOut(ctx context.Context, authKeyID [8]byte) error {
-	return s.auths.Delete(ctx, authKeyID)
+	if err := s.auths.Delete(ctx, authKeyID); err != nil {
+		return err
+	}
+	// auth.logOut sent on a secondary (imported) connection — TDesktop logs out
+	// every guest DC — drops only that key's import, never its parent login.
+	if imported, ok := s.importedAuthorizations(); ok {
+		return imported.DeleteImported(ctx, authKeyID)
+	}
+	return nil
 }
 
 func (s *Service) Authorization(ctx context.Context, authKeyID [8]byte) (domain.Authorization, bool, error) {
@@ -1802,7 +1944,7 @@ func (s *Service) recordLoginMessage(ctx context.Context, userID int64, code str
 // SignIn/SignInWithEmail), regardless of channel. Best-effort: a failure here
 // must never fail the sign-in itself, since unlike recordLoginMessage it
 // carries no secret the caller needs.
-func (s *Service) recordWelcomeMessage(ctx context.Context, u domain.User) {
+func (s *Service) recordWelcomeMessage(ctx context.Context, u domain.User, client domain.LoginClientInfo) {
 	if s == nil || s.messages == nil || s.dialogs == nil {
 		return
 	}
@@ -1822,7 +1964,18 @@ func (s *Service) recordWelcomeMessage(ctx context.Context, u domain.User) {
 		}
 	}
 	template := domain.ResolveWelcomeMessageTemplate(method, panelOverride, envDefault)
-	body := domain.RenderWelcomeMessageTemplate(template)
+	if client.Location == "" && strings.Contains(template, "{{location}}") {
+		client.Location = s.loginLocation(ctx, client.IP)
+	}
+	body := domain.RenderWelcomeMessageTemplate(template, domain.WelcomeMessageValues{
+		Name:     welcomeMessageName(u),
+		Device:   client.Device,
+		OS:       client.OS,
+		App:      client.App,
+		IP:       client.IP,
+		Location: client.Location,
+		Time:     time.Now().UTC().Format("2006-01-02 15:04:05 UTC"),
+	})
 	msg, err := domain.OfficialWelcomeMessage(u.ID, body, int(time.Now().Unix()))
 	if err != nil {
 		return
@@ -1836,6 +1989,57 @@ func (s *Service) recordWelcomeMessage(ctx context.Context, u domain.User) {
 		TopMessage:     created.ID,
 		TopMessageDate: created.Date,
 	})
+}
+
+// autoSubscribe joins a freshly registered account into the auto-subscribe
+// channels. Strictly best effort: an optional join must never fail sign-up,
+// and "already a participant" / "join request sent" are ordinary outcomes.
+func (s *Service) autoSubscribe(ctx context.Context, userID int64) {
+	if s == nil || s.autoSubscribeJoiner == nil || len(s.autoSubscribeIDs) == 0 || userID == 0 {
+		return
+	}
+	now := int(time.Now().Unix())
+	for _, channelID := range s.autoSubscribeIDs {
+		_, _ = s.autoSubscribeJoiner.JoinChannel(ctx, userID, channelID, now)
+	}
+}
+
+// loginLocationTimeout bounds the GeoIP lookup on the sign-in path.
+const loginLocationTimeout = 1500 * time.Millisecond
+
+// loginLocation is "Country, Region" for ip, or "" (the template then falls
+// back to the IP) when GeoIP is off or has no answer in time.
+func (s *Service) loginLocation(ctx context.Context, ip string) string {
+	ip = strings.TrimSpace(ip)
+	if s.geo == nil || ip == "" {
+		return ""
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, loginLocationTimeout)
+	defer cancel()
+	loc := s.geo.Resolve(lookupCtx, []string{ip})[ip]
+	parts := make([]string, 0, 2)
+	for _, part := range []string{loc.Country, loc.Region} {
+		if part = strings.TrimSpace(part); part != "" && (len(parts) == 0 || parts[0] != part) {
+			parts = append(parts, part)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// welcomeMessageName is the {{name}} of a login notice: first + last name, or
+// empty when the account has neither.
+func welcomeMessageName(u domain.User) string {
+	return strings.TrimSpace(strings.TrimSpace(u.FirstName) + " " + strings.TrimSpace(u.LastName))
+}
+
+// loginClientInfo projects an authorization onto what a login notice shows.
+func loginClientInfo(auth domain.Authorization) domain.LoginClientInfo {
+	return domain.LoginClientInfo{
+		Device: auth.DeviceModel,
+		OS:     auth.SystemVersion,
+		App:    auth.AppVersion,
+		IP:     auth.IP,
+	}
 }
 
 func (s *Service) validateBindTempAuthKey(ctx context.Context, sessionID int64, binding domain.TempAuthKeyBinding) (mtcrypto.BindAuthKeyInner, int, domain.TempAuthKeyBindingResult, error) {
@@ -1968,7 +2172,8 @@ func normalizePhone(phone string) string {
 	return domain.NormalizePhone(phone)
 }
 
-// assignEmailSignupDisplayPhone generates a short "888" display number for a
+// assignEmailSignupDisplayPhone generates a short display number (+0 by
+// default) for a
 // new email-signup account (see domain.NewEmailSignupDisplayPhone),
 // re-rolling on the astronomically unlikely collision with an existing
 // account's phone. maxEmailSignupPhoneAttempts bounds the loop so a store
@@ -1995,13 +2200,14 @@ func (s *Service) assignEmailSignupDisplayPhone(ctx context.Context) (string, er
 }
 
 // randomEmailSignupPhonePrefix picks one entry at random from prefixes,
-// falling back to domain.EmailPhonePrefix ("888") when the list is empty —
+// falling back to the anonymous +0 range (domain.AnonymousPhonePrefix) when
+// the list is empty —
 // config validation requires a non-empty list whenever email signup is
 // enabled, but store-agnostic callers (tests, WithEmailSignupPhonePrefixes
 // simply never called) shouldn't crash for lack of one.
 func randomEmailSignupPhonePrefix(prefixes []string) (string, error) {
 	if len(prefixes) == 0 {
-		return domain.EmailPhonePrefix, nil
+		return domain.AnonymousPhonePrefix, nil
 	}
 	if len(prefixes) == 1 {
 		return prefixes[0], nil

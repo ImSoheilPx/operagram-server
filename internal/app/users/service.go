@@ -95,12 +95,9 @@ const (
 	minUsernameLen      = 5
 	maxUsernameLen      = 32
 	maxProfileNameRunes = 64
-	// bio 长度双档，对齐 appConfig about_length_limit_default=70 /
-	// about_length_limit_premium=140；客户端按 self premium flag 选档，
-	// 服务端档位必须 ≥ 客户端宣告档位。
-	maxProfileAboutRunes        = 70
-	maxProfileAboutRunesPremium = 140
-	maxBatchUsers               = 1000
+	// bio 长度双档 comes from domain.CurrentPremiumLimits().AboutLength
+	// (TELESRV_ABOUT_LENGTH_LIMIT_*, advertised as about_length_limit_*).
+	maxBatchUsers = 1000
 	// A dense fan-out materializes one complete domain.User per viewer/owner
 	// cell in both the result and the batch cache. Bound the retained graph.
 	maxBatchViewerProjectionCells = 131072
@@ -301,8 +298,13 @@ func (s *Service) CheckUsername(ctx context.Context, userID int64, username stri
 		return false, err
 	}
 	username = normalizeUsername(username)
-	if !validUsername(username) {
+	if !validUsername(username) || (!self.Bot && domain.BotOnlyUsername(username)) {
 		return false, domain.ErrUsernameInvalid
+	}
+	// A config.ReservedUsernames name is reported as taken (UpdateUsername
+	// refuses it), except to the account that already holds it.
+	if s.reserved.Contains(username) && !strings.EqualFold(self.Username, username) {
+		return false, nil
 	}
 	return s.checkUsernameAvailable(ctx, self.ID, username)
 }
@@ -320,6 +322,18 @@ func (s *Service) checkUsernameAvailable(ctx context.Context, selfID int64, user
 
 // UpdateUsername 修改当前用户的主 username。空字符串表示删除 username。
 func (s *Service) UpdateUsername(ctx context.Context, userID int64, username string) (domain.User, error) {
+	return s.updateUsername(ctx, userID, username, true)
+}
+
+// AdminUpdateUsername is UpdateUsername for the admin panel/API: an operator
+// may assign a config.ReservedUsernames name on purpose (see
+// domain.ReservedUsernameSet), so the reserved list is not consulted. Syntax
+// and occupied checks still apply.
+func (s *Service) AdminUpdateUsername(ctx context.Context, userID int64, username string) (domain.User, error) {
+	return s.updateUsername(ctx, userID, username, false)
+}
+
+func (s *Service) updateUsername(ctx context.Context, userID int64, username string, enforceReserved bool) (domain.User, error) {
 	self, err := s.loadSelf(ctx, userID)
 	if err != nil {
 		return domain.User{}, err
@@ -334,7 +348,9 @@ func (s *Service) UpdateUsername(ctx context.Context, userID int64, username str
 		return s.projectOne(ctx, self.ID, self)
 	}
 	if username != "" {
-		if !validUsername(username) || s.reserved.Contains(username) {
+		// Names ending in "bot" are for bots only, admin-assigned or not.
+		if !validUsername(username) || (!self.Bot && domain.BotOnlyUsername(username)) ||
+			(enforceReserved && s.reserved.Contains(username)) {
 			return domain.User{}, domain.ErrUsernameInvalid
 		}
 		ok, err := s.checkUsernameAvailable(ctx, self.ID, username)
@@ -374,11 +390,10 @@ func (s *Service) UpdateProfile(ctx context.Context, userID int64, update domain
 	if firstName == "" || utf8.RuneCountInString(firstName) > maxProfileNameRunes || utf8.RuneCountInString(lastName) > maxProfileNameRunes {
 		return domain.User{}, domain.ErrFirstNameInvalid
 	}
-	aboutLimit := maxProfileAboutRunes
-	if self.PremiumActiveAt(time.Now().Unix()) {
-		aboutLimit = maxProfileAboutRunesPremium
-	}
-	if utf8.RuneCountInString(about) > aboutLimit {
+	// Only a changed bio is checked: an account whose Premium expired keeps
+	// its longer bio and can still edit its name without shortening it.
+	aboutLimit := domain.CurrentPremiumLimits().AboutLength.For(self.PremiumActiveAt(time.Now().Unix()))
+	if about != self.About && utf8.RuneCountInString(about) > aboutLimit {
 		return domain.User{}, domain.ErrAboutTooLong
 	}
 	if firstName == self.FirstName && lastName == self.LastName && about == self.About {

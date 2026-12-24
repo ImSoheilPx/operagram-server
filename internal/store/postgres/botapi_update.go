@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -36,6 +37,10 @@ func (s *BotAPIUpdateStore) SetBotAPIWebhook(ctx context.Context, config domain.
 			}
 		}
 	}
+	var certificate []byte
+	if len(config.Certificate) > 0 {
+		certificate = config.Certificate
+	}
 	if _, err := s.db.Exec(ctx, `
 WITH policy AS (
   SELECT CASE WHEN $6::boolean THEN $5::text[]
@@ -45,13 +50,15 @@ WITH policy AS (
   INSERT INTO bot_api_webhooks (
     bot_user_id, url, secret_token, max_connections, allowed_updates,
     failure_count, last_error_date, last_error_message, next_attempt_at,
-    delivery_owner, delivery_expires_at, updated_at
+    delivery_owner, delivery_expires_at, updated_at, certificate, ip_address
   )
-  SELECT $1, $2, $3, $4, allowed_updates, 0, 0, '', now(), '', NULL, now()
+  SELECT $1, $2, $3, $4, allowed_updates, 0, 0, '', now(), '', NULL, now(), $8, $9
   FROM policy
   ON CONFLICT (bot_user_id) DO UPDATE
   SET url = EXCLUDED.url,
       secret_token = EXCLUDED.secret_token,
+      certificate = EXCLUDED.certificate,
+      ip_address = EXCLUDED.ip_address,
       max_connections = EXCLUDED.max_connections,
       allowed_updates = EXCLUDED.allowed_updates,
       failure_count = 0,
@@ -81,7 +88,7 @@ SET confirmed_update_id = CASE WHEN $7::boolean
     cursor_initialized = bot_api_update_states.cursor_initialized OR EXCLUDED.cursor_initialized,
     updated_at = now()
 `, config.BotUserID, config.URL, config.SecretToken, config.MaxConnections, allowed,
-		config.AllowedUpdatesSet, dropPending); err != nil {
+		config.AllowedUpdatesSet, dropPending, certificate, config.IPAddress); err != nil {
 		return fmt.Errorf("set bot api webhook: %w", err)
 	}
 	return nil
@@ -118,7 +125,8 @@ SET confirmed_update_id = CASE WHEN $2::boolean
 func (s *BotAPIUpdateStore) BotAPIWebhook(ctx context.Context, botUserID int64) (domain.BotAPIWebhook, bool, error) {
 	config, err := scanBotAPIWebhook(s.db.QueryRow(ctx, `
 SELECT bot_user_id, url, secret_token, max_connections, allowed_updates,
-       failure_count, last_error_date, last_error_message, next_attempt_at
+       failure_count, last_error_date, last_error_message, next_attempt_at,
+       certificate, ip_address
 FROM bot_api_webhooks
 WHERE bot_user_id = $1
 `, botUserID))
@@ -137,7 +145,8 @@ func (s *BotAPIUpdateStore) ListDueBotAPIWebhooks(ctx context.Context, limit int
 	}
 	rows, err := s.db.Query(ctx, `
 SELECT bot_user_id, url, secret_token, max_connections, allowed_updates,
-       failure_count, last_error_date, last_error_message, next_attempt_at
+       failure_count, last_error_date, last_error_message, next_attempt_at,
+       certificate, ip_address
 FROM bot_api_webhooks
 WHERE next_attempt_at <= now()
   AND (delivery_owner = '' OR delivery_expires_at <= now())
@@ -233,7 +242,8 @@ func scanBotAPIWebhook(row botAPIUpdateScanner) (domain.BotAPIWebhook, error) {
 	var config domain.BotAPIWebhook
 	var allowed []string
 	if err := row.Scan(&config.BotUserID, &config.URL, &config.SecretToken, &config.MaxConnections, &allowed,
-		&config.FailureCount, &config.LastErrorDate, &config.LastErrorMessage, &config.NextAttemptAt); err != nil {
+		&config.FailureCount, &config.LastErrorDate, &config.LastErrorMessage, &config.NextAttemptAt,
+		&config.Certificate, &config.IPAddress); err != nil {
 		return domain.BotAPIWebhook{}, err
 	}
 	if allowed != nil {
@@ -272,6 +282,43 @@ RETURNING poll_owner
 	return acquiredOwner == owner, nil
 }
 
+// TakeOverBotAPIPollLease gives the getUpdates lease to owner whoever holds
+// it: the newest getUpdates/setWebhook wins, as in Telegram. The previous
+// holder sees the loss on its next AcquireBotAPIPollLease renewal.
+func (s *BotAPIUpdateStore) TakeOverBotAPIPollLease(ctx context.Context, botUserID int64, owner string, ttl time.Duration) error {
+	if botUserID <= 0 || owner == "" || ttl <= 0 {
+		return fmt.Errorf("invalid bot api poll lease")
+	}
+	if _, err := s.db.Exec(ctx, `
+INSERT INTO bot_api_update_states (
+  bot_user_id, confirmed_update_id, poll_owner, poll_expires_at
+) VALUES ($1, 0, $2, now() + make_interval(secs => $3))
+ON CONFLICT (bot_user_id) DO UPDATE
+SET poll_owner = EXCLUDED.poll_owner,
+    poll_expires_at = EXCLUDED.poll_expires_at,
+    updated_at = now()
+`, botUserID, owner, int64((ttl+time.Second-1)/time.Second)); err != nil {
+		return fmt.Errorf("take over bot api poll lease: %w", err)
+	}
+	return nil
+}
+
+// RenewBotAPIPollLease extends the lease only while owner still holds it.
+func (s *BotAPIUpdateStore) RenewBotAPIPollLease(ctx context.Context, botUserID int64, owner string, ttl time.Duration) (bool, error) {
+	if botUserID <= 0 || owner == "" || ttl <= 0 {
+		return false, fmt.Errorf("invalid bot api poll lease")
+	}
+	tag, err := s.db.Exec(ctx, `
+UPDATE bot_api_update_states
+SET poll_expires_at = now() + make_interval(secs => $3), updated_at = now()
+WHERE bot_user_id = $1 AND poll_owner = $2
+`, botUserID, owner, int64((ttl+time.Second-1)/time.Second))
+	if err != nil {
+		return false, fmt.Errorf("renew bot api poll lease: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 func (s *BotAPIUpdateStore) ReleaseBotAPIPollLease(ctx context.Context, botUserID int64, owner string) error {
 	if botUserID <= 0 || owner == "" {
 		return nil
@@ -294,12 +341,34 @@ func (s *BotAPIUpdateStore) EnqueueBotAPIUpdate(ctx context.Context, req domain.
 	var callbackInlineDCID, callbackInlineMessageID int
 	var callbackInlineOwnerID, callbackInlineAccessHash int64
 	var callbackData []byte
+	var callbackGameShortName string // wave3-games
 	var ephemeralPayload []byte
+	var preCheckoutPayload []byte
+	var preCheckoutID string
+	var eventPayload []byte
+	var eventKey string
+	if req.Event != nil {
+		var err error
+		eventPayload, err = json.Marshal(req.Event)
+		if err != nil {
+			return domain.BotAPIUpdate{}, false, fmt.Errorf("marshal bot api event payload: %w", err)
+		}
+		eventKey = req.Event.Key
+	}
+	if req.PreCheckout != nil {
+		var err error
+		preCheckoutPayload, err = json.Marshal(req.PreCheckout)
+		if err != nil {
+			return domain.BotAPIUpdate{}, false, fmt.Errorf("marshal bot api pre-checkout payload: %w", err)
+		}
+		preCheckoutID = strconv.FormatInt(req.PreCheckout.ID, 10)
+	}
 	if req.Callback != nil {
 		callbackQueryID = req.Callback.ID
 		callbackUserID = req.Callback.UserID
 		callbackChatInstance = req.Callback.ChatInstance
 		callbackData = req.Callback.Data
+		callbackGameShortName = req.Callback.GameShortName // wave3-games
 		if req.Callback.InlineMessage != nil {
 			callbackInlineDCID = req.Callback.InlineMessage.DCID
 			callbackInlineOwnerID = req.Callback.InlineMessage.OwnerID
@@ -320,20 +389,33 @@ WITH inserted AS (
   bot_user_id, update_kind, peer_type, peer_id, message_id, source_pts, date,
   callback_query_id, callback_user_id, callback_chat_instance, callback_data,
   callback_inline_dc_id, callback_inline_owner_id, callback_inline_message_id, callback_inline_access_hash,
-  ephemeral_payload
-) SELECT $1, $2::varchar(32), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb
+  ephemeral_payload, pre_checkout_payload, event_payload, callback_game_short_name -- wave3-games
+) SELECT $1, $2::varchar(32), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17::jsonb, $18::jsonb, $19
 WHERE NOT EXISTS (
   SELECT 1
   FROM bot_api_update_states
   WHERE bot_user_id = $1
     AND allowed_updates IS NOT NULL
+    AND cardinality(allowed_updates) > 0
     AND NOT ($2::text = ANY(allowed_updates))
+)
+-- Telegram's default update set (no allowed_updates) leaves out chat_member,
+-- message_reaction and message_reaction_count: a bot gets them only by name.
+AND (
+  $2::text NOT IN ('chat_member', 'message_reaction', 'message_reaction_count')
+  OR EXISTS (
+    SELECT 1
+    FROM bot_api_update_states
+    WHERE bot_user_id = $1
+      AND allowed_updates IS NOT NULL
+      AND $2::text = ANY(allowed_updates)
+  )
 )
  ON CONFLICT DO NOTHING
  RETURNING id, bot_user_id, update_kind, peer_type, peer_id, message_id, source_pts, date,
            callback_query_id, callback_user_id, callback_chat_instance, callback_data,
            callback_inline_dc_id, callback_inline_owner_id, callback_inline_message_id, callback_inline_access_hash,
-           ephemeral_payload
+           ephemeral_payload, pre_checkout_payload, event_payload, callback_game_short_name -- wave3-games
 ), wake_webhook AS (
  UPDATE bot_api_webhooks
  SET next_attempt_at = now(), updated_at = now()
@@ -343,11 +425,12 @@ WHERE NOT EXISTS (
 SELECT id, bot_user_id, update_kind, peer_type, peer_id, message_id, source_pts, date,
        callback_query_id, callback_user_id, callback_chat_instance, callback_data,
        callback_inline_dc_id, callback_inline_owner_id, callback_inline_message_id, callback_inline_access_hash,
-       ephemeral_payload
+       ephemeral_payload, pre_checkout_payload, event_payload, callback_game_short_name -- wave3-games
 FROM inserted
 `, req.BotUserID, string(req.Kind), string(req.Peer.Type), req.Peer.ID, req.MessageID, req.SourcePts, req.Date,
 		callbackQueryID, callbackUserID, callbackChatInstance, callbackData,
-		callbackInlineDCID, callbackInlineOwnerID, callbackInlineMessageID, callbackInlineAccessHash, ephemeralPayload))
+		callbackInlineDCID, callbackInlineOwnerID, callbackInlineMessageID, callbackInlineAccessHash, ephemeralPayload,
+		preCheckoutPayload, eventPayload, callbackGameShortName))
 	if err == nil {
 		return row, true, nil
 	}
@@ -358,19 +441,25 @@ FROM inserted
 SELECT id, bot_user_id, update_kind, peer_type, peer_id, message_id, source_pts, date,
        callback_query_id, callback_user_id, callback_chat_instance, callback_data,
        callback_inline_dc_id, callback_inline_owner_id, callback_inline_message_id, callback_inline_access_hash,
-       ephemeral_payload
+       ephemeral_payload, pre_checkout_payload, event_payload, callback_game_short_name -- wave3-games
 FROM bot_api_updates
 WHERE bot_user_id = $1
   AND update_kind = $2
   AND (
     (update_kind = 'callback_query' AND callback_query_id = $7)
     OR
-    (update_kind <> 'callback_query' AND peer_type = $3 AND peer_id = $4 AND message_id = $5 AND (
+    (update_kind = 'pre_checkout_query' AND pre_checkout_payload->>'id' = $9::text)
+    OR
+    (event_payload IS NOT NULL AND event_payload->>'key' = $10::text)
+    OR
+    (update_kind <> 'callback_query' AND update_kind <> 'pre_checkout_query' AND event_payload IS NULL
+     AND peer_type = $3 AND peer_id = $4 AND message_id = $5 AND (
       (ephemeral_payload IS NULL AND $8::jsonb IS NULL AND source_pts = $6)
       OR (ephemeral_payload = $8::jsonb)
     ))
   )
-`, req.BotUserID, string(req.Kind), string(req.Peer.Type), req.Peer.ID, req.MessageID, req.SourcePts, callbackQueryID, ephemeralPayload))
+`, req.BotUserID, string(req.Kind), string(req.Peer.Type), req.Peer.ID, req.MessageID, req.SourcePts,
+		callbackQueryID, ephemeralPayload, preCheckoutID, eventKey))
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return domain.BotAPIUpdate{}, false, nil
@@ -391,12 +480,12 @@ func (s *BotAPIUpdateStore) ListTailBotAPIUpdates(ctx context.Context, botUserID
 SELECT id, bot_user_id, update_kind, peer_type, peer_id, message_id, source_pts, date,
        callback_query_id, callback_user_id, callback_chat_instance, callback_data,
        callback_inline_dc_id, callback_inline_owner_id, callback_inline_message_id, callback_inline_access_hash,
-       ephemeral_payload
+       ephemeral_payload, pre_checkout_payload, event_payload, callback_game_short_name -- wave3-games
 FROM (
   SELECT id, bot_user_id, update_kind, peer_type, peer_id, message_id, source_pts, date,
          callback_query_id, callback_user_id, callback_chat_instance, callback_data,
          callback_inline_dc_id, callback_inline_owner_id, callback_inline_message_id, callback_inline_access_hash,
-         ephemeral_payload
+         ephemeral_payload, pre_checkout_payload, event_payload, callback_game_short_name -- wave3-games
   FROM bot_api_updates
   WHERE bot_user_id = $1
     AND id > COALESCE((SELECT confirmed_update_id FROM bot_api_update_states WHERE bot_user_id = $1), 0)
@@ -438,7 +527,7 @@ func (s *BotAPIUpdateStore) ListBotAPIUpdates(ctx context.Context, botUserID, fr
 SELECT id, bot_user_id, update_kind, peer_type, peer_id, message_id, source_pts, date,
        callback_query_id, callback_user_id, callback_chat_instance, callback_data,
        callback_inline_dc_id, callback_inline_owner_id, callback_inline_message_id, callback_inline_access_hash,
-       ephemeral_payload
+       ephemeral_payload, pre_checkout_payload, event_payload, callback_game_short_name -- wave3-games
 FROM bot_api_updates
 WHERE bot_user_id = $1 AND id >= $2
 ORDER BY id
@@ -640,11 +729,12 @@ func scanBotAPIUpdateRows(row botAPIUpdateScanner) (domain.BotAPIUpdate, error) 
 	var callbackInlineDCID, callbackInlineMessageID int
 	var callbackInlineOwnerID, callbackInlineAccessHash int64
 	var callbackData []byte
-	var ephemeralPayload []byte
+	var ephemeralPayload, preCheckoutPayload, eventPayload []byte
+	var callbackGameShortName string // wave3-games
 	if err := row.Scan(&item.ID, &item.BotUserID, &kind, &peerType, &item.Peer.ID, &item.MessageID, &item.SourcePts, &item.Date,
 		&callbackQueryID, &callbackUserID, &callbackChatInstance, &callbackData,
 		&callbackInlineDCID, &callbackInlineOwnerID, &callbackInlineMessageID, &callbackInlineAccessHash,
-		&ephemeralPayload); err != nil {
+		&ephemeralPayload, &preCheckoutPayload, &eventPayload, &callbackGameShortName); err != nil {
 		return domain.BotAPIUpdate{}, err
 	}
 	item.Kind = domain.BotAPIUpdateKind(kind)
@@ -658,9 +748,25 @@ func scanBotAPIUpdateRows(row botAPIUpdateScanner) (domain.BotAPIUpdate, error) 
 			MessageID:    item.MessageID,
 			ChatInstance: callbackChatInstance,
 			Data:         append([]byte(nil), callbackData...),
+			// wave3-games
+			GameShortName: callbackGameShortName,
 		}
 		if callbackInlineMessageID > 0 {
 			item.Callback.InlineMessage = &domain.BotInlineMessageID{DCID: callbackInlineDCID, OwnerID: callbackInlineOwnerID, ID: callbackInlineMessageID, AccessHash: callbackInlineAccessHash}
+		}
+	}
+	if len(preCheckoutPayload) != 0 && item.Kind == domain.BotAPIUpdatePreCheckoutQuery {
+		var query domain.BotPreCheckoutQuery
+		if err := json.Unmarshal(preCheckoutPayload, &query); err == nil {
+			item.PreCheckout = &query
+		}
+	}
+	if len(eventPayload) != 0 && item.Kind.IsEventKind() {
+		// An event that no longer decodes is skipped at projection time, never
+		// allowed to fail the whole list (and so block the queue).
+		var event domain.BotAPIEvent
+		if err := json.Unmarshal(eventPayload, &event); err == nil {
+			item.Event = &event
 		}
 	}
 	if len(ephemeralPayload) != 0 {
@@ -685,8 +791,22 @@ func validateBotAPIUpdateRequest(req domain.EnqueueBotAPIUpdateRequest) error {
 	if req.BotUserID == 0 {
 		return fmt.Errorf("invalid bot api update")
 	}
-	if req.Kind != domain.BotAPIUpdateMessage && req.Kind != domain.BotAPIUpdateEditedMessage && req.Kind != domain.BotAPIUpdateCallbackQuery {
+	// A pre-checkout query is message-less by design: the bot is asked before any
+	// payment exists, so it carries no peer and no message id.
+	if !req.Kind.IsMessageKind() && !req.Kind.IsEventKind() &&
+		req.Kind != domain.BotAPIUpdateCallbackQuery && req.Kind != domain.BotAPIUpdatePreCheckoutQuery {
 		return fmt.Errorf("invalid bot api update kind %q", req.Kind)
+	}
+	if req.Kind.IsEventKind() != (req.Event != nil) {
+		return fmt.Errorf("invalid bot api event update")
+	}
+	if req.Event != nil && (!req.Event.Validate(req.Kind) || req.Peer != (domain.Peer{}) || req.MessageID != 0 ||
+		req.SourcePts != 0 || req.Callback != nil || req.PreCheckout != nil || req.Ephemeral != nil) {
+		return fmt.Errorf("invalid bot api event update")
+	}
+	if (req.Kind == domain.BotAPIUpdateChannelPost || req.Kind == domain.BotAPIUpdateEditedChannelPost) &&
+		(req.Peer.Type != domain.PeerTypeChannel || req.Ephemeral != nil) {
+		return fmt.Errorf("invalid bot api channel post")
 	}
 	switch req.Peer.Type {
 	case domain.PeerTypeUser, domain.PeerTypeChannel:
@@ -694,7 +814,7 @@ func validateBotAPIUpdateRequest(req domain.EnqueueBotAPIUpdateRequest) error {
 			return fmt.Errorf("invalid bot api update peer")
 		}
 	case "":
-		if req.Kind != domain.BotAPIUpdateCallbackQuery || req.Peer.ID != 0 || req.MessageID != 0 {
+		if req.Peer.ID != 0 || req.MessageID != 0 {
 			return fmt.Errorf("invalid bot api update peer")
 		}
 	default:
@@ -707,7 +827,8 @@ func validateBotAPIUpdateRequest(req domain.EnqueueBotAPIUpdateRequest) error {
 		cb := req.Callback
 		if cb == nil || cb.ID == 0 || cb.BotUserID != req.BotUserID || cb.UserID <= 0 ||
 			cb.Peer != req.Peer || cb.MessageID != req.MessageID || cb.ChatInstance == 0 ||
-			len(cb.Data) > domain.MaxCallbackDataLen || req.SourcePts != 0 {
+			len(cb.Data) > domain.MaxCallbackDataLen || req.SourcePts != 0 ||
+			len(cb.GameShortName) > domain.BotGameMaxShortName { // wave3-games
 			return fmt.Errorf("invalid bot api callback query")
 		}
 		inline := cb.InlineMessage

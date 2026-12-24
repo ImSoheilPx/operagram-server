@@ -9,14 +9,19 @@ import { ChannelDetailPage } from "./ChannelDetailPage";
 import { ChannelsPage } from "./ChannelsPage";
 import { BotDetailPage } from "./BotDetailPage";
 import { BotsPage } from "./BotsPage";
+import { AttachMenuBotsPage } from "./AttachMenuBotsPage";
 import { BroadcastsPage } from "./BroadcastsPage";
 import { Dashboard } from "./Dashboard";
 import { MessagesPage } from "./MessagesPage";
 import { StickerSetsPage } from "./StickerSetsPage";
 import { GifCatalogPage } from "./GifCatalogPage";
+import { WallpapersPage } from "./WallpapersPage";
 import { AdminUsersPage } from "./AdminUsersPage";
 import { AuditLogPage } from "./AuditLogPage";
 import { PremiumPlansPage } from "./PremiumPlansPage";
+import { StarsDetailPage } from "./StarsDetailPage";
+import { StarsPage } from "./StarsPage";
+import { PaymentsPage } from "./PaymentsPage";
 import { AccountRatingDetailPage } from "./AccountRatingDetailPage";
 import { AccountRatingsPage } from "./AccountRatingsPage";
 import { StarGiftCatalogPage } from "./StarGiftCatalogPage";
@@ -48,6 +53,7 @@ import {
   permissionServerManage,
   permissionStarGiftsRead,
   permissionStarGiftsManage,
+  permissionStarsRead,
   permissionStorageRead,
   permissionUsernamesRead,
   permissionVerificationReview
@@ -69,6 +75,7 @@ export function Routes({ route, navigate }: { route: RouteState; navigate: Navig
   const collectibleUsernameID = route.path.match(/^\/collectible-usernames\/(\d+)$/)?.[1];
   const verificationID = route.path.match(/^\/verification\/(\d+)$/)?.[1];
   const accountRatingUserID = route.path.match(/^\/account-ratings\/(\d+)$/)?.[1];
+  const starsUserID = route.path.match(/^\/stars\/(\d+)$/)?.[1];
   // Third-party verification: a separate section with its own rights, matched before
   // the official one so neither prefix can shadow the other.
   const botVerificationRequestID = route.path.match(/^\/bot-verification\/(\d+)$/)?.[1];
@@ -140,6 +147,9 @@ export function Routes({ route, navigate }: { route: RouteState; navigate: Navig
   if (route.path === "/bots") {
     return gate(permissionBotsRead, <BotsPage navigate={navigate} />);
   }
+  if (route.path === "/attach-menu") {
+    return gate(permissionBotsRead, <AttachMenuBotsPage navigate={navigate} />);
+  }
   if (route.path === "/moderation") {
     return gate(permissionModerationReview, <ModerationCasesPage navigate={navigate} />);
   }
@@ -155,6 +165,9 @@ export function Routes({ route, navigate }: { route: RouteState; navigate: Navig
   if (route.path === "/gif-catalog") {
     return gate(permissionContentRead, <GifCatalogPage />);
   }
+  if (route.path === "/wallpapers") {
+    return gate(permissionContentRead, <WallpapersPage />);
+  }
   if (route.path === "/admin-users") {
     return (
       <PermissionGate navigate={navigate} permission={permissionAdminsManage}>
@@ -167,6 +180,16 @@ export function Routes({ route, navigate }: { route: RouteState; navigate: Navig
   }
   if (route.path === "/premium") {
     return gate(permissionPremiumManage, <PremiumPlansPage />);
+  }
+  if (starsUserID) {
+    return gate(permissionStarsRead, <StarsDetailPage userID={starsUserID} navigate={navigate} />);
+  }
+  if (route.path === "/stars") {
+    return gate(permissionStarsRead, <StarsPage navigate={navigate} />);
+  }
+  // /crypto-payments is the section's old address (bookmarks).
+  if (route.path === "/payments" || route.path === "/crypto-payments") {
+    return gate(permissionStarsRead, <PaymentsPage navigate={navigate} />);
   }
   if (accountRatingUserID) {
     return gate(permissionRatingsRead, <AccountRatingDetailPage userID={accountRatingUserID} navigate={navigate} />);
@@ -183,7 +206,7 @@ export function Routes({ route, navigate }: { route: RouteState; navigate: Navig
   if (route.path === "/server-settings") {
     return (
       <PermissionGate navigate={navigate} permission={permissionServerManage}>
-        <ServerSettingsPage />
+        <ServerSettingsPage focusKey={route.search.get("key") ?? ""} />
       </PermissionGate>
     );
   }

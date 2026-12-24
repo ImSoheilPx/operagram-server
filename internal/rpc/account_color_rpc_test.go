@@ -17,7 +17,7 @@ import (
 func TestAccountUpdateColorPersistsExplicitZeroAndPushesSelfUser(t *testing.T) {
 	ctx := context.Background()
 	userStore := memory.NewUserStore()
-	owner, err := userStore.Create(ctx, domain.User{AccessHash: 11, Phone: "15550003201", FirstName: "Owner"})
+	owner, err := userStore.Create(ctx, domain.User{AccessHash: 11, Phone: "15550003201", FirstName: "Owner", PremiumUntil: 2_000_000_000})
 	if err != nil {
 		t.Fatalf("create owner: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestAccountUpdateColorPersistsExplicitZeroAndPushesSelfUser(t *testing.T) {
 func TestAccountUpdateColorProfileSetAndClear(t *testing.T) {
 	ctx := context.Background()
 	userStore := memory.NewUserStore()
-	owner, err := userStore.Create(ctx, domain.User{AccessHash: 12, Phone: "15550003202", FirstName: "Owner"})
+	owner, err := userStore.Create(ctx, domain.User{AccessHash: 12, Phone: "15550003202", FirstName: "Owner", PremiumUntil: 2_000_000_000})
 	if err != nil {
 		t.Fatalf("create owner: %v", err)
 	}
@@ -143,5 +143,63 @@ func assertTgUserPeerColor(t *testing.T, get func() (tg.PeerColorClass, bool), h
 	gotBackgroundEmojiID, gotHasBackgroundEmojiID := peerColor.GetBackgroundEmojiID()
 	if gotBackgroundEmojiID != backgroundEmojiID || gotHasBackgroundEmojiID != (backgroundEmojiID != 0) {
 		t.Fatalf("tg peer color bg = %d has=%v, want %d", gotBackgroundEmojiID, gotHasBackgroundEmojiID, backgroundEmojiID)
+	}
+}
+
+type collectibleColorGiftService struct {
+	collectibleEmojiGiftService
+	catalog domain.StarGift
+}
+
+func (s *collectibleColorGiftService) GiftByID(_ context.Context, id int64) (domain.StarGift, bool, error) {
+	return s.catalog, s.catalog.ID == id, nil
+}
+func TestAccountUpdateColorCollectible(t *testing.T) {
+	ctx := context.Background()
+	store := memory.NewUserStore()
+	owner, err := store.Create(ctx, domain.User{AccessHash: 1, Phone: "15550009103", FirstName: "Owner", PremiumUntil: 2_000_000_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	users := appusers.NewService(store)
+	gift := collectibleEmojiTestGift(owner.ID)
+	gift.GiftID = 42
+	gifts := &collectibleColorGiftService{
+		collectibleEmojiGiftService: collectibleEmojiGiftService{gifts: map[int64]domain.UniqueStarGift{gift.ID: gift}},
+		catalog:                     domain.StarGift{ID: gift.GiftID},
+	}
+	r := New(Config{}, Deps{Users: users, Gifts: gifts}, zaptest.NewLogger(t), clock.System)
+	ownerCtx := WithUserID(ctx, owner.ID)
+	req := &tg.AccountUpdateColorRequest{}
+	req.SetColor(&tg.InputPeerColorCollectible{CollectibleID: gift.ID})
+	if ok, err := r.onAccountUpdateColor(ownerCtx, req); ok || !tgerr.Is(err, "COLOR_INVALID") {
+		t.Fatalf("ineligible gift = %v, %v", ok, err)
+	}
+	gifts.catalog.PeerColorAvailable = true
+	if ok, err := r.onAccountUpdateColor(WithUserID(ctx, owner.ID+1), req); ok || !tgerr.Is(err, "COLOR_INVALID") {
+		t.Fatalf("non-owner = %v, %v", ok, err)
+	}
+	if ok, err := r.onAccountUpdateColor(ownerCtx, req); !ok || err != nil {
+		t.Fatalf("select collectible = %v, %v", ok, err)
+	}
+	user, err := users.Self(ctx, owner.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &tg.User{}
+	applyTgUserColorFields(out, user)
+	palette, ok := out.Color.(*tg.PeerColorCollectible)
+	if !ok || palette.CollectibleID != gift.ID || palette.GiftEmojiID != gift.Model.Document.ID || palette.BackgroundEmojiID != gift.Pattern.Document.ID {
+		t.Fatalf("incorrect user palette: %#v", out.Color)
+	}
+	if len(palette.Colors) != 3 || palette.Colors[1] != gift.Backdrop.PatternColor {
+		t.Fatalf("incorrect reply stripe colors: %v", palette.Colors)
+	}
+	if ok, err := r.onAccountUpdateColor(ownerCtx, &tg.AccountUpdateColorRequest{}); !ok || err != nil {
+		t.Fatalf("clear collectible = %v, %v", ok, err)
+	}
+	user, err = users.Self(ctx, owner.ID)
+	if err != nil || !user.Color.Empty() {
+		t.Fatalf("cleared color = %+v, %v", user.Color, err)
 	}
 }

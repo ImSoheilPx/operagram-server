@@ -35,6 +35,7 @@ func (r *Router) onMessagesSendReaction(ctx context.Context, req *tg.MessagesSen
 	}
 	date := int(r.clock.Now().Unix())
 	if peer.Type == domain.PeerTypeChannel && r.deps.Channels != nil {
+		botAPIOld, botAPIWanted := r.botAPIChannelReactionBefore(ctx, userID, peer.ID, req.MsgID) // wave2-updates
 		res, err := r.deps.Channels.SetMessageReactions(ctx, userID, domain.SetChannelMessageReactionsRequest{
 			UserID:              userID,
 			ChannelID:           peer.ID,
@@ -47,6 +48,9 @@ func (r *Router) onMessagesSendReaction(ctx context.Context, req *tg.MessagesSen
 		})
 		if err != nil {
 			return nil, channelReactionErr(err)
+		}
+		if botAPIWanted {
+			r.botAPIChannelReactionChanged(ctx, userID, res, botAPIOld, reactions, date) // wave2-updates
 		}
 		updates := r.channelMessageReactionsUpdates(ctx, userID, res)
 		// 官方保证消息作者收到 updateMessageReactions：作者进 explicit 收件人，
@@ -72,6 +76,7 @@ func (r *Router) onMessagesSendReaction(ctx context.Context, req *tg.MessagesSen
 		if peer.ID != userID && req.Big && len(reactions) > 0 {
 			r.rememberTransientPrivateBigReaction(userID, peer, req.MsgID, date)
 		}
+		botAPIOld, botAPIWanted := r.botAPIPrivateReactionBefore(ctx, userID, peer, req.MsgID) // wave2-updates
 		res, err := r.deps.Messages.SetMessageReactions(ctx, userID, domain.SetPrivateMessageReactionsRequest{
 			UserID:              userID,
 			Peer:                peer,
@@ -87,6 +92,9 @@ func (r *Router) onMessagesSendReaction(ctx context.Context, req *tg.MessagesSen
 		}
 		if len(reactions) == 0 {
 			r.forgetTransientPrivateBigReaction(userID, peer, req.MsgID)
+		}
+		if botAPIWanted {
+			r.botAPIPrivateReactionChanged(ctx, userID, peer.ID, res, botAPIOld, reactions, date) // wave2-updates
 		}
 		// Saved Messages reactions are private tags, not ordinary reaction usage.
 		if peer.ID != userID {
@@ -431,7 +439,10 @@ func (r *Router) channelMessagesReactionsUpdates(ctx context.Context, viewerUser
 			Reactions: *converted,
 		}
 		if ok {
-			if topID := channelMessageThreadRootID(msg); topID > 0 && topID != id {
+			// top_msg_id names a forum topic. In an ordinary group a reply
+			// thread is not a topic, and setting it made clients ask for
+			// forum topics of a non-forum chat (CHANNEL_FORUM_MISSING).
+			if topID := channelMessageThreadRootID(msg); res.Channel.Forum && topID > 0 && topID != id {
 				update.SetTopMsgID(topID)
 			}
 			if msg.SavedPeer.ID != 0 {

@@ -32,6 +32,16 @@ type Service struct {
 	// from claiming a config.ReservedUsernames entry -- see
 	// domain.ReservedUsernameSet.
 	reserved domain.ReservedUsernameSet
+	// publicLimitDefault/publicLimitPremium/premium implement the public-link
+	// limit -- see WithPublicChannelsLimit.
+	publicLimitDefault int
+	publicLimitPremium int
+	premium            PremiumChecker
+	// channelsLimitDefault/channelsLimitPremium/channelsLimitPremiumCheck
+	// implement the channel membership limit -- see WithChannelsLimit.
+	channelsLimitDefault      int
+	channelsLimitPremium      int
+	channelsLimitPremiumCheck PremiumChecker
 }
 
 type Option func(*Service)
@@ -140,6 +150,19 @@ func (s *Service) CreateChannel(ctx context.Context, userID int64, req domain.Cr
 	}
 	if err := s.rejectBlockedBotInvites(ctx, req.MemberUserIDs); err != nil {
 		return domain.CreateChannelResult{}, err
+	}
+	// The creator becomes a member: creating one more channel/group at the
+	// membership limit fails like joining one would. Invitees already at
+	// their own limit are left out rather than failing the creation.
+	if err := s.checkChannelsLimit(ctx, userID, 0); err != nil {
+		return domain.CreateChannelResult{}, err
+	}
+	if len(req.MemberUserIDs) > 0 {
+		members, err := s.filterInviteesAtChannelsLimit(ctx, 0, req.MemberUserIDs)
+		if err != nil && !errors.Is(err, domain.ErrUserChannelsTooMuch) {
+			return domain.CreateChannelResult{}, err
+		}
+		req.MemberUserIDs = members
 	}
 	if !req.Broadcast && !req.Megagroup {
 		req.Broadcast = true
@@ -375,6 +398,10 @@ func (s *Service) InviteToChannel(ctx context.Context, userID, channelID int64, 
 	if err := s.rejectBlockedBotInvites(ctx, userIDs); err != nil {
 		return domain.CreateChannelResult{}, err
 	}
+	userIDs, err := s.filterInviteesAtChannelsLimit(ctx, channelID, userIDs)
+	if err != nil {
+		return domain.CreateChannelResult{}, err
+	}
 	res, err := s.channels.InviteToChannel(ctx, channelID, userID, userIDs, date)
 	if err == nil {
 		s.invalidateActiveChannelIDs(activeMembershipUserIDsFromMembers(0, res.Members)...)
@@ -388,6 +415,9 @@ func (s *Service) InviteToChannel(ctx context.Context, userID, channelID int64, 
 func (s *Service) JoinChannel(ctx context.Context, userID, channelID int64, date int) (domain.CreateChannelResult, error) {
 	if s == nil || s.channels == nil || userID == 0 || channelID == 0 {
 		return domain.CreateChannelResult{}, domain.ErrChannelInvalid
+	}
+	if err := s.checkJoinChannelLimit(ctx, userID, channelID); err != nil {
+		return domain.CreateChannelResult{}, err
 	}
 	res, err := s.channels.JoinChannel(ctx, channelID, userID, date)
 	if err == nil {
@@ -485,6 +515,20 @@ func (s *Service) TransferOwnership(ctx context.Context, userID int64, req domai
 	if req.UserID != userID || req.ChannelID == 0 || req.NewOwnerID == 0 || req.NewOwnerID == userID {
 		return domain.TransferChannelOwnershipResult{}, domain.ErrChannelInvalid
 	}
+	// A public channel counts toward the new owner's public links, so the
+	// transfer is refused when they are already at their limit (Telegram's
+	// CHANNELS_ADMIN_PUBLIC_TOO_MUCH on editCreator).
+	if s.publicLimitDefault > 0 {
+		current, err := s.channels.GetChannelByID(ctx, req.ChannelID)
+		if err != nil {
+			return domain.TransferChannelOwnershipResult{}, err
+		}
+		if current.Username != "" {
+			if err := s.CheckPublicChannelsLimit(ctx, req.NewOwnerID); err != nil {
+				return domain.TransferChannelOwnershipResult{}, err
+			}
+		}
+	}
 	res, err := s.channels.TransferChannelOwnership(ctx, req)
 	if err == nil {
 		s.invalidateActiveChannelIDs(req.UserID, req.NewOwnerID)
@@ -573,9 +617,30 @@ func (s *Service) CheckUsername(ctx context.Context, userID, channelID int64, us
 	if s == nil || s.channels == nil || userID == 0 || channelID < 0 {
 		return false, domain.ErrChannelInvalid
 	}
+	// A user already at the public-link limit is told so before anything
+	// else: tdesktop/Android switch to the "revoke a link" sheet on
+	// CHANNELS_ADMIN_PUBLIC_TOO_MUCH from this very call.
+	if err := s.checkPublicLimitForClaim(ctx, userID, channelID); err != nil {
+		return false, err
+	}
 	username = normalizeChannelUsername(username)
-	if !validChannelUsername(username) {
+	// Names ending in "bot" are for bots only.
+	if !validChannelUsername(username) || domain.BotOnlyUsername(username) {
 		return false, domain.ErrUsernameInvalid
+	}
+	if s.reserved.Contains(username) {
+		// Reserved names are reported as taken, except to the channel that
+		// already holds the name (UpdateUsername keeps it too).
+		if channelID == 0 {
+			return false, nil
+		}
+		current, err := s.channels.GetChannelByID(ctx, channelID)
+		if err != nil {
+			return false, err
+		}
+		if !strings.EqualFold(current.Username, username) {
+			return false, nil
+		}
 	}
 	return s.channels.CheckUsername(ctx, userID, channelID, username)
 }
@@ -602,7 +667,14 @@ func (s *Service) UpdateUsername(ctx context.Context, userID int64, req domain.U
 		return domain.Channel{}, err
 	}
 	if !strings.EqualFold(current.Username, req.Username) {
-		if req.Username != "" && (!validChannelUsername(req.Username) || s.reserved.Contains(req.Username)) {
+		// Making a private channel public adds one to the creator's public
+		// links; renaming an already-public channel does not.
+		if req.Username != "" && current.Username == "" {
+			if err := s.CheckPublicChannelsLimit(ctx, req.UserID); err != nil {
+				return domain.Channel{}, err
+			}
+		}
+		if req.Username != "" && (!validChannelUsername(req.Username) || domain.BotOnlyUsername(req.Username) || s.reserved.Contains(req.Username)) {
 			return domain.Channel{}, domain.ErrUsernameInvalid
 		}
 	}
@@ -830,13 +902,13 @@ func (s *Service) SetNoForwards(ctx context.Context, userID, channelID int64, en
 }
 
 // SetHistoryTTL updates channel/supergroup message auto-delete period.
-func (s *Service) SetHistoryTTL(ctx context.Context, userID, channelID int64, period int, date int) (domain.Channel, []int64, error) {
+func (s *Service) SetHistoryTTL(ctx context.Context, userID, channelID int64, period int, date int) (domain.SetChannelHistoryTTLResult, error) {
 	if s == nil || s.channels == nil || userID == 0 || channelID == 0 || period < 0 {
-		return domain.Channel{}, nil, domain.ErrChannelInvalid
+		return domain.SetChannelHistoryTTLResult{}, domain.ErrChannelInvalid
 	}
 	ttl, ok := s.channels.(store.ChannelHistoryTTLStore)
 	if !ok {
-		return domain.Channel{}, nil, domain.ErrChannelInvalid
+		return domain.SetChannelHistoryTTLResult{}, domain.ErrChannelInvalid
 	}
 	return ttl.SetChannelHistoryTTL(ctx, userID, channelID, period, date)
 }
@@ -1496,6 +1568,34 @@ func (s *Service) ensureCanSend(ctx context.Context, userID int64) error {
 	return s.sendGate.CanSendMessages(ctx, userID)
 }
 
+// EditFactCheck 写入或删除一条消息的事实核查标签（Layer 231）。
+// 空文本表示删除标签；权限由 store 按“作者或可编辑消息的管理员”裁决。
+func (s *Service) EditFactCheck(ctx context.Context, userID int64, req domain.EditFactCheckRequest) (domain.EditFactCheckResult, error) {
+	if s == nil || s.channels == nil || userID == 0 {
+		return domain.EditFactCheckResult{}, domain.ErrChannelInvalid
+	}
+	if req.UserID == 0 {
+		req.UserID = userID
+	}
+	if req.UserID != userID || req.ChannelID == 0 || req.MessageID <= 0 {
+		return domain.EditFactCheckResult{}, domain.ErrChannelInvalid
+	}
+	return s.channels.EditFactCheck(ctx, req)
+}
+
+// GetFactChecks 批量读取一组消息的事实核查标签（Layer 231）。
+// Reuse the exact-message read boundary, including public preview and cleared history.
+func (s *Service) GetFactChecks(ctx context.Context, userID, channelID int64, messageIDs []int) (domain.FactCheckList, error) {
+	if s == nil || s.channels == nil || userID == 0 || channelID == 0 || len(messageIDs) == 0 {
+		return domain.FactCheckList{}, nil
+	}
+	history, err := s.GetMessages(ctx, userID, channelID, messageIDs)
+	if err != nil {
+		return domain.FactCheckList{}, err
+	}
+	return domain.FactChecksForMessages(history.Messages, messageIDs), nil
+}
+
 // EditMessage edits a channel/supergroup text message.
 func (s *Service) EditMessage(ctx context.Context, userID int64, req domain.EditChannelMessageRequest) (domain.EditChannelMessageResult, error) {
 	if s == nil || s.channels == nil || userID == 0 {
@@ -1687,6 +1787,9 @@ func (s *Service) ImportInvite(ctx context.Context, userID int64, req domain.Imp
 		return domain.CreateChannelResult{}, domain.ErrInviteHashEmpty
 	}
 	req.Hash = strings.TrimSpace(req.Hash)
+	if err := s.checkImportInviteLimit(ctx, userID, req); err != nil {
+		return domain.CreateChannelResult{}, err
+	}
 	res, err := s.channels.ImportInvite(ctx, req)
 	if err == nil {
 		s.invalidateActiveChannelIDs(userID)
@@ -1827,6 +1930,15 @@ func (s *Service) HideChatJoinRequest(ctx context.Context, userID int64, req dom
 	}
 	if req.UserID != userID || req.ChannelID == 0 || req.TargetUserID == 0 {
 		return domain.CreateChannelResult{}, domain.ErrChannelInvalid
+	}
+	if req.Approved {
+		at, err := s.atChannelsLimit(ctx, req.TargetUserID, req.ChannelID)
+		if err != nil {
+			return domain.CreateChannelResult{}, err
+		}
+		if at {
+			return domain.CreateChannelResult{}, domain.ErrUserChannelsTooMuch
+		}
 	}
 	res, err := s.channels.HideChatJoinRequest(ctx, req)
 	if err == nil {

@@ -16,6 +16,9 @@ import (
 	"go.uber.org/zap"
 
 	"telesrv/internal/admin"
+	"telesrv/internal/app/cryptopay"
+	"telesrv/internal/app/gifpack"
+	"telesrv/internal/app/stickerpack"
 	"telesrv/internal/app/giftpack"
 	"telesrv/internal/domain"
 )
@@ -44,15 +47,37 @@ type Service interface {
 	SetAccountFrozen(ctx context.Context, req admin.SetAccountFrozenRequest) (admin.CommandResult, error)
 	GrantPremium(ctx context.Context, req admin.GrantPremiumRequest) (admin.CommandResult, error)
 	GrantStars(ctx context.Context, req admin.GrantStarsRequest) (admin.CommandResult, error)
+	DebitStars(ctx context.Context, req admin.DebitStarsRequest) (admin.CommandResult, error)
+	GrantStarsAll(ctx context.Context, req admin.GrantStarsAllRequest) (admin.CommandResult, error)
+	CreditCryptoInvoice(ctx context.Context, req admin.CryptoPayInvoiceRequest) (admin.CommandResult, error)
+	ResolveCryptoInvoice(ctx context.Context, req admin.CryptoPayInvoiceRequest) (admin.CommandResult, error)
+	// Crypto payment settings: the Stars packages (see
+	// internal/admin/cryptopay_settings.go).
+	SetCryptoPaySettings(ctx context.Context, req admin.CryptoPaySettingsRequest) (admin.CommandResult, error)
+	// NOWPayments (see internal/admin/cryptopay_provider.go).
+	CryptoPayProvider(ctx context.Context) (cryptopay.ProviderView, error)
+	SetCryptoPayProvider(ctx context.Context, req admin.CryptoPayProviderRequest) (admin.CommandResult, error)
+	TestCryptoPayProvider(ctx context.Context, req admin.CryptoPayProviderTestRequest) (cryptopay.ProviderTestResult, error)
+	ReconcileCryptoPayProvider(ctx context.Context, req admin.CryptoPayProviderPaymentRequest) (admin.CommandResult, error)
+	SandboxPayCryptoPayProvider(ctx context.Context, req admin.CryptoPayProviderPaymentRequest) (admin.CommandResult, error)
+	SettleCryptoPayProviderExtra(ctx context.Context, req admin.CryptoPayProviderExtraRequest) (admin.CommandResult, error)
+	// Payments: the provider list and the per-provider switch (see
+	// internal/admin/payments.go).
+	PaymentsOverview(ctx context.Context) (cryptopay.PaymentsOverview, error)
+	SetPaymentsProviderEnabled(ctx context.Context, req admin.PaymentsProviderEnabledRequest) (admin.CommandResult, error)
+	DeleteAccount(ctx context.Context, req admin.DeleteAccountRequest) (admin.CommandResult, error)
+	AutoSubscribeBackfill(ctx context.Context, req admin.AutoSubscribeBackfillRequest) (admin.CommandResult, error)
 	UpsertPremiumPlan(ctx context.Context, req admin.UpsertPremiumPlanRequest) (admin.CommandResult, error)
 	RefundPremium(ctx context.Context, req admin.RefundPremiumRequest) (admin.CommandResult, error)
 	SetVerified(ctx context.Context, req admin.SetVerifiedRequest) (admin.CommandResult, error)
 	SetUserFlags(ctx context.Context, req admin.SetUserFlagsRequest) (admin.CommandResult, error)
 	SetChannelVerified(ctx context.Context, req admin.SetChannelVerifiedRequest) (admin.CommandResult, error)
 	SetChannelFlags(ctx context.Context, req admin.SetChannelFlagsRequest) (admin.CommandResult, error)
+	SetChannelFeedExcluded(ctx context.Context, req admin.SetChannelFeedExcludedRequest) (admin.CommandResult, error)
 	CreateBot(ctx context.Context, req admin.CreateBotRequest) (admin.CommandResult, error)
 	CreateBroadcast(ctx context.Context, req admin.CreateBroadcastRequest) (admin.CommandResult, error)
 	DeleteBot(ctx context.Context, req admin.DeleteBotRequest) (admin.CommandResult, error)
+	SetBotInfo(ctx context.Context, req admin.SetBotInfoRequest) (admin.CommandResult, error)
 	ExportBotToken(ctx context.Context, req admin.ExportBotTokenRequest) (admin.CommandResult, error)
 	SetSupport(ctx context.Context, req admin.SetSupportRequest) (admin.CommandResult, error)
 	SetUsername(ctx context.Context, req admin.SetUsernameRequest) (admin.CommandResult, error)
@@ -100,10 +125,32 @@ type Service interface {
 	SetGifCatalogEnabled(ctx context.Context, req admin.SetGifCatalogEnabledRequest) (admin.CommandResult, error)
 	SetGifCatalogSortOrder(ctx context.Context, req admin.SetGifCatalogSortOrderRequest) (admin.CommandResult, error)
 	SetGifCatalogCategory(ctx context.Context, req admin.SetGifCatalogCategoryRequest) (admin.CommandResult, error)
-	AutoCategorizeGifCatalog(ctx context.Context, req admin.AutoCategorizeGifCatalogRequest) (admin.CommandResult, error)
-	DeleteUncategorizedGifs(ctx context.Context, req admin.DeleteUncategorizedGifsRequest) (admin.CommandResult, error)
+	ImportGifPacks(ctx context.Context, req admin.ImportGifPacksRequest) (admin.CommandResult, error)
+	UploadGifPack(ctx context.Context, req admin.UploadGifPackRequest) (admin.CommandResult, error)
+	GifPackUpload(ctx context.Context, uploadID string) (gifpack.Upload, error)
+	GifPackUploadGif(ctx context.Context, uploadID, gifID string) ([]byte, bool, error)
+	InstallGifPack(ctx context.Context, req admin.InstallGifPackRequest) (admin.CommandResult, error)
+	RemoveGifPack(ctx context.Context, req admin.RemoveGifPackRequest) (admin.CommandResult, error)
+	ImportStickerPacks(ctx context.Context, req admin.ImportStickerPacksRequest) (admin.CommandResult, error)
+	UploadStickerPack(ctx context.Context, req admin.UploadStickerPackRequest) (admin.CommandResult, error)
+	StickerPackUpload(ctx context.Context, uploadID string) (stickerpack.Upload, error)
+	StickerPackUploadFile(ctx context.Context, uploadID string, documentID int64, thumb bool) ([]byte, string, bool, error)
+	InstallStickerPack(ctx context.Context, req admin.InstallStickerPackRequest) (admin.CommandResult, error)
+	RemoveStickerPack(ctx context.Context, req admin.RemoveStickerPackRequest) (admin.CommandResult, error)
 	DeleteGifCatalogEntry(ctx context.Context, req admin.DeleteGifCatalogEntryRequest) (admin.CommandResult, error)
+	WallpaperGallery(ctx context.Context) (admin.WallpaperGalleryView, error)
+	WallpaperGalleryThumb(ctx context.Context, id int64) ([]byte, string, bool, error)
+	CreateGalleryWallpaper(ctx context.Context, req admin.CreateGalleryWallpaperRequest) (admin.CommandResult, error)
+	SetGalleryWallpaperHidden(ctx context.Context, req admin.SetGalleryWallpaperHiddenRequest) (admin.CommandResult, error)
+	EditGalleryWallpaper(ctx context.Context, req admin.EditGalleryWallpaperRequest) (admin.CommandResult, error)
+	DeleteGalleryWallpaper(ctx context.Context, req admin.DeleteGalleryWallpaperRequest) (admin.CommandResult, error)
+	ReorderGalleryWallpapers(ctx context.Context, req admin.ReorderGalleryWallpapersRequest) (admin.CommandResult, error)
+	ResetWallpaperGallery(ctx context.Context, req admin.ResetWallpaperGalleryRequest) (admin.CommandResult, error)
+	AttachMenuBots(ctx context.Context) (admin.AttachMenuBotsView, error)
+	SetAttachMenuBotReview(ctx context.Context, req admin.SetAttachMenuBotReviewRequest) (admin.CommandResult, error)
 	ManualPurgeStorage(ctx context.Context, req admin.ManualPurgeStorageRequest) (admin.CommandResult, error)
+	StorageOrphans(ctx context.Context, limit int) (domain.StorageOrphanReport, error)
+	PurgeStorageOrphans(ctx context.Context, req admin.PurgeStorageOrphansRequest) (admin.CommandResult, error)
 	EmojiAnimation(ctx context.Context, documentID int64) ([]byte, bool, error)
 	ModerationCases(ctx context.Context, filter domain.ModerationCaseFilter) ([]domain.ModerationCase, error)
 	ModerationCase(ctx context.Context, caseID int64) (domain.ModerationCaseDetail, bool, error)
@@ -206,8 +253,23 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/accounts/{id}/avatar", s.authenticated(s.handleAccountAvatar))
 	mux.HandleFunc("POST /v1/accounts/grant-premium", s.authenticated(s.handleGrantPremium))
 	mux.HandleFunc("POST /v1/accounts/grant-stars", s.authenticated(s.handleGrantStars))
+	mux.HandleFunc("POST /v1/accounts/debit-stars", s.authenticated(s.handleDebitStars))
+	mux.HandleFunc("POST /v1/accounts/grant-stars-all", s.authenticated(s.handleGrantStarsAll))
+	mux.HandleFunc("POST /v1/accounts/delete", s.authenticated(s.handleDeleteAccount))
+	mux.HandleFunc("POST /v1/channels/auto-subscribe-backfill", s.authenticated(s.handleAutoSubscribeBackfill))
 	mux.HandleFunc("POST /v1/premium/plans/upsert", s.authorized(PermissionPremiumManage, s.handleUpsertPremiumPlan))
 	mux.HandleFunc("POST /v1/premium/refund", s.authorized(PermissionPremiumManage, s.handleRefundPremium))
+	mux.HandleFunc("POST /v1/cryptopay/credit", s.authorized(PermissionPremiumManage, s.handleCreditCryptoInvoice))
+	mux.HandleFunc("POST /v1/cryptopay/resolve", s.authorized(PermissionPremiumManage, s.handleResolveCryptoInvoice))
+	mux.HandleFunc("POST /v1/cryptopay/settings/set", s.authorized(PermissionPremiumManage, s.handleSetCryptoPaySettings))
+	mux.HandleFunc("GET /v1/cryptopay/provider", s.authorized(PermissionPremiumManage, s.handleCryptoPayProvider))
+	mux.HandleFunc("POST /v1/cryptopay/provider/set", s.authorized(PermissionPremiumManage, s.handleSetCryptoPayProvider))
+	mux.HandleFunc("POST /v1/cryptopay/provider/test", s.authorized(PermissionPremiumManage, s.handleTestCryptoPayProvider))
+	mux.HandleFunc("POST /v1/cryptopay/provider/reconcile", s.authorized(PermissionPremiumManage, s.handleReconcileCryptoPayProvider))
+	mux.HandleFunc("POST /v1/cryptopay/provider/sandbox-pay", s.authorized(PermissionPremiumManage, s.handleSandboxPayCryptoPayProvider))
+	mux.HandleFunc("POST /v1/cryptopay/provider/extra", s.authorized(PermissionPremiumManage, s.handleSettleCryptoPayProviderExtra))
+	mux.HandleFunc("GET /v1/payments", s.authorized(PermissionPremiumManage, s.handlePaymentsOverview))
+	mux.HandleFunc("POST /v1/payments/provider/enabled", s.authorized(PermissionPremiumManage, s.handleSetPaymentsProviderEnabled))
 	mux.HandleFunc("POST /v1/accounts/set-verified", s.authenticated(s.handleSetVerified))
 	mux.HandleFunc("POST /v1/accounts/set-flags", s.authenticated(s.handleSetUserFlags))
 	mux.HandleFunc("POST /v1/accounts/set-support", s.authenticated(s.handleSetSupport))
@@ -224,6 +286,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/channels/set-avatar", s.authenticated(s.handleSetChannelAvatar))
 	mux.HandleFunc("POST /v1/channels/set-verified", s.authenticated(s.handleSetChannelVerified))
 	mux.HandleFunc("POST /v1/channels/set-flags", s.authenticated(s.handleSetChannelFlags))
+	mux.HandleFunc("POST /v1/channels/set-feed-excluded", s.authenticated(s.handleSetChannelFeedExcluded))
 	mux.HandleFunc("POST /v1/channels/set-settings", s.authenticated(s.handleSetChannelSettings))
 	mux.HandleFunc("POST /v1/channels/set-username", s.authenticated(s.handleSetChannelUsername))
 	mux.HandleFunc("POST /v1/channels/set-color", s.authenticated(s.handleSetChannelColor))
@@ -231,6 +294,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/bots/create", s.authenticated(s.handleCreateBot))
 	mux.HandleFunc("POST /v1/broadcasts/create", s.authenticated(s.handleCreateBroadcast))
 	mux.HandleFunc("POST /v1/bots/delete", s.authenticated(s.handleDeleteBot))
+	mux.HandleFunc("POST /v1/bots/set-info", s.authenticated(s.handleSetBotInfo))
 	mux.HandleFunc("POST /v1/bots/export-token", s.authorized(PermissionBotTokenRead, s.handleExportBotToken))
 	mux.HandleFunc("POST /v1/messages/delete", s.authenticated(s.handleDeleteMessages))
 	mux.HandleFunc("POST /v1/messages/delete-history", s.authenticated(s.handleDeleteHistory))
@@ -248,12 +312,34 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/star-gift-catalog/set-enabled", s.authenticated(s.handleSetStarGiftCatalogEnabled))
 	mux.HandleFunc("POST /v1/star-gift-catalog/set-sort-order", s.authenticated(s.handleSetStarGiftCatalogSortOrder))
 	mux.HandleFunc("POST /v1/gif-catalog/set-category", s.authenticated(s.handleSetGifCatalogCategory))
-	mux.HandleFunc("POST /v1/gif-catalog/auto-categorize", s.authenticated(s.handleAutoCategorizeGifCatalog))
-	mux.HandleFunc("POST /v1/gif-catalog/delete-uncategorized", s.authenticated(s.handleDeleteUncategorizedGifs))
+	mux.HandleFunc("POST /v1/gif-packs/import", s.authenticated(s.handleImportGifPacks))
+	mux.HandleFunc("POST /v1/gif-packs/upload", s.authenticated(s.handleUploadGifPack))
+	mux.HandleFunc("GET /v1/gif-packs/uploads/{upload_id}", s.authenticated(s.handleGifPackUpload))
+	mux.HandleFunc("GET /v1/gif-packs/uploads/{upload_id}/gifs/{gif_id}", s.authenticated(s.handleGifPackUploadGif))
+	mux.HandleFunc("POST /v1/gif-packs/install", s.authenticated(s.handleInstallGifPack))
+	mux.HandleFunc("POST /v1/gif-packs/remove", s.authenticated(s.handleRemoveGifPack))
+	mux.HandleFunc("POST /v1/sticker-packs/import", s.authenticated(s.handleImportStickerPacks))
+	mux.HandleFunc("POST /v1/sticker-packs/upload", s.authenticated(s.handleUploadStickerPack))
+	mux.HandleFunc("GET /v1/sticker-packs/uploads/{upload_id}", s.authenticated(s.handleStickerPackUpload))
+	mux.HandleFunc("GET /v1/sticker-packs/uploads/{upload_id}/files/{document_id}", s.authenticated(s.handleStickerPackUploadFile))
+	mux.HandleFunc("POST /v1/sticker-packs/install", s.authenticated(s.handleInstallStickerPack))
+	mux.HandleFunc("POST /v1/sticker-packs/remove", s.authenticated(s.handleRemoveStickerPack))
 	mux.HandleFunc("POST /v1/gif-catalog/delete", s.authenticated(s.handleDeleteGifCatalogEntry))
 	mux.HandleFunc("POST /v1/storage/manual-purge", s.authenticated(s.handleManualPurgeStorage))
+	mux.HandleFunc("GET /v1/storage/orphans", s.authenticated(s.handleStorageOrphans))
+	mux.HandleFunc("POST /v1/storage/purge-orphans", s.authenticated(s.handlePurgeStorageOrphans))
 	mux.HandleFunc("GET /v1/stickers/documents/{id}/animation", s.authenticated(s.handleStickerDocumentAnimation))
 	mux.HandleFunc("GET /v1/gif-catalog/documents/{id}/preview", s.authenticated(s.handleGifCatalogDocumentPreview))
+	mux.HandleFunc("GET /v1/wallpaper-gallery", s.authenticated(s.handleWallpaperGallery))
+	mux.HandleFunc("GET /v1/wallpaper-gallery/{id}/thumb", s.authenticated(s.handleWallpaperGalleryThumb))
+	mux.HandleFunc("POST /v1/wallpaper-gallery/create", s.authenticated(s.handleCreateGalleryWallpaper))
+	mux.HandleFunc("POST /v1/wallpaper-gallery/set-hidden", s.authenticated(s.handleSetGalleryWallpaperHidden))
+	mux.HandleFunc("POST /v1/wallpaper-gallery/edit", s.authenticated(s.handleEditGalleryWallpaper))
+	mux.HandleFunc("POST /v1/wallpaper-gallery/delete", s.authenticated(s.handleDeleteGalleryWallpaper))
+	mux.HandleFunc("POST /v1/wallpaper-gallery/reorder", s.authenticated(s.handleReorderGalleryWallpapers))
+	mux.HandleFunc("POST /v1/wallpaper-gallery/reset", s.authenticated(s.handleResetWallpaperGallery))
+	mux.HandleFunc("GET /v1/attach-menu-bots", s.authenticated(s.handleAttachMenuBots))
+	mux.HandleFunc("POST /v1/attach-menu-bots/review", s.authenticated(s.handleSetAttachMenuBotReview))
 	mux.HandleFunc("GET /v1/private-media", s.authenticated(s.handlePrivateMediaFile))
 	mux.HandleFunc("POST /v1/system-notice", s.authenticated(s.handleSystemNotice))
 	mux.HandleFunc("GET /v1/star-gift-catalog/{gift_id}/animation", s.authenticated(s.handleStarGiftCatalogAnimation))
@@ -367,6 +453,69 @@ func (s *Server) handleGrantStars(w http.ResponseWriter, r *http.Request) {
 	writeCommandResult(w, result, err)
 }
 
+func (s *Server) handleDebitStars(w http.ResponseWriter, r *http.Request) {
+	var req admin.DebitStarsRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.DebitStars(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleGrantStarsAll(w http.ResponseWriter, r *http.Request) {
+	var req admin.GrantStarsAllRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.GrantStarsAll(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleCreditCryptoInvoice(w http.ResponseWriter, r *http.Request) {
+	var req admin.CryptoPayInvoiceRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.CreditCryptoInvoice(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleResolveCryptoInvoice(w http.ResponseWriter, r *http.Request) {
+	var req admin.CryptoPayInvoiceRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.ResolveCryptoInvoice(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleSetCryptoPaySettings(w http.ResponseWriter, r *http.Request) {
+	var req admin.CryptoPaySettingsRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.SetCryptoPaySettings(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
+	var req admin.DeleteAccountRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.DeleteAccount(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleAutoSubscribeBackfill(w http.ResponseWriter, r *http.Request) {
+	var req admin.AutoSubscribeBackfillRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.AutoSubscribeBackfill(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
 func (s *Server) handleUpsertPremiumPlan(w http.ResponseWriter, r *http.Request) {
 	var req admin.UpsertPremiumPlanRequest
 	if !decodeJSON(w, r, &req) {
@@ -409,6 +558,15 @@ func (s *Server) handleSetUserFlags(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := s.svc.SetUserFlags(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleSetChannelFeedExcluded(w http.ResponseWriter, r *http.Request) {
+	var req admin.SetChannelFeedExcludedRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.SetChannelFeedExcluded(r.Context(), req)
 	writeCommandResult(w, result, err)
 }
 
@@ -643,6 +801,15 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := s.svc.DeleteBot(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleSetBotInfo(w http.ResponseWriter, r *http.Request) {
+	var req admin.SetBotInfoRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.SetBotInfo(r.Context(), req)
 	writeCommandResult(w, result, err)
 }
 
@@ -908,21 +1075,14 @@ func (s *Server) handleSetGifCatalogCategory(w http.ResponseWriter, r *http.Requ
 	writeCommandResult(w, result, err)
 }
 
-func (s *Server) handleAutoCategorizeGifCatalog(w http.ResponseWriter, r *http.Request) {
-	var req admin.AutoCategorizeGifCatalogRequest
+func (s *Server) handleImportGifPacks(w http.ResponseWriter, r *http.Request) {
+	var req admin.ImportGifPacksRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	result, err := s.svc.AutoCategorizeGifCatalog(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleDeleteUncategorizedGifs(w http.ResponseWriter, r *http.Request) {
-	var req admin.DeleteUncategorizedGifsRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.DeleteUncategorizedGifs(r.Context(), req)
+	// Detached from the request: a long import must not stop halfway when
+	// the panel (or a proxy timeout) drops the connection.
+	result, err := s.svc.ImportGifPacks(context.WithoutCancel(r.Context()), req)
 	writeCommandResult(w, result, err)
 }
 
@@ -932,6 +1092,26 @@ func (s *Server) handleManualPurgeStorage(w http.ResponseWriter, r *http.Request
 		return
 	}
 	result, err := s.svc.ManualPurgeStorage(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+// handleStorageOrphans is the read-only orphan report; ?limit bounds the list.
+func (s *Server) handleStorageOrphans(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	report, err := s.svc.StorageOrphans(r.Context(), limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handlePurgeStorageOrphans(w http.ResponseWriter, r *http.Request) {
+	var req admin.PurgeStorageOrphansRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.PurgeStorageOrphans(r.Context(), req)
 	writeCommandResult(w, result, err)
 }
 

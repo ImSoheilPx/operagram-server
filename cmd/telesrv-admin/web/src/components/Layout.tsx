@@ -4,10 +4,12 @@ import {
   ChevronDown,
   ChevronsLeft,
   ChevronsRight,
+  CircleDollar,
   Comments,
   Database,
   Envelope,
   FaceRobot,
+  Paperclip,
   FaceSmile,
   Gem,
   Filmstrip,
@@ -30,6 +32,7 @@ import {
   Shield,
   ShieldExclamation,
   Sparkles,
+  Star,
   Sticker
 } from "@gravity-ui/icons";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
@@ -39,6 +42,7 @@ import { permissionBotVerificationReview, permissionServerManage, permissionAdmi
   permissionAuditRead,
   permissionPremiumManage,
   permissionRatingsRead,
+  permissionStarsRead,
   permissionStarGiftsRead,
   permissionStarGiftsManage,
   permissionAccountsRead,
@@ -55,7 +59,9 @@ import { type Navigate, type RouteState, routeSection, routeTitle } from "../rou
 import { AddServerLinkModal } from "./AddServerLinkModal";
 import { AppBackground } from "./AppBackground";
 import { AppLink } from "./AppLink";
+import { ConfigIssuesBanner, ConfigIssuesProvider } from "./ConfigIssues";
 import { PageHeaderContext, ServerUpdateContext } from "./pageHeader";
+import { withBase } from "../lib/base";
 
 // Compresses a sorted (or unsorted) list of layer numbers into run-length
 // ranges for the compact sidebar label, e.g. [225,226,227,228,229] -> "225-229",
@@ -83,7 +89,7 @@ export function BootScreen() {
   return (
     <div className="boot-screen">
       <div className="brand compact brand-elevated">
-        <span className="brand-mark"><img src="/logo.png" alt="OperaGram" /></span>
+        <span className="brand-mark"><img src={withBase("/logo.png")} alt="OperaGram" /></span>
         <span>
           <strong>OperaGram</strong>
           <small>{"Admin Console"}</small>
@@ -122,6 +128,7 @@ export function Shell({
   const canReadAuditLog = useCan(permissionAuditRead);
   const canManagePremium = useCan(permissionPremiumManage);
   const canReadRatings = useCan(permissionRatingsRead);
+  const canReadStars = useCan(permissionStarsRead);
   const canReadStarGifts = useCan(permissionStarGiftsRead);
   const canManageStarGifts = useCan(permissionStarGiftsManage);
   // Each section entry is hidden without the right to open it: the route is
@@ -223,7 +230,7 @@ export function Shell({
   }, [canManageServer]);
   const [brandIconFailed, setBrandIconFailed] = useState(false);
   const brandName = identity?.name?.trim() || "OperaGram";
-  const brandIconSrc = identity?.iconExt && !brandIconFailed ? api.serverIconURL() : "/logo.png";
+  const brandIconSrc = identity?.iconExt && !brandIconFailed ? api.serverIconURL() : withBase("/logo.png");
 
   // The browser tab (title + favicon) follows the same custom-identity
   // override as the sidebar brand above, so a re-labeled server actually
@@ -239,7 +246,7 @@ export function Shell({
       document.head.appendChild(link);
     }
     const linkEl = link;
-    const src = identity?.iconExt && !brandIconFailed ? api.serverIconURL() : "/logo.png";
+    const src = identity?.iconExt && !brandIconFailed ? api.serverIconURL() : withBase("/logo.png");
     // Browsers render the favicon file as-is -- they don't apply the
     // sidebar's CSS border-radius to it, so a square-cornered source image
     // (the default logo, or whatever shape an operator's uploaded icon
@@ -312,7 +319,7 @@ export function Shell({
 
           {(canReadAccounts || canReadChannels || canReadMessages || canReadBots || canReadBroadcasts) && (
             <NavSection title={"Users and chats"} icon={<Persons />} route={route} collapsed={navCollapsed}
-              paths={["/accounts", "/channels", "/messages", "/bots", "/broadcasts"]}>
+              paths={["/accounts", "/channels", "/messages", "/bots", "/attach-menu", "/broadcasts"]}>
               {canReadAccounts && (
                 <NavLink icon={<Person />} href="/accounts" route={route} navigate={navigate}>{"Accounts"}</NavLink>
               )}
@@ -332,6 +339,9 @@ export function Shell({
               )}
               {canReadBots && (
                 <NavLink icon={<FaceRobot />} href="/bots" route={route} navigate={navigate}>{"Bots"}</NavLink>
+              )}
+              {canReadBots && (
+                <NavLink icon={<Paperclip />} href="/attach-menu" route={route} navigate={navigate}>{"Attach menu"}</NavLink>
               )}
               {canReadBroadcasts && (
                 <NavLink icon={<Megaphone />} href="/broadcasts" route={route} navigate={navigate}>{"Broadcasts"}</NavLink>
@@ -356,18 +366,25 @@ export function Shell({
 
           {canReadContent && (
             <NavSection title={"Content"} icon={<Picture />} route={route} collapsed={navCollapsed}
-              paths={["/stickers", "/emoji", "/gif-catalog"]}>
+              paths={["/stickers", "/emoji", "/gif-catalog", "/wallpapers"]}>
               <NavLink icon={<Sticker />} href="/stickers" route={route} navigate={navigate}>{"Stickers"}</NavLink>
               <NavLink icon={<FaceSmile />} href="/emoji" route={route} navigate={navigate}>{"Emoji"}</NavLink>
               <NavLink icon={<Filmstrip />} href="/gif-catalog" route={route} navigate={navigate}>{"GIFs"}</NavLink>
+              <NavLink icon={<Picture />} href="/wallpapers" route={route} navigate={navigate}>{"Wallpapers"}</NavLink>
             </NavSection>
           )}
 
-          {(canManagePremium || canReadRatings || canReadStarGifts || canManageStarGifts || canReadUsernames) && (
+          {(canManagePremium || canReadStars || canReadRatings || canReadStarGifts || canManageStarGifts || canReadUsernames) && (
             <NavSection title={"Economy"} icon={<Gem />} route={route} collapsed={navCollapsed}
-              paths={["/premium", "/account-ratings", "/star-gift-catalog", "/give-gifts", "/collectible-usernames"]}>
+              paths={["/premium", "/stars", "/payments", "/crypto-payments", "/account-ratings", "/star-gift-catalog", "/give-gifts", "/collectible-usernames"]}>
               {canManagePremium && (
                 <NavLink icon={<Sparkles />} href="/premium" route={route} navigate={navigate}>{"Premium"}</NavLink>
+              )}
+              {canReadStars && (
+                <NavLink icon={<Star />} href="/stars" route={route} navigate={navigate}>{"Stars"}</NavLink>
+              )}
+              {canReadStars && (
+                <NavLink icon={<CircleDollar />} href="/payments" activeWhen={(path) => path.startsWith("/payments") || path.startsWith("/crypto-payments")} route={route} navigate={navigate}>{"Payments"}</NavLink>
               )}
               {canReadRatings && (
                 <NavLink icon={<Medal />} href="/account-ratings" route={route} navigate={navigate}>{"Ratings"}</NavLink>
@@ -477,9 +494,14 @@ export function Shell({
           </div>
         </header>
         <main className="content">
-          <PageHeaderContext.Provider value={slots}>
-            <ServerUpdateContext.Provider value={serverUpdate}>{children}</ServerUpdateContext.Provider>
-          </PageHeaderContext.Provider>
+          <ConfigIssuesProvider enabled={canManageServer}>
+            {/* An invalid .env setting, above whatever page is open: the
+                panel is often the only thing still running when it matters. */}
+            <ConfigIssuesBanner onFix={(key) => navigate(`/server-settings?key=${encodeURIComponent(key)}`)} />
+            <PageHeaderContext.Provider value={slots}>
+              <ServerUpdateContext.Provider value={serverUpdate}>{children}</ServerUpdateContext.Provider>
+            </PageHeaderContext.Provider>
+          </ConfigIssuesProvider>
         </main>
       </div>
       {/* Behind everything, fixed to the viewport. The sidebar and topbar paint

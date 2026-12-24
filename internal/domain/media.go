@@ -114,6 +114,10 @@ type DocumentSpec struct {
 	// NosoundVideo 对应 inputMediaUploadedDocument.nosound_video。真实 GIF 仍会
 	// 转成 MP4，但该标志存在时按普通无声视频落库，不附 animated 属性（album 路径）。
 	NosoundVideo bool
+	// ThumbBytes is a thumbnail that arrived with the file itself (Bot API
+	// thumbnail of a multipart upload); CreateDocumentFromBytes stores it as
+	// doc:<id>:m like Thumb. Not part of upload intent hashes.
+	ThumbBytes []byte `json:"-"`
 }
 
 // FileDownloadRequest 是 upload.getFile 解析后的下载请求；
@@ -205,6 +209,8 @@ type DocumentAttribute struct {
 	StickerSetAccessHash int64  `json:"sticker_set_access_hash,omitempty"`
 	Free                 bool   `json:"free,omitempty"`       // custom_emoji
 	TextColor            bool   `json:"text_color,omitempty"` // custom_emoji
+	// wave3-stickers: where a mask sticker sits on a face.
+	MaskCoords *MaskCoords `json:"mask_coords,omitempty"`
 
 	// video
 	Duration          float64 `json:"duration,omitempty"`
@@ -428,6 +434,8 @@ const (
 	MessageMediaKindStory    MessageMediaKind = "story"
 	MessageMediaKindWebPage  MessageMediaKind = "web_page"
 	MessageMediaKindGiveaway MessageMediaKind = "giveaway"
+	MessageMediaKindInvoice  MessageMediaKind = "invoice"
+	MessageMediaKindWidget   MessageMediaKind = "widget"
 )
 
 // MessageGiveaway is the immutable launch-card snapshot shown in the boost
@@ -548,6 +556,14 @@ type MessageWebPage struct {
 	// ComposeToneEmojiID 映射 webPageAttributeAiComposeTone，用于 TDesktop 渲染
 	// addstyle tone 分享卡片；0 表示普通网页。
 	ComposeToneEmojiID int64 `json:"compose_tone_emoji_id,omitempty"`
+	// UniqueGift maps webPageAttributeUniqueStarGift (type telegram_nft).
+	UniqueGift *UniqueStarGift `json:"unique_gift,omitempty"`
+	// CollectionIcons maps webPageAttributeStarGiftCollection (telegram_collection).
+	CollectionIcons []Document `json:"collection_icons,omitempty"`
+	// AuctionGift and AuctionEndDate map webPageAttributeStarGiftAuction
+	// (telegram_auction).
+	AuctionGift    *StarGift `json:"auction_gift,omitempty"`
+	AuctionEndDate int       `json:"auction_end_date,omitempty"`
 
 	ForceLargeMedia bool `json:"force_large_media,omitempty"`
 	ForceSmallMedia bool `json:"force_small_media,omitempty"`
@@ -587,6 +603,9 @@ const (
 	// MessageServiceActionSetChatTheme 映射 messageActionSetChatTheme：
 	// 私聊双方共享的 chat theme token 变更。
 	MessageServiceActionSetChatTheme MessageServiceActionKind = "set_chat_theme"
+	// MessageServiceActionSetChatWallpaper maps messageActionSetChatWallPaper
+	// in a private chat; the payload is ChatWallpaper.
+	MessageServiceActionSetChatWallpaper MessageServiceActionKind = "set_chat_wallpaper"
 	// MessageServiceActionNoForwardsToggle / Request 映射私聊内容保护的
 	// 状态切换与关闭请求。会话级保护不能写入普通消息的 NoForwards 字段。
 	MessageServiceActionNoForwardsToggle  MessageServiceActionKind = "no_forwards_toggle"
@@ -611,6 +630,12 @@ const (
 	// MessageServiceActionGiftPremium maps messageActionGiftPremium. Not sent
 	// yet -- see internal/app/premium's package doc.
 	MessageServiceActionGiftPremium MessageServiceActionKind = "gift_premium"
+	// MessageServiceActionPayment is messageActionPaymentSentMe: a payer settled
+	// an invoice of ours.
+	MessageServiceActionPayment MessageServiceActionKind = "payment_sent_me"
+	// MessageServiceActionSetMessagesTTL maps messageActionSetMessagesTTL in a
+	// private chat: the auto-delete timer changed (TTLPeriod, 0 = off).
+	MessageServiceActionSetMessagesTTL MessageServiceActionKind = "set_messages_ttl"
 )
 
 // MessagePhoneCallAction 是 messageActionPhoneCall 的协议中立载荷。
@@ -692,6 +717,7 @@ type MessageServiceAction struct {
 	WebViewData           *MessageWebViewDataAction           `json:"web_view_data,omitempty"`
 	RequestedPeer         *MessageRequestedPeerAction         `json:"requested_peer,omitempty"`
 	ChatThemeEmoticon     string                              `json:"chat_theme_emoticon,omitempty"`
+	ChatWallpaper         *MessageChatWallpaperAction         `json:"chat_wallpaper,omitempty"`
 	NoForwards            *MessageNoForwardsAction            `json:"no_forwards,omitempty"`
 	StarGift              *MessageStarGiftAction              `json:"star_gift,omitempty"`
 	StarGiftUnique        *MessageStarGiftUniqueAction        `json:"star_gift_unique,omitempty"`
@@ -699,6 +725,32 @@ type MessageServiceAction struct {
 	StarGiftOfferDeclined *MessageStarGiftOfferDeclinedAction `json:"star_gift_offer_declined,omitempty"`
 	// Text 承载 MessageServiceActionCustomText 的固定通知文案（messageActionCustomAction.message）。
 	Text string `json:"text,omitempty"`
+	// Payment is the bot's copy of a settled XTR invoice.
+	Payment *MessagePaymentAction `json:"payment,omitempty"`
+	// GameScore is messageActionGameScore (wave3-games).
+	GameScore *MessageGameScoreAction `json:"game_score,omitempty"`
+	// TTLPeriod is the new auto-delete period of set_messages_ttl.
+	TTLPeriod int `json:"ttl_period,omitempty"`
+	// ManagedBotID is messageActionManagedBotCreated.bot_id. // wave5-managed
+	ManagedBotID int64 `json:"managed_bot_id,omitempty"`
+}
+
+// MessagePaymentAction is projected as messageActionPaymentSentMe, which is what
+// a bot receives once a payer settles an invoice. It is the only place a bot
+// learns the charge id, and therefore the only way it can later refund.
+type MessagePaymentAction struct {
+	Currency         string `json:"currency"`
+	TotalAmount      int64  `json:"total_amount"`
+	Payload          string `json:"payload,omitempty"`
+	ChargeID         string `json:"charge_id"`
+	ProviderChargeID string `json:"provider_charge_id"`
+	Title            string `json:"title,omitempty"`
+	Description      string `json:"description,omitempty"`
+	// wave3-money: invoice links and Stars subscriptions.
+	InvoiceSlug           string `json:"invoice_slug,omitempty"`
+	RecurringInit         bool   `json:"recurring_init,omitempty"`
+	RecurringUsed         bool   `json:"recurring_used,omitempty"`
+	SubscriptionUntilDate int    `json:"subscription_until_date,omitempty"`
 }
 
 // MessageStarGiftOfferAction/OfferDeclined carry a resale price offer on a
@@ -793,6 +845,7 @@ type MessageMedia struct {
 	Story          *MessageStory         `json:"story,omitempty"`
 	WebPage        *MessageWebPage       `json:"web_page,omitempty"`
 	Giveaway       *MessageGiveaway      `json:"giveaway,omitempty"`
+	Widget         *MessageWidget        `json:"widget,omitempty"`
 	Spoiler        bool                  `json:"spoiler,omitempty"`
 	TTLSeconds     int                   `json:"ttl_seconds,omitempty"`
 	Nopremium      bool                  `json:"nopremium,omitempty"`
@@ -802,6 +855,19 @@ type MessageMedia struct {
 	// InvertMedia 映射 message.invert_media：媒体（典型为链接预览）渲染在文本上方。
 	// 存于媒体快照而非消息行，避免新增消息表列；读时投影为 tg.Message.invert_media。
 	InvertMedia bool `json:"invert_media,omitempty"`
+	// VideoCover and VideoTimestamp are messageMediaDocument.video_cover and
+	// video_timestamp: a cover photo and start position of a video.
+	VideoCover     *Photo `json:"video_cover,omitempty"`
+	VideoTimestamp int    `json:"video_timestamp,omitempty"`
+	// ProductInvoice is a bot's XTR product sale (Bot API sendInvoice).
+	ProductInvoice *Invoice `json:"product_invoice,omitempty"`
+	// PremiumInvoice is a Premium plan offered by the built-in Premium bot.
+	// Paying it goes through the Premium checkout, never the bot's wallet.
+	PremiumInvoice *PremiumInvoice `json:"premium_invoice,omitempty"`
+	// Game is messageMediaGame (wave3-games).
+	Game *MessageGame `json:"game,omitempty"`
+	// PaidMedia is messageMediaPaidMedia (paid_media.go). // wave3-paidmedia
+	PaidMedia *MessagePaidMedia `json:"paid_media,omitempty"`
 }
 
 // IsMusic reports whether the message media is a music document rather than a
@@ -905,6 +971,19 @@ type StickerSet struct {
 	Software        string           `json:"software,omitempty"`
 	// SystemKey 是 TDesktop 系统集的稳定标识（如 "animated_emoji"、"dice:🎲"），用于 InputStickerSet* 路由。
 	SystemKey string `json:"system_key,omitempty"`
+	// wave3-stickers: CreatorBotID is the bot that created the set for
+	// CreatorUserID through the Bot API (only that bot edits it there);
+	// ThumbFileDocumentID is a thumbnail file set with
+	// stickers.setStickerSetThumb, downloaded as inputStickerSetThumb.
+	CreatorBotID        int64 `json:"creator_bot_id,omitempty"`
+	ThumbFileDocumentID int64 `json:"thumb_file_document_id,omitempty"`
+	// PackID is the sticker pack (internal/app/stickerpack) that owns the
+	// set, empty for sets made by users, bots, the admin panel or the old
+	// seed. Only the pack importer writes it.
+	PackID string `json:"pack_id,omitempty"`
+	// FeaturedHidden keeps a pack set out of Trending (the pack's
+	// "featured": false). Only the pack importer writes it.
+	FeaturedHidden bool `json:"featured_hidden,omitempty"`
 }
 
 const (
@@ -921,6 +1000,10 @@ type StickerSetItemInput struct {
 	DocumentAccessHash int64
 	Emoji              string
 	Keywords           string
+	// wave3-stickers: Emojis is a Bot API emoji_list (else Emoji is split
+	// into single emoji); MaskCoords applies to mask sets only.
+	Emojis     []string
+	MaskCoords *MaskCoords
 }
 
 type CreateStickerSetRequest struct {
@@ -934,6 +1017,10 @@ type CreateStickerSetRequest struct {
 	Items           []StickerSetItemInput
 	Software        string
 	Date            int
+	// wave3-stickers: a bot creates the set for CreatorUserID; the short
+	// name must end in "_by_<BotUsername>".
+	CreatorBotID int64
+	BotUsername  string
 }
 
 // ProfilePhotoKind distinguishes a user's real profile photo from the fallback

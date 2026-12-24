@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"telesrv/internal/domain"
 	"telesrv/internal/store"
@@ -104,10 +105,11 @@ func apiUpdate(event domain.UpdateEvent) (map[string]any, string, bool) {
 		if !apiMessageProjectable(event.Message) {
 			return nil, "", false
 		}
+		key := apiMessageUpdateKey(event.Message, event.Channels, false)
 		return map[string]any{
 			"update_id": updateID,
-			"message":   apiMessage(event.Message, event.Users, event.Channels),
-		}, "message", true
+			key:         apiMessageWithReply(event.Message, event.BotAPIReplyTo, event.Users, event.Channels),
+		}, key, true
 	case domain.UpdateEventEditMessage:
 		if event.EphemeralMessage != nil {
 			message, ok := apiEphemeralMessage(*event.EphemeralMessage, event.Users, event.Channels)
@@ -119,10 +121,11 @@ func apiUpdate(event domain.UpdateEvent) (map[string]any, string, bool) {
 		if !apiMessageProjectable(event.Message) {
 			return nil, "", false
 		}
+		key := apiMessageUpdateKey(event.Message, event.Channels, true)
 		return map[string]any{
-			"update_id":      updateID,
-			"edited_message": apiMessage(event.Message, event.Users, event.Channels),
-		}, "edited_message", true
+			"update_id": updateID,
+			key:         apiMessageWithReply(event.Message, event.BotAPIReplyTo, event.Users, event.Channels),
+		}, key, true
 	case domain.UpdateEventBotCallbackQuery:
 		callback := event.BotCallbackQuery
 		if callback == nil || callback.ID == 0 || callback.UserID == 0 {
@@ -142,7 +145,13 @@ func apiUpdate(event domain.UpdateEvent) (map[string]any, string, bool) {
 			"id":            strconv.FormatInt(callback.ID, 10),
 			"from":          apiUser(from),
 			"chat_instance": strconv.FormatInt(callback.ChatInstance, 10),
-			"data":          string(callback.Data),
+		}
+		// Telegram leaves data out for a button that has none.
+		if len(callback.Data) > 0 {
+			query["data"] = string(callback.Data)
+		}
+		if callback.GameShortName != "" { // wave3-games
+			query["game_short_name"] = callback.GameShortName
 		}
 		if callback.InlineMessage != nil {
 			inlineMessageID, ok := encodeBotAPIInlineMessageID(*callback.InlineMessage)
@@ -163,12 +172,40 @@ func apiUpdate(event domain.UpdateEvent) (map[string]any, string, bool) {
 			if callback.MessageID <= 0 || event.Message.ID != callback.MessageID {
 				return nil, "", false
 			}
-			query["message"] = apiMessage(event.Message, event.Users, event.Channels)
+			query["message"] = apiMessageWithReply(event.Message, event.BotAPIReplyTo, event.Users, event.Channels)
 		}
 		return map[string]any{
 			"update_id":      updateID,
 			"callback_query": query,
 		}, "callback_query", true
+	case domain.UpdateEventBotPreCheckoutQuery:
+		query := event.BotPreCheckout
+		if query == nil || query.ID == 0 || query.UserID <= 0 ||
+			query.Currency == "" || query.TotalAmount <= 0 || query.BotUserID != event.UserID {
+			return nil, "", false
+		}
+		var from domain.User
+		for _, user := range event.Users {
+			if user.ID == query.UserID {
+				from = user
+				break
+			}
+		}
+		if from.ID == 0 {
+			from = domain.User{ID: query.UserID}
+		}
+		return map[string]any{
+			"update_id": updateID,
+			"pre_checkout_query": map[string]any{
+				"id":              strconv.FormatInt(query.ID, 10),
+				"from":            apiUser(from),
+				"currency":        query.Currency,
+				"total_amount":    query.TotalAmount,
+				"invoice_payload": query.Payload,
+			},
+		}, "pre_checkout_query", true
+	case domain.UpdateEventBotAPIEvent:
+		return apiEventUpdate(event, updateID)
 	default:
 		return nil, "", false
 	}
@@ -253,7 +290,11 @@ func apiMessageProjectable(msg domain.Message) bool {
 	if msg.Out || msg.ID <= 0 {
 		return false
 	}
-	return msg.Body != "" || (msg.RichMessage != nil && len(msg.RichMessage.BotAPIProjection) > 0) || len(apiMessageMedia(msg.Media, nil, nil)) > 0
+	if apiSuccessfulPayment(msg.Media) != nil {
+		return true
+	}
+	return msg.Body != "" || (msg.RichMessage != nil && len(msg.RichMessage.BotAPIProjection) > 0) || len(apiMessageMedia(msg.Media, nil, nil)) > 0 ||
+		apiServiceMessageProjectable(msg)
 }
 
 func apiUser(u domain.User) map[string]any {
@@ -272,6 +313,12 @@ func apiUser(u domain.User) map[string]any {
 	if u.Username != "" {
 		out["username"] = u.Username
 	}
+	if u.PremiumActiveAt(time.Now().Unix()) {
+		out["is_premium"] = true
+	}
+	if u.BotAPILanguageCode != "" && !u.Bot { // wave2-updates
+		out["language_code"] = u.BotAPILanguageCode
+	}
 	return out
 }
 
@@ -289,7 +336,7 @@ func apiMessage(msg domain.Message, users []domain.User, channelLists ...[]domai
 	out := map[string]any{
 		"message_id": msg.ID,
 		"date":       msg.Date,
-		"chat":       apiChat(msg.Peer, userByID),
+		"chat":       apiChat(msg.Peer, userByID, channelByID),
 	}
 	if msg.From.Type == domain.PeerTypeUser && msg.From.ID != 0 {
 		from := userByID[msg.From.ID]
@@ -301,12 +348,22 @@ func apiMessage(msg domain.Message, users []domain.User, channelLists ...[]domai
 		}
 		out["from"] = apiUser(from)
 	}
-	media := apiMessageMedia(msg.Media, userByID, channelByID)
+	apiMessageObjectFields(out, msg, userByID, channelByID)
+	apiSuggestedPostFields(out, msg, userByID) // wave4-content
+	apiServiceMessageFields(out, msg, userByID, channelByID)
+	// A settled invoice reaches the bot as successful_payment, which is where it
+	// gets telegram_payment_charge_id for a later refundStarPayment.
+	if payment := apiSuccessfulPayment(msg.Media); payment != nil {
+		out["successful_payment"] = payment
+	}
+	media := apiMessageMedia(apiPaidMediaForBot(msg), userByID, channelByID) // wave3-paidmedia
 	if msg.Body != "" {
 		if apiMediaUsesCaption(media) {
 			out["caption"] = msg.Body
 		} else if poll, ok := media["poll"].(map[string]any); ok {
 			poll["description"] = msg.Body
+		} else if game, ok := media["game"].(map[string]any); ok { // wave3-games: Game.text
+			game["text"] = msg.Body
 		} else {
 			out["text"] = msg.Body
 		}
@@ -316,6 +373,8 @@ func apiMessage(msg domain.Message, users []domain.User, channelLists ...[]domai
 			out["caption_entities"] = entities
 		} else if poll, ok := media["poll"].(map[string]any); ok && msg.Body != "" {
 			poll["description_entities"] = entities
+		} else if game, ok := media["game"].(map[string]any); ok { // wave3-games: Game.text_entities
+			game["text_entities"] = entities
 		} else {
 			out["entities"] = entities
 		}
@@ -329,11 +388,13 @@ func apiMessage(msg domain.Message, users []domain.User, channelLists ...[]domai
 	if msg.EditDate > 0 {
 		out["edit_date"] = msg.EditDate
 	}
-	if msg.ReplyTo != nil && msg.ReplyTo.MessageID > 0 {
+	if external := apiExternalReply(msg, userByID, channelByID); external != nil {
+		out["external_reply"] = external
+	} else if msg.ReplyTo != nil && msg.ReplyTo.MessageID > 0 {
 		out["reply_to_message"] = map[string]any{
 			"message_id": msg.ReplyTo.MessageID,
 			"date":       0,
-			"chat":       apiChat(msg.ReplyTo.Peer, userByID),
+			"chat":       apiChat(msg.ReplyTo.Peer, userByID, channelByID),
 		}
 	}
 	if markup := apiReplyMarkup(msg.ReplyMarkup); markup != nil {
@@ -344,11 +405,24 @@ func apiMessage(msg domain.Message, users []domain.User, channelLists ...[]domai
 			out[k] = v
 		}
 	}
+	if msg.Media != nil {
+		if msg.Media.Spoiler && apiMediaSupportsSpoiler(media) {
+			out["has_media_spoiler"] = true
+		}
+		if msg.Media.InvertMedia && msg.Body != "" && (apiMediaSupportsSpoiler(media) || apiMediaIsWidget(media)) { // wave4-content: widget
+			out["show_caption_above_media"] = true
+		}
+		if options := apiLinkPreviewOptions(msg.Media); options != nil {
+			out["link_preview_options"] = options
+		}
+	}
 	return out
 }
 
-func apiMediaUsesCaption(media map[string]any) bool {
-	for _, key := range []string{"photo", "live_photo", "animation", "audio", "document", "video", "voice"} {
+// apiMediaSupportsSpoiler reports whether the projected media is one of the
+// kinds Bot API gives has_media_spoiler and show_caption_above_media.
+func apiMediaSupportsSpoiler(media map[string]any) bool {
+	for _, key := range []string{"photo", "live_photo", "animation", "video"} {
 		if _, ok := media[key]; ok {
 			return true
 		}
@@ -356,34 +430,39 @@ func apiMediaUsesCaption(media map[string]any) bool {
 	return false
 }
 
-func apiChat(peer domain.Peer, users map[int64]domain.User) map[string]any {
-	switch peer.Type {
-	case domain.PeerTypeUser:
-		out := map[string]any{
-			"id":   peer.ID,
-			"type": "private",
-		}
-		if u := users[peer.ID]; u.ID != 0 {
-			out["first_name"] = apiUserFirstName(u)
-			if u.LastName != "" {
-				out["last_name"] = u.LastName
-			}
-			if u.Username != "" {
-				out["username"] = u.Username
-			}
-		}
-		return out
-	case domain.PeerTypeChannel:
-		return map[string]any{
-			"id":   -1000000000000 - peer.ID,
-			"type": "supergroup",
-		}
-	default:
-		return map[string]any{
-			"id":   peer.ID,
-			"type": "private",
+// apiLinkPreviewOptions projects a text message's link preview as the
+// Message.link_preview_options object: the previewed URL and the size and
+// placement the sender chose.
+func apiLinkPreviewOptions(media *domain.MessageMedia) map[string]any {
+	if media == nil || media.Kind != domain.MessageMediaKindWebPage || media.WebPage == nil {
+		return nil
+	}
+	out := map[string]any{}
+	if media.WebPage.URL != "" {
+		out["url"] = media.WebPage.URL
+	}
+	if media.WebPage.ForceSmallMedia {
+		out["prefer_small_media"] = true
+	}
+	if media.WebPage.ForceLargeMedia {
+		out["prefer_large_media"] = true
+	}
+	if media.InvertMedia {
+		out["show_above_text"] = true
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func apiMediaUsesCaption(media map[string]any) bool {
+	for _, key := range []string{"photo", "live_photo", "animation", "audio", "document", "video", "voice", "paid_media", "widget"} { // wave3-paidmedia: paid_media; wave4-content: widget
+		if _, ok := media[key]; ok {
+			return true
 		}
 	}
+	return false
 }
 
 func apiUserFirstName(u domain.User) string {
@@ -549,6 +628,8 @@ func apiReplyMarkup(markup *domain.MessageReplyMarkup) map[string]any {
 				}
 			case domain.MarkupButtonCopy:
 				item["copy_text"] = map[string]any{"text": button.CopyText}
+			case domain.MarkupButtonGame: // wave3-games
+				item["callback_game"] = map[string]any{}
 			default:
 				continue
 			}
@@ -562,6 +643,33 @@ func apiReplyMarkup(markup *domain.MessageReplyMarkup) map[string]any {
 		return nil
 	}
 	return map[string]any{"inline_keyboard": rows}
+}
+
+// apiSuccessfulPayment projects the payment service message into the Bot API's
+// successful_payment object. Both charge ids are exposed because the Bot API
+// documents both on that object.
+func apiSuccessfulPayment(media *domain.MessageMedia) map[string]any {
+	if media == nil || media.Kind != domain.MessageMediaKindService || media.ServiceAction == nil {
+		return nil
+	}
+	if media.ServiceAction.Kind != domain.MessageServiceActionPayment {
+		return nil
+	}
+	payment := media.ServiceAction.Payment
+	if payment == nil || payment.ChargeID == "" {
+		return nil
+	}
+	out := map[string]any{
+		"currency":                   payment.Currency,
+		"total_amount":               payment.TotalAmount,
+		"telegram_payment_charge_id": payment.ChargeID,
+		"provider_payment_charge_id": payment.ProviderChargeID,
+	}
+	if payment.Payload != "" {
+		out["invoice_payload"] = payment.Payload
+	}
+	applySuccessfulPaymentSubscription(out, payment) // wave3-money
+	return out
 }
 
 func apiMessageMedia(media *domain.MessageMedia, users map[int64]domain.User, channels map[int64]domain.Channel) map[string]any {
@@ -586,14 +694,18 @@ func apiMessageMedia(media *domain.MessageMedia, users map[int64]domain.User, ch
 					break
 				}
 			}
-			return map[string]any{"live_photo": live}
+			// Like TDLib's JsonMessage, a live photo also carries its still
+			// photo, so bots that only know Message.photo still see it.
+			return map[string]any{"live_photo": live, "photo": photos}
 		}
 		return map[string]any{"photo": photos}
 	case domain.MessageMediaKindDocument:
 		if media.Document == nil {
 			return nil
 		}
-		return apiDocumentMedia(*media.Document)
+		return apiAddVideoCover(apiDocumentMedia(*media.Document), media)
+	case domain.MessageMediaKindDice:
+		return apiDiceMedia(media)
 	case domain.MessageMediaKindContact:
 		if media.Contact == nil {
 			return nil
@@ -621,7 +733,9 @@ func apiMessageMedia(media *domain.MessageMedia, users map[int64]domain.User, ch
 		if media.Venue == nil {
 			return nil
 		}
-		return map[string]any{"venue": apiVenue(*media.Venue)}
+		// Bot API: "for backward compatibility, when this field is set, the
+		// location field will also be set".
+		return map[string]any{"venue": apiVenue(*media.Venue), "location": apiLocation(media.Venue.Geo, nil)}
 	case domain.MessageMediaKindGeoLive:
 		if media.GeoLive == nil {
 			return nil
@@ -646,12 +760,37 @@ func apiMessageMedia(media *domain.MessageMedia, users map[int64]domain.User, ch
 			}}
 		case domain.MessageServiceActionRequestedPeer:
 			return apiRequestedPeer(media.ServiceAction.RequestedPeer, users, channels)
+		case domain.MessageServiceActionManagedBotCreated: // wave5-managed
+			return apiManagedBotCreated(media.ServiceAction.ManagedBotID, users)
 		default:
 			return nil
 		}
 	default:
-		return nil
+		return apiExtraMessageMedia(media, users, channels)
 	}
+}
+
+// apiSticker projects a document snapshot as a Bot API Sticker. The sticker
+// attribute supplies the box and the emoji; everything else comes from the
+// document itself, so a Sticker never has to be re-fetched through getFile.
+// A document without a sticker attribute degrades to its bare document shape
+// rather than inventing a box the server does not know.
+func apiSticker(document domain.Document) map[string]any {
+	base := apiDocument(document)
+	for _, attribute := range document.Attributes {
+		if attribute.Kind != domain.DocAttrSticker {
+			continue
+		}
+		sticker := cloneAPIMap(base)
+		sticker["type"], sticker["width"], sticker["height"] = "regular", attribute.W, attribute.H
+		sticker["is_animated"] = hasDocumentAttribute(document, domain.DocAttrAnimated)
+		sticker["is_video"] = hasDocumentAttribute(document, domain.DocAttrVideo)
+		if attribute.Alt != "" {
+			sticker["emoji"] = attribute.Alt
+		}
+		return sticker
+	}
+	return base
 }
 
 func apiDocumentMedia(document domain.Document) map[string]any {
@@ -659,14 +798,7 @@ func apiDocumentMedia(document domain.Document) map[string]any {
 	for _, attribute := range document.Attributes {
 		switch attribute.Kind {
 		case domain.DocAttrSticker:
-			sticker := cloneAPIMap(base)
-			sticker["type"], sticker["width"], sticker["height"] = "regular", attribute.W, attribute.H
-			sticker["is_animated"] = hasDocumentAttribute(document, domain.DocAttrAnimated)
-			sticker["is_video"] = hasDocumentAttribute(document, domain.DocAttrVideo)
-			if attribute.Alt != "" {
-				sticker["emoji"] = attribute.Alt
-			}
-			return map[string]any{"sticker": sticker}
+			return map[string]any{"sticker": apiSticker(document)}
 		case domain.DocAttrAudio:
 			audio := cloneAPIMap(base)
 			audio["duration"] = attribute.AudioDuration
@@ -799,6 +931,8 @@ func apiPoll(poll domain.MessagePoll, users map[int64]domain.User) map[string]an
 		"options": options, "total_voter_count": totalVoters, "is_closed": poll.Closed,
 		"is_anonymous": !poll.PublicVoters, "type": pollType,
 		"allows_multiple_answers": poll.MultipleChoice, "allows_revoting": !poll.RevotingDisabled,
+		// The server has no members-only polls.
+		"members_only": false,
 	}
 	if entities := apiMessageEntities(poll.QuestionEntities, users); len(entities) > 0 {
 		out["question_entities"] = entities

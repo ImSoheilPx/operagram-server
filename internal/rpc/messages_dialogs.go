@@ -43,9 +43,11 @@ func (r *Router) onMessagesSaveDraft(ctx context.Context, req *tg.MessagesSaveDr
 		// difference/outbox 重放时按 peer 重载当前值（见 enrichDraftMessageEvent）。
 		recorded = r.recordDraftMessageEvent(ctx, userID, peer, draft.TopMessageID, &date)
 	}
+	styled := draft
+	styled.AIStyle = r.aiChatStyleFor(ctx, userID, peer, draft.TopMessageID)
 	update := &tg.UpdateDraftMessage{
 		Peer:  peerTL,
-		Draft: tgDialogDraft(draft),
+		Draft: tgDialogDraft(styled),
 	}
 	if draft.TopMessageID > 0 {
 		update.SetTopMsgID(draft.TopMessageID)
@@ -95,6 +97,7 @@ func (r *Router) onMessagesGetAllDrafts(ctx context.Context) (tg.UpdatesClass, e
 	if err != nil {
 		return nil, dialogDraftErr(err)
 	}
+	drafts = r.withDraftAIChatStyles(ctx, userID, drafts)
 	updates := make([]tg.UpdateClass, 0, len(drafts))
 	users, chats := r.peerObjectsForDrafts(ctx, userID, drafts)
 	for _, draft := range drafts {
@@ -130,7 +133,7 @@ func (r *Router) onMessagesClearAllDrafts(ctx context.Context) (bool, error) {
 	updates := make([]tg.UpdateClass, 0, len(drafts))
 	events := make([]domain.UpdateEvent, 0, len(drafts))
 	for _, draft := range drafts {
-		update := draftClearUpdate(draft.Peer, draft.TopMessageID, date)
+		update := draftClearUpdate(draft.Peer, draft.TopMessageID, date, r.aiChatStyleFor(ctx, userID, draft.Peer, draft.TopMessageID))
 		if update == nil {
 			continue
 		}
@@ -399,7 +402,7 @@ func (r *Router) clearDraftAfterSendWithOptionalPeerObjects(ctx context.Context,
 		return
 	}
 	date := int(r.clock.Now().Unix())
-	update := draftClearUpdate(peer, topMessageID, date)
+	update := draftClearUpdate(peer, topMessageID, date, r.aiChatStyleFor(ctx, userID, peer, topMessageID))
 	if update == nil {
 		return
 	}
@@ -445,6 +448,9 @@ func (r *Router) onMessagesUpdateDialogFilter(ctx context.Context, req *tg.Messa
 	if ok {
 		parsed, err := r.dialogFolderFromTG(ctx, userID, req.ID, filter)
 		if err != nil {
+			return false, err
+		}
+		if err := r.checkDialogFilterLimits(ctx, userID, parsed); err != nil {
 			return false, err
 		}
 		folder = &parsed
@@ -774,7 +780,9 @@ func (r *Router) onMessagesReorderPinnedDialogs(ctx context.Context, req *tg.Mes
 	if req.FolderID != 0 && req.FolderID != domain.DialogArchiveFolderID {
 		return false, folderIDInvalidErr()
 	}
-	if len(req.Order) > maxDialogInputPeers {
+	// The archive allows up to 200 pins with Premium
+	// (dialogs_folder_pinned_limit_premium), more than other peer vectors.
+	if len(req.Order) > domain.MaxPinnedFolderDialogsCap {
 		return false, limitInvalidErr()
 	}
 	peers, err := r.dialogPeersFromInput(ctx, userID, req.Order)
@@ -792,7 +800,15 @@ func (r *Router) onMessagesReorderPinnedDialogs(ctx context.Context, req *tg.Mes
 		}
 	}
 	if len(peers) > domain.PinnedDialogsLimit(req.FolderID, r.userIsPremium(ctx, userID)) {
-		return false, pinnedTooMuchErr()
+		// Reordering is not pinning more: an account whose Premium expired
+		// may still reorder the larger pinned set it already has.
+		current, err := r.combinedPinnedDialogsList(ctx, userID, req.FolderID)
+		if err != nil {
+			return false, internalErr()
+		}
+		if len(peers) > len(combinedPinnedDialogPeers(current)) {
+			return false, pinnedTooMuchErr()
+		}
 	}
 	if r.deps.Dialogs == nil && r.deps.Communities == nil {
 		return true, nil

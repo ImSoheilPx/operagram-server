@@ -144,6 +144,11 @@ func NormalizeEmailForPhone(email string) string {
 // "88812345678" (formats on-screen as something like "+888 1234 5678").
 const emailSignupDisplayPhoneDigits = 8
 
+// MaxEmailSignupPhonePrefixLen is the longest configurable display-number
+// prefix: prefix + emailSignupDisplayPhoneDigits must stay within E.164's
+// 15 digits, or clients refuse to format and dial the number.
+const MaxEmailSignupPhonePrefixLen = 15 - emailSignupDisplayPhoneDigits
+
 // NewEmailSignupDisplayPhone generates a short, all-digit phone number for an
 // email-signup account's users.phone column, using the given prefix (one of
 // the server's configured EmailSignupPhonePrefixes — see
@@ -161,6 +166,9 @@ func NewEmailSignupDisplayPhone(prefix string) (string, error) {
 	if !isAllASCIIDigits(prefix) {
 		return "", fmt.Errorf("email signup display phone prefix %q must be non-empty digits", prefix)
 	}
+	if prefix == AnonymousPhonePrefix {
+		return newAnonymousPhone()
+	}
 	b := make([]byte, emailSignupDisplayPhoneDigits)
 	if _, err := rand.Read(b); err != nil {
 		return "", fmt.Errorf("generate email signup display phone: %w", err)
@@ -172,6 +180,24 @@ func NewEmailSignupDisplayPhone(prefix string) (string, error) {
 		out.WriteByte('0' + v%10)
 	}
 	return out.String(), nil
+}
+
+// newAnonymousPhone draws a +0 number (IsAnonymousPhone): its first digit
+// after the 0 is 1-9.
+func newAnonymousPhone() (string, error) {
+	b := make([]byte, emailSignupDisplayPhoneDigits)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate anonymous phone: %w", err)
+	}
+	out := []byte(AnonymousPhonePrefix)
+	for i, v := range b {
+		if i == 0 {
+			out = append(out, '1'+v%9)
+			continue
+		}
+		out = append(out, '0'+v%10)
+	}
+	return string(out), nil
 }
 
 func isAllASCIIDigits(s string) bool {

@@ -7,6 +7,7 @@ import (
 	"github.com/owpengram/owpengram-td/tg"
 	"github.com/owpengram/owpengram-td/tgerr"
 	"go.uber.org/zap"
+	"sync/atomic"
 	"telesrv/internal/domain"
 )
 
@@ -71,14 +72,20 @@ func (r *Router) publicRecommendationSourceChannel(ctx context.Context, userID i
 	if !inputChannelAccessHashMatches(ref, channel) {
 		return 0, channelInvalidErr(domain.ErrChannelPrivate)
 	}
-	if channel.Deleted || !channel.Broadcast || channel.Megagroup || channel.Username == "" {
+	// Any joinable channel the viewer can see may be a recommendation source
+	// (gramsrv 00fd9248): clients also ask from private and group chats.
+	if channel.Deleted {
 		return 0, channelInvalidErr(domain.ErrChannelInvalid)
 	}
 	return channel.ID, nil
 }
 
 func (r *Router) onChannelsSetMainProfileTab(ctx context.Context, req *tg.ChannelsSetMainProfileTabRequest) (bool, error) {
-	if _, _, err := r.channelChangeInfoView(ctx, req.Channel); err != nil {
+	_, view, err := r.channelChangeInfoView(ctx, req.Channel)
+	if err != nil {
+		return false, err
+	}
+	if err := r.saveChannelMainTab(ctx, view.Channel.ID, req.Tab); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -598,8 +605,22 @@ func inputChannelRef(input tg.InputChannelClass) (channelInputRef, bool) {
 	}
 }
 
+// channelAccessHashMismatchLog is set by New. Diagnostic: every refused
+// channel access_hash (answered CHANNEL_PRIVATE) is logged with the channel
+// id, since the edge's RPC error line carries no peer ids.
+var channelAccessHashMismatchLog atomic.Pointer[zap.Logger]
+
 func inputChannelAccessHashMatches(ref channelInputRef, channel domain.Channel) bool {
-	return !ref.CheckAccessHash || ref.AccessHash == channel.AccessHash
+	if !ref.CheckAccessHash || ref.AccessHash == channel.AccessHash {
+		return true
+	}
+	if l := channelAccessHashMismatchLog.Load(); l != nil {
+		l.Info("channel access_hash mismatch",
+			zap.Int64("channel_id", ref.ID),
+			zap.Bool("client_hash_zero", ref.AccessHash == 0),
+			zap.Bool("stored_hash_zero", channel.AccessHash == 0))
+	}
+	return false
 }
 
 func (r *Router) optionalChannelIDFromInput(ctx context.Context, userID int64, input tg.InputChannelClass) (int64, error) {
@@ -624,7 +645,7 @@ func (r *Router) channelIDFromInput(ctx context.Context, userID int64, input tg.
 	// 完整 GetChannel 投影放大的主源头。返回契约不变（仅 ID + 越权校验）。
 	view, err := r.deps.Channels.ResolveChannel(ctx, userID, ref.ID)
 	if err != nil {
-		return 0, channelInvalidErr(err)
+		return 0, r.channelLookupErr(ctx, userID, ref, err)
 	}
 	if !inputChannelAccessHashMatches(ref, view.Channel) {
 		return 0, channelInvalidErr(domain.ErrChannelPrivate)
@@ -646,7 +667,7 @@ func (r *Router) channelView(ctx context.Context, input tg.InputChannelClass) (i
 	}
 	view, err := r.deps.Channels.GetChannel(ctx, userID, ref.ID)
 	if err != nil {
-		return 0, domain.ChannelView{}, channelInvalidErr(err)
+		return 0, domain.ChannelView{}, r.channelLookupErr(ctx, userID, ref, err)
 	}
 	if !inputChannelAccessHashMatches(ref, view.Channel) {
 		return 0, domain.ChannelView{}, channelInvalidErr(domain.ErrChannelPrivate)
@@ -710,11 +731,18 @@ func (r *Router) channelIDFromLegacyInputPeerChecked(ctx context.Context, userID
 }
 
 func channelInvalidErr(err error) error {
+	if limitErr := premiumLimitErr(err); limitErr != nil {
+		return limitErr
+	}
 	switch {
 	case errors.Is(err, domain.ErrUserFrozen):
 		return frozenMethodInvalidErr()
 	case errors.Is(err, domain.ErrChannelTitleInvalid):
 		return tgerr400("CHAT_TITLE_EMPTY")
+	case errors.Is(err, domain.ErrChannelDeleted):
+		// Telegram answers CHANNEL_PRIVATE for a deleted channel. Clients
+		// drop/disable the dialog on it; on CHANNEL_INVALID Android retries.
+		return tgerr400("CHANNEL_PRIVATE")
 	case errors.Is(err, domain.ErrChannelInvalid):
 		return tgerr400("CHANNEL_INVALID")
 	case errors.Is(err, domain.ErrChannelPrivate):
@@ -723,6 +751,8 @@ func channelInvalidErr(err error) error {
 		return tgerr400("USER_BANNED_IN_CHANNEL")
 	case errors.Is(err, domain.ErrChannelWriteForbidden):
 		return tgerr400("CHAT_WRITE_FORBIDDEN")
+	case errors.Is(err, domain.ErrForumTopicClosed): // wave4-misc
+		return tgerr400("TOPIC_CLOSED")
 	case errors.Is(err, domain.ErrChannelAdminRequired):
 		return tgerr400("CHAT_ADMIN_REQUIRED")
 	case errors.Is(err, domain.ErrChannelMonoforumUnsupported):

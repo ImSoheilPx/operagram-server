@@ -210,6 +210,12 @@ SET state = 'executed', completed_at = $2, updated_at = $2
 WHERE user_id = $1 AND state = 'pending'`, userID, now); err != nil {
 		return domain.AccountDeletionResult{}, fmt.Errorf("complete account deletion request: %w", err)
 	}
+	// Crypto invoices are accounting records, so they stay -- detached from
+	// the account (user_id 0) rather than deleted, with any invoice still
+	// waiting for money expired: a deleted account is never credited.
+	if err := anonymizeCryptoPayUser(ctx, tx, userID, now); err != nil {
+		return domain.AccountDeletionResult{}, err
+	}
 	// The tombstone is only useful once viewers learn about it. Committing the
 	// audience in the same transaction is what makes the deletion converge for
 	// offline viewers too, instead of relying on an online-only fan-out.
@@ -517,6 +523,8 @@ func purgeDeletedBotPrivateState(ctx context.Context, tx pgx.Tx, userID int64, n
 		`DELETE FROM user_top_reactions WHERE user_id = $1`,
 		`DELETE FROM theme_user_installs WHERE user_id = $1`,
 		`DELETE FROM peer_translation_settings WHERE user_id = $1`,
+		`DELETE FROM private_chat_wallpapers WHERE user_id = $1 OR peer_user_id = $1`,
+		`DELETE FROM user_wallpaper_saves WHERE user_id = $1`,
 		`DELETE FROM ai_compose_tone_saves WHERE user_id = $1`,
 		`DELETE FROM ai_compose_tones WHERE owner_user_id = $1`,
 		`DELETE FROM business_automation_deliveries WHERE owner_user_id = $1 OR peer_user_id = $1`,
@@ -530,11 +538,13 @@ func purgeDeletedBotPrivateState(ctx context.Context, tx pgx.Tx, userID int64, n
 		`DELETE FROM login_code_message_deliveries WHERE user_id = $1`,
 		`DELETE FROM webview_custom_method_queries WHERE user_id = $1`,
 		`DELETE FROM webview_requested_buttons WHERE user_id = $1`,
+		`DELETE FROM transcription_trial_uses WHERE user_id = $1`,
 		`DELETE FROM profile_photos WHERE owner_peer_type = 'user' AND owner_peer_id = $1`,
 		`DELETE FROM story_views WHERE viewer_user_id = $1 OR (owner_peer_type = 'user' AND owner_peer_id = $1)`,
 		`DELETE FROM story_exposures WHERE viewer_user_id = $1 OR (owner_peer_type = 'user' AND owner_peer_id = $1)`,
 		`DELETE FROM story_read_states WHERE viewer_user_id = $1 OR (owner_peer_type = 'user' AND owner_peer_id = $1)`,
 		`DELETE FROM story_hidden_peers WHERE viewer_user_id = $1 OR (owner_peer_type = 'user' AND owner_peer_id = $1)`,
+		`DELETE FROM story_stealth_modes WHERE user_id = $1`,
 		`DELETE FROM stories WHERE owner_peer_type = 'user' AND owner_peer_id = $1`,
 		`DELETE FROM group_call_schedule_subscribers WHERE user_id = $1`,
 		`DELETE FROM group_call_participants WHERE user_id = $1`,

@@ -1,5 +1,5 @@
 import { ArrowLeft, BadgeCheck, ImagePlus, ScrollText } from "../components/icons";
-import { Comments, Gear, Gift, Lock, Person, Picture, Xmark } from "@gravity-ui/icons";
+import { Comments, EyeSlash, Gear, Gift, Lock, Person, Picture, Xmark } from "@gravity-ui/icons";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, errorMessage } from "../api";
 import { ActionButton } from "../components/ActionButton";
@@ -15,11 +15,14 @@ import { GiftsGallery, PhotosGallery, useProfileContent } from "../components/ch
 import { privateView, type ChatMessage } from "../lib/privateView";
 import type { Navigate } from "../routing";
 import type { ChannelDetail } from "../types";
+import { StarsWalletPanel } from "../components/StarsWalletPanel";
+import { Star } from "../components/icons";
+import { permissionStarsRead, useCan } from "../permissions";
 
-type Tab = "info" | "messages" | "photos" | "gifts" | "manage";
+type Tab = "info" | "messages" | "photos" | "gifts" | "stars" | "manage";
 
 const PRIVATE_TABS: Tab[] = ["messages", "photos", "gifts"];
-const TABS: Tab[] = ["info", "messages", "photos", "gifts", "manage"];
+const TABS: Tab[] = ["info", "messages", "photos", "gifts", "stars", "manage"];
 
 function tabFrom(value: string | null | undefined): Tab {
   return TABS.includes(value as Tab) ? (value as Tab) : "info";
@@ -32,6 +35,7 @@ export function ChannelDetailPage({ id, navigate, initialTab }: { id: number; na
   const [tab, setTabState] = useState<Tab>(() => tabFrom(initialTab));
   const [avatarModalOpen, setAvatarModalOpen] = useState(false);
   const [avatarVersion, setAvatarVersion] = useState(0);
+  const canStars = useCan(permissionStarsRead);
 
   async function load() {
     setBusy(true);
@@ -73,6 +77,7 @@ export function ChannelDetailPage({ id, navigate, initialTab }: { id: number; na
     { key: "messages", label: broadcast ? "Posts" : "Messages", icon: <Comments /> },
     { key: "photos", label: "Photos", icon: <Picture /> },
     { key: "gifts", label: "Gifts", icon: <Gift /> },
+    ...(canStars ? [{ key: "stars" as Tab, label: "Stars", icon: <Star size={16} /> }] : []),
     { key: "manage", label: "Manage", icon: <Gear /> }
   ];
   const isPrivate = PRIVATE_TABS.includes(tab);
@@ -146,6 +151,8 @@ export function ChannelDetailPage({ id, navigate, initialTab }: { id: number; na
         </PrivateGate>
       </div>
 
+      {tab === "stars" && canStars && <StarsWalletPanel kind="channels" id={ch.ID} navigate={navigate} />}
+
       {tab === "info" && (
         <div className="stacked-sections">
           <div className="summary-grid">
@@ -156,6 +163,7 @@ export function ChannelDetailPage({ id, navigate, initialTab }: { id: number; na
             <Summary label={"Channel flags"} value={`broadcast=${ch.Broadcast} megagroup=${ch.Megagroup} forum=${ch.Forum}`} />
             <Summary label="top / pinned / PTS" value={`${ch.TopMessageID} / ${ch.PinnedMessageID} / ${ch.PTS}`} />
             <Summary label={"Created"} value={formatUnix(ch.Date) || "-"} />
+            {ch.Broadcast && <Summary label={"For You"} value={detail.FeedExcluded ? "Removed by an operator" : "Recommendable"} />}
             <Summary label={"Updated"} value={formatDate(ch.UpdatedAt) || "-"} />
           </div>
           <section className="section-block">
@@ -185,6 +193,16 @@ export function ChannelDetailPage({ id, navigate, initialTab }: { id: number; na
                     onDone={load}
                   />
                   <ScamFakeActions idKey="channel_id" id={ch.ID} path="/api/actions/set-channel-flags" scam={ch.Scam} fake={ch.Fake} onDone={load} />
+                  {ch.Broadcast && (
+                    <ActionButton
+                      label={detail.FeedExcluded ? "Return to For You" : "Remove from For You"}
+                      icon={<EyeSlash />}
+                      tone="warn"
+                      path="/api/actions/set-channel-feed-excluded"
+                      payload={() => ({ channel_id: ch.ID, excluded: !detail.FeedExcluded })}
+                      onDone={load}
+                    />
+                  )}
                 </div>
               </div>
             </section>

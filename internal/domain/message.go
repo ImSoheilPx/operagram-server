@@ -166,6 +166,22 @@ type Message struct {
 	// 仅 self-chat box 行非零：直发笔记 = self；转发进收藏夹 = 源会话 peer；
 	// 存量回填兜底 hidden author 占位 user 2666000。非 self-chat 行恒零值。
 	SavedPeer Peer
+	// SuggestedPost is a channel message's suggested post state; only the
+	// Bot API projection of a channel message fills it (wave4-content).
+	SuggestedPost *SuggestedPost `json:"-"`
+	PaidStars     int64
+	// PostAuthor is the signature of a channel post. Only the Bot API projection
+	// of a channel message fills it (ChannelMessage.PostAuthor); private
+	// messages never carry one.
+	PostAuthor string `json:",omitempty"`
+	// ChannelAction is the service action of a channel/supergroup message. Only
+	// the Bot API projection of a channel message fills it, so the bot sees
+	// new_chat_members, new_chat_title and the other service fields.
+	ChannelAction *ChannelMessageAction `json:"-"`
+	// GuestCallerUserID is the user who invoked the guest bot that posted
+	// this channel message. Only the Bot API projection of a channel message
+	// fills it; see GuestBotCaller. // wave5-guest
+	GuestCallerUserID int64 `json:",omitempty"`
 }
 
 // NewHistoryClearMessage 把一个 owner 视角的现有 box 原位投影为
@@ -363,6 +379,10 @@ type SendPrivateTextRequest struct {
 	ReplyMarkup *MessageReplyMarkup
 	// RichMessage 是 Layer 228 富文本消息（richMessage）快照，可选；普通消息恒 nil。
 	RichMessage *MessageRichMessage
+	PaidStars   int64
+	// GuestBotID is set when a guest bot answers the sender's guest query:
+	// the bot is the author of both boxes (see GuestBotCaller). // wave5-guest
+	GuestBotID int64
 }
 
 // HasContent reports whether the command contains a client-visible message payload.
@@ -383,12 +403,19 @@ type PrivateSendReplayRequest struct {
 }
 
 // SendPrivateTextResult 描述一次私聊文本发送的双端结果。
+type PaidStarsCharge struct {
+	Amount           int64
+	SenderBalance    int64
+	RecipientBalance int64
+}
+
 type SendPrivateTextResult struct {
 	SenderMessage    Message
 	RecipientMessage Message
 	SenderEvent      UpdateEvent
 	RecipientEvent   UpdateEvent
 	Duplicate        bool
+	PaidStars        *PaidStarsCharge
 	// ReplayDeleteEvent is the already-durable sender-side deletion that must
 	// follow the first-send snapshot in an exact random_id replay. It never
 	// represents a newly allocated event.
@@ -561,7 +588,18 @@ type OutboxReadDateRequest struct {
 	OwnerUserID int64
 	Peer        Peer
 	ID          int
+	// MinMessageDate, when > 0, rejects messages sent before it with
+	// ErrMessageTooOld (Telegram pm_read_date_expire_period).
+	MinMessageDate int
 }
+
+// PMReadDateExpirePeriod is Telegram's pm_read_date_expire_period: read dates
+// of private outgoing messages are available for 7 days after sending.
+const PMReadDateExpirePeriod = 7 * 24 * 60 * 60
+
+// PMReadDateUsersLimit stands for Telegram's limit on the size of the chats
+// where read dates are shown: only one-to-one private chats here.
+const PMReadDateUsersLimit = 2
 
 // RetentionPurgeNoticeText is the fixed notice text used for the
 // messageActionCustomAction (MessageServiceActionCustomText) service message
@@ -603,11 +641,23 @@ type EditMessageRequest struct {
 	// 否则返回 ErrMessageNotModified（消息已删/已改/已解析）。
 	WebPageResolve    bool
 	ExpectedWebPageID int64
+	// WidgetData patches only a bot widget's public/chat data in place
+	// (messages.editMessageWidgetData). Like WebPageResolve it leaves
+	// body/entities/edit_date untouched, so the message is not marked edited and
+	// updateMessageWidgetData is generated instead of edit_message.
+	WidgetData *MessageWidgetDataPatch
 	// RetentionPurge 置位时为存储 retention 硬回收/主动淘汰的服务端内部编辑：
 	// 绕过 authorEdit/viaBotEdit/WebPageResolve 之外的普通作者校验（回收发生
 	// 在任意账号的历史消息上，不是消息真正作者的操作），仅由
 	// internal/app/files 的 retention purge 通知路径设置。
 	RetentionPurge bool
+}
+
+// MessageWidgetDataPatch is the in-place widget data change carried by an edit.
+// A nil PublicData/ChatData pointer field means "leave unchanged".
+type MessageWidgetDataPatch struct {
+	PublicData *string
+	ChatData   *string
 }
 
 // EditedMessageForUser 描述一次编辑对某个 owner 视角造成的影响。
@@ -803,6 +853,7 @@ type ScheduledMessage struct {
 	SendAs               *Peer
 	ScheduleDate         int
 	ScheduleRepeatPeriod int
+	PaidStars            int64
 	CreatedAt            int
 	UpdatedAt            int
 	State                string
@@ -832,6 +883,7 @@ type ScheduleMessageRequest struct {
 	SendAs               *Peer
 	ScheduleDate         int
 	ScheduleRepeatPeriod int
+	PaidStars            int64
 	Date                 int
 }
 

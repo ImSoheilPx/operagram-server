@@ -4,8 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/singleflight"
 )
 
 // The overview and Storage pages open on aggregate queries that scan every
@@ -33,15 +37,52 @@ type swrCache[T any] struct {
 	loaded     bool
 	at         time.Time
 	refreshing bool
+
+	// flight makes every load of this cache share one query: the warm-up, a
+	// page view while nothing is cached yet and the background refresh. A
+	// storage scan can take minutes on a real server, and before this each of
+	// them started its own, piling up until the panel's pool was exhausted and
+	// even the sign-in check hung.
+	flight singleflight.Group
 }
 
 func newSWRCache[T any](name string, fresh time.Duration, load func(context.Context) (T, error)) *swrCache[T] {
 	return &swrCache[T]{name: name, fresh: fresh, load: load}
 }
 
-// refreshTimeout bounds a background refresh; it runs detached from the
-// request that triggered it, so it needs a deadline of its own.
+// refreshTimeout bounds a shared load; it runs detached from the request that
+// triggered it (other callers may be waiting on it too), so it needs a
+// deadline of its own. Each statement is also capped server-side by
+// statsStatementTimeout (see newStatsPool); this covers the whole load,
+// waiting for a connection included.
 const refreshTimeout = 2 * time.Minute
+
+// loadShared runs the cache's query once for every concurrent caller and
+// stores the result. A caller whose own context ends stops waiting; the query
+// carries on for the others and for the cache.
+func (c *swrCache[T]) loadShared(ctx context.Context) (T, error) {
+	ch := c.flight.DoChan("load", func() (any, error) {
+		loadCtx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
+		defer cancel()
+		value, err := c.load(loadCtx)
+		if err != nil {
+			return value, err
+		}
+		c.store(value)
+		return value, nil
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			var zero T
+			return zero, res.Err
+		}
+		return res.Val.(T), nil
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
+}
 
 // withMaxStale sets how old a cached value may be and still be served without
 // waiting; see the type comment.
@@ -51,58 +92,78 @@ func (c *swrCache[T]) withMaxStale(d time.Duration) *swrCache[T] {
 }
 
 func (c *swrCache[T]) Get(ctx context.Context) (T, error) {
+	value, _, err := c.GetAt(ctx)
+	return value, err
+}
+
+// GetAt is Get plus when the returned value was loaded, so a page can say
+// "updated 3 min ago" next to a number that is not live.
+func (c *swrCache[T]) GetAt(ctx context.Context) (T, time.Time, error) {
 	c.mu.Lock()
 	if c.loaded {
-		value := c.value
+		value, at := c.value, c.at
 		age := time.Since(c.at)
 		// Too old to show: load now -- unless a load is already running, in
 		// which case this caller gets the old value rather than a second query.
 		if c.maxStale > 0 && age > c.maxStale && !c.refreshing {
 			c.refreshing = true
 			c.mu.Unlock()
-			fresh, err := c.load(ctx)
+			fresh, err := c.loadShared(ctx)
 			c.mu.Lock()
 			c.refreshing = false
+			freshAt := c.at
 			c.mu.Unlock()
 			if err != nil {
 				log.Printf("admin: reloading stale %s failed: %v", c.name, err)
-				return value, nil
+				return value, at, nil
 			}
-			c.store(fresh)
-			return fresh, nil
+			return fresh, freshAt, nil
 		}
 		if age > c.fresh && !c.refreshing {
 			c.refreshing = true
 			go c.refresh()
 		}
 		c.mu.Unlock()
-		return value, nil
+		return value, at, nil
 	}
 	c.mu.Unlock()
 
-	// Nothing cached yet: this caller waits, and its result seeds the cache.
-	value, err := c.load(ctx)
+	// Nothing cached yet: this caller waits for the one shared load, whose
+	// result seeds the cache.
+	value, err := c.loadShared(ctx)
 	if err != nil {
-		var zero T
-		return zero, err
+		return value, time.Time{}, err
 	}
-	c.store(value)
-	return value, nil
+	c.mu.Lock()
+	at := c.at
+	c.mu.Unlock()
+	return value, at, nil
+}
+
+// Peek never waits for the database: it returns whatever is cached (ok=false
+// when nothing has been loaded yet) and, if that is missing or older than
+// `fresh`, starts one background load so a later call has it. The overview
+// uses it for its storage card, so the page and its 5-second poll never sit
+// on a storage scan -- the card simply fills in on the next poll.
+func (c *swrCache[T]) Peek() (value T, at time.Time, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if (!c.loaded || time.Since(c.at) > c.fresh) && !c.refreshing {
+		c.refreshing = true
+		go c.refresh()
+	}
+	return c.value, c.at, c.loaded
 }
 
 func (c *swrCache[T]) refresh() {
-	ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
-	defer cancel()
-	value, err := c.load(ctx)
+	_, err := c.loadShared(context.Background())
 	c.mu.Lock()
 	c.refreshing = false
 	c.mu.Unlock()
 	if err != nil {
 		// The previous value keeps being served; the next read retries.
 		log.Printf("admin: refreshing %s failed: %v", c.name, err)
-		return
 	}
-	c.store(value)
 }
 
 func (c *swrCache[T]) store(value T) {
@@ -138,9 +199,13 @@ const (
 func (c *swrCache[T]) Warm(ctx context.Context) {
 	var err error
 	for attempt := 1; attempt <= warmAttempts; attempt++ {
-		var value T
-		if value, err = c.load(ctx); err == nil {
-			c.store(value)
+		c.mu.Lock()
+		loaded := c.loaded
+		c.mu.Unlock()
+		if loaded {
+			return
+		}
+		if _, err = c.loadShared(ctx); err == nil {
 			return
 		}
 		select {
@@ -176,9 +241,11 @@ type statsCaches struct {
 }
 
 const (
-	storageStatsFresh   = 60 * time.Second
+	// Stored bytes move slowly and the overview polls every 5 seconds; a
+	// couple of minutes is current enough, and the pages say how old it is.
+	storageStatsFresh   = 2 * time.Minute
 	dashboardCountFresh = 15 * time.Second
-	storageListFresh    = 60 * time.Second
+	storageListFresh    = 2 * time.Minute
 	storageListPageSize = 50
 	// The history is read from the stats tables (cheap); a minute keeps the
 	// "peak today" next to Online now current.
@@ -191,10 +258,46 @@ const (
 	storageMaxStale        = 10 * time.Minute
 )
 
+// The aggregates behind the caches run on a pool of their own (main.go):
+// at most statsPoolMaxConns connections, so the panel can never take more
+// than that from the database however many pages are open, and every
+// statement on it is cancelled by PostgreSQL after statsStatementTimeout, so
+// a query that turns slow on a grown database fails (the page keeps showing
+// the last value) instead of running for minutes.
+const (
+	statsPoolMaxConns     = 4
+	statsStatementTimeout = 20 * time.Second
+)
+
+func newStatsPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	cfg.MaxConns = statsPoolMaxConns
+	cfg.MinConns = 0
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(statsStatementTimeout.Milliseconds(), 10)
+	cfg.ConnConfig.RuntimeParams["application_name"] = "telesrv-admin-stats"
+	return pgxpool.NewWithConfig(ctx, cfg)
+}
+
+// forStats is the read store the stats caches query through: the same store
+// on the stats pool when one is set (see newStatsPool), else itself.
+func (s *readStore) forStats() *readStore {
+	if s == nil || s.statsPool == nil {
+		return s
+	}
+	copied := *s
+	copied.pool = s.statsPool
+	copied.statsPool = nil
+	return &copied
+}
+
 func newStatsCaches(read *readStore) *statsCaches {
 	if read == nil {
 		return nil
 	}
+	read = read.forStats()
 	return &statsCaches{
 		read:      read,
 		storage:   newSWRCache("storage stats", storageStatsFresh, read.StorageStats).withMaxStale(storageMaxStale),

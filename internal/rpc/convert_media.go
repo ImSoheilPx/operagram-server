@@ -69,6 +69,12 @@ func tgMessageMedia(m *domain.MessageMedia) tg.MessageMediaClass {
 		if m.TTLSeconds > 0 {
 			out.TTLSeconds = m.TTLSeconds
 		}
+		if m.VideoCover != nil {
+			out.SetVideoCover(tgPhoto(*m.VideoCover))
+		}
+		if m.VideoTimestamp > 0 {
+			out.SetVideoTimestamp(m.VideoTimestamp)
+		}
 		return out
 	case domain.MessageMediaKindContact:
 		if m.Contact == nil {
@@ -103,6 +109,11 @@ func tgMessageMedia(m *domain.MessageMedia) tg.MessageMediaClass {
 			return &tg.MessageMediaEmpty{}
 		}
 		return &tg.MessageMediaDice{Value: m.Dice.Value, Emoticon: m.Dice.Emoticon}
+	case domain.MessageMediaKindGame: // wave3-games
+		if m.Game == nil {
+			return &tg.MessageMediaEmpty{}
+		}
+		return &tg.MessageMediaGame{Game: tgGame(*m.Game)}
 	case domain.MessageMediaKindPoll:
 		if m.Poll == nil {
 			return &tg.MessageMediaEmpty{}
@@ -117,6 +128,11 @@ func tgMessageMedia(m *domain.MessageMedia) tg.MessageMediaClass {
 			return &tg.MessageMediaEmpty{}
 		}
 		return tgTodoMedia(*m.Todo)
+	case domain.MessageMediaKindWidget:
+		if m.Widget == nil {
+			return &tg.MessageMediaEmpty{}
+		}
+		return tgWidgetMedia(*m.Widget)
 	case domain.MessageMediaKindGeoLive:
 		if m.GeoLive == nil {
 			return &tg.MessageMediaEmpty{}
@@ -173,6 +189,33 @@ func tgMessageMedia(m *domain.MessageMedia) tg.MessageMediaClass {
 		}
 		out.SetStars(m.Giveaway.Stars)
 		return out
+	case domain.MessageMediaKindInvoice:
+		// A Premium plan from the built-in Premium bot.
+		if m.ProductInvoice == nil && m.PremiumInvoice != nil {
+			if !m.PremiumInvoice.Valid() {
+				return &tg.MessageMediaEmpty{}
+			}
+			return &tg.MessageMediaInvoice{
+				Title:       m.PremiumInvoice.Title,
+				Description: m.PremiumInvoice.Description,
+				Currency:    domain.PremiumCurrencyStars,
+				TotalAmount: m.PremiumInvoice.AmountStars,
+				StartParam:  m.PremiumInvoice.StartParam,
+			}
+		}
+		// A bot's XTR product sale (Bot API sendInvoice).
+		if m.ProductInvoice == nil || !m.ProductInvoice.Valid() {
+			return &tg.MessageMediaEmpty{}
+		}
+		return &tg.MessageMediaInvoice{
+			Title:       m.ProductInvoice.Title,
+			Description: m.ProductInvoice.Description,
+			Currency:    domain.PremiumCurrencyStars,
+			TotalAmount: m.ProductInvoice.AmountStars,
+			StartParam:  m.ProductInvoice.StartParam,
+		}
+	case domain.MessageMediaKindPaidMedia: // wave3-paidmedia: locked unless unlocked for the viewer
+		return tgPaidMediaMedia(m.PaidMedia)
 	default:
 		return &tg.MessageMediaEmpty{}
 	}
@@ -225,10 +268,28 @@ func tgWebPage(w domain.MessageWebPage) tg.WebPageClass {
 				}
 			}
 		}
+		var attrs []tg.WebPageAttributeClass
 		if w.ComposeToneEmojiID != 0 {
-			page.SetAttributes([]tg.WebPageAttributeClass{
-				&tg.WebPageAttributeAiComposeTone{EmojiID: w.ComposeToneEmojiID},
+			attrs = append(attrs, &tg.WebPageAttributeAiComposeTone{EmojiID: w.ComposeToneEmojiID})
+		}
+		if w.UniqueGift != nil {
+			attrs = append(attrs, &tg.WebPageAttributeUniqueStarGift{Gift: tgUniqueStarGift(*w.UniqueGift)})
+		}
+		if len(w.CollectionIcons) > 0 {
+			icons := make([]tg.DocumentClass, 0, len(w.CollectionIcons))
+			for _, d := range w.CollectionIcons {
+				icons = append(icons, tgDocument(d))
+			}
+			attrs = append(attrs, &tg.WebPageAttributeStarGiftCollection{Icons: icons})
+		}
+		if w.AuctionGift != nil {
+			attrs = append(attrs, &tg.WebPageAttributeStarGiftAuction{
+				Gift:    tgStarGift(*w.AuctionGift),
+				EndDate: w.AuctionEndDate,
 			})
+		}
+		if len(attrs) > 0 {
+			page.SetAttributes(attrs)
 		}
 		return page
 	case domain.MessageWebPageStateEmpty:
@@ -518,11 +579,15 @@ func tgDocumentAttributes(mimeType string, attrs []domain.DocumentAttribute) []t
 			}
 			out = append(out, &tg.DocumentAttributeAnimated{})
 		case domain.DocAttrSticker:
-			out = append(out, &tg.DocumentAttributeSticker{
+			sticker := &tg.DocumentAttributeSticker{
 				Mask:       a.Mask,
 				Alt:        a.Alt,
 				Stickerset: tgInputStickerSetFromIDs(a.StickerSetID, a.StickerSetAccessHash),
-			})
+			}
+			if a.Mask && a.MaskCoords != nil { // wave3-stickers
+				sticker.SetMaskCoords(tg.MaskCoords{N: a.MaskCoords.N, X: a.MaskCoords.X, Y: a.MaskCoords.Y, Zoom: a.MaskCoords.Zoom})
+			}
+			out = append(out, sticker)
 		case domain.DocAttrVideo:
 			video := &tg.DocumentAttributeVideo{
 				RoundMessage:      a.RoundMessage,
@@ -708,7 +773,7 @@ func tgStickerSet(set domain.StickerSet) tg.StickerSet {
 		}
 		out.SetInstalledDate(date)
 	}
-	if thumbs := tgStickerSetThumbs(set.Thumbs); len(thumbs) > 0 {
+	if thumbs := tgStickerSetThumbsOf(set); len(thumbs) > 0 { // wave3-stickers
 		out.SetThumbs(thumbs)
 		out.SetThumbDCID(wireMediaDCID(set.ThumbDCID))
 		out.SetThumbVersion(set.ThumbVersion)

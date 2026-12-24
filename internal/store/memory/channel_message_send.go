@@ -75,11 +75,14 @@ func (s *ChannelStore) SendChannelMessage(_ context.Context, req domain.SendChan
 	if !canSendChannelMessageWithBoost(channel, member, fromBoostsApplied) {
 		return domain.SendChannelMessageResult{}, domain.ErrChannelWriteForbidden
 	}
-	if wait := channelSlowModeWait(channel, member, req.Date); wait > 0 {
+	if wait := channelSlowModeWait(channel, member, req.Date); wait > 0 && req.GuestBotID == 0 { // wave5-guest
 		return domain.SendChannelMessageResult{}, domain.NewSlowModeWaitError(wait)
 	}
 	replyTo, err := s.resolveChannelReplyLocked(req, member, channel, fromBoostsApplied)
 	if err != nil {
+		return domain.SendChannelMessageResult{}, err
+	}
+	if err := s.checkGeneralForumTopicOpenLocked(req, member, channel, fromBoostsApplied, replyTo); err != nil { // wave4-misc
 		return domain.SendChannelMessageResult{}, err
 	}
 	var sendAs *domain.Peer
@@ -147,7 +150,7 @@ func (s *ChannelStore) SendChannelMessage(_ context.Context, req domain.SendChan
 		ID:                msgID,
 		RandomID:          req.RandomID,
 		SenderUserID:      req.UserID,
-		From:              domain.Peer{Type: domain.PeerTypeUser, ID: req.UserID},
+		From:              memoryChannelSendAuthor(req), // wave5-guest
 		Date:              req.Date,
 		Post:              channel.Broadcast,
 		PostAuthor:        memoryChannelPostAuthor(channel, req.PostAuthor),
@@ -190,9 +193,10 @@ func (s *ChannelStore) SendChannelMessage(_ context.Context, req domain.SendChan
 	if !channel.Broadcast || channel.Megagroup {
 		mentionTargets := req.MentionUserIDs
 		if msg.ReplyTo != nil && msg.ReplyTo.MessageID > 0 {
-			if target, ok := s.findMessageLocked(req.ChannelID, msg.ReplyTo.MessageID); ok &&
-				target.SenderUserID != 0 && target.SenderUserID != req.UserID {
-				mentionTargets = append(append([]int64(nil), mentionTargets...), target.SenderUserID)
+			if target, ok := s.findMessageLocked(req.ChannelID, msg.ReplyTo.MessageID); ok {
+				if author := target.ReplyMentionUserID(); author != 0 && author != req.UserID {
+					mentionTargets = append(append([]int64(nil), mentionTargets...), author)
+				}
 			}
 		}
 		s.addChannelUnreadMentionsLocked(req.ChannelID, msg, req.UserID, mentionTargets)
@@ -218,7 +222,7 @@ func (s *ChannelStore) SendChannelMessage(_ context.Context, req domain.SendChan
 	channel.TopMessageID = msg.ID
 	channel.Pts = pts
 	s.channels[req.ChannelID] = channel
-	if !member.Guest {
+	if !member.Guest && req.GuestBotID == 0 { // wave5-guest
 		member.SlowmodeLastSendDate = req.Date
 		s.members[req.ChannelID][req.UserID] = member
 	}
@@ -359,6 +363,12 @@ func (s *ChannelStore) nextChannelMessageIDLocked(channelID int64) int {
 }
 
 func (s *ChannelStore) appendChannelServiceMessageLocked(channelID, senderUserID int64, date int, action domain.ChannelMessageAction) (domain.ChannelMessage, domain.ChannelUpdateEvent) {
+	return s.appendChannelServiceMessageWithReplyLocked(channelID, senderUserID, date, action, nil, false)
+}
+
+// appendChannelServiceMessageWithReplyLocked is appendChannelServiceMessageLocked
+// for service messages that point at another message (wave3-small).
+func (s *ChannelStore) appendChannelServiceMessageWithReplyLocked(channelID, senderUserID int64, date int, action domain.ChannelMessageAction, replyTo *domain.MessageReply, silent bool) (domain.ChannelMessage, domain.ChannelUpdateEvent) {
 	channel := s.channels[channelID]
 	msgID := s.nextChannelMessageIDLocked(channelID)
 	pts := s.nextChannelPtsLocked(channelID)
@@ -369,6 +379,8 @@ func (s *ChannelStore) appendChannelServiceMessageLocked(channelID, senderUserID
 		From:         domain.Peer{Type: domain.PeerTypeUser, ID: senderUserID},
 		Date:         date,
 		Post:         channel.Broadcast,
+		Silent:       silent,
+		ReplyTo:      replyTo,
 		Action:       &action,
 		Pts:          pts,
 	}

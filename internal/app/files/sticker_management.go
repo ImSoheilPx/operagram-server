@@ -7,136 +7,54 @@ import (
 	"telesrv/internal/domain"
 )
 
+// The user editions of the sticker set edits (MTProto stickers.*, the
+// @Stickers bot): the user edits the sets they own (wave3-stickers moved the
+// bodies to sticker_editor.go, shared with bot editors).
+
 func (s *Service) AddStickerToSet(ctx context.Context, actorUserID int64, ref domain.StickerSetRef, item domain.StickerSetItemInput) (domain.StickerSet, []domain.Document, error) {
-	set, docs, err := s.resolveOwnedStickerSet(ctx, actorUserID, ref)
-	if err != nil {
-		return domain.StickerSet{}, nil, err
+	if actorUserID <= 0 {
+		return domain.StickerSet{}, nil, domain.ErrStickerSetCreatorInvalid
 	}
-	if len(set.DocumentIDs) >= domain.MaxStickerSetItems {
-		return domain.StickerSet{}, nil, domain.ErrStickerSetTooMuch
-	}
-	doc, err := s.loadStickerMaterialDocument(ctx, item.DocumentID, item.DocumentAccessHash)
-	if err != nil {
-		return domain.StickerSet{}, nil, err
-	}
-	doc, err = s.materialDocumentForStickerSet(ctx, doc, set.ID)
-	if err != nil {
-		return domain.StickerSet{}, nil, err
-	}
-	if containsInt64(set.DocumentIDs, doc.ID) {
-		return set, docs, nil
-	}
-	emoji := strings.TrimSpace(item.Emoji)
-	if err := validateStickerEmoji(emoji); err != nil {
-		return domain.StickerSet{}, nil, err
-	}
-	doc, err = s.prepareStickerSetDocument(ctx, doc, set, emoji)
-	if err != nil {
-		return domain.StickerSet{}, nil, err
-	}
-	set.DocumentIDs = append(set.DocumentIDs, doc.ID)
-	set.Count = len(set.DocumentIDs)
-	set.Packs = addDocumentToStickerPacks(set.Packs, emoji, doc.ID)
-	set.Keywords = upsertStickerKeywords(set.Keywords, parseStickerKeywords(doc.ID, item.Keywords))
-	if set.ThumbDocumentID == 0 {
-		setStickerSetThumbFromDocument(&set, doc)
-	}
-	set.Hash = stickerSetHash(set)
-	docs = append(docs, doc)
-	return s.persistStickerSetMutation(ctx, set, docs, []domain.Document{doc})
+	return s.AddStickerToSetAs(ctx, domain.StickerSetEditor{UserID: actorUserID}, ref, item)
 }
 
 func (s *Service) RemoveStickerFromSet(ctx context.Context, actorUserID int64, documentID int64, accessHash int64) (domain.StickerSet, []domain.Document, error) {
-	doc, err := s.loadStickerInputDocument(ctx, documentID, accessHash)
-	if err != nil {
-		return domain.StickerSet{}, nil, err
+	if actorUserID <= 0 {
+		return domain.StickerSet{}, nil, domain.ErrStickerSetCreatorInvalid
 	}
-	setID, setAccessHash, ok := doc.StickerSetRef()
-	if !ok || setID == 0 {
-		return domain.StickerSet{}, nil, domain.ErrStickerSetFileInvalid
-	}
-	set, docs, err := s.resolveOwnedStickerSet(ctx, actorUserID, domain.StickerSetRef{Kind: domain.StickerSetRefByID, ID: setID, AccessHash: setAccessHash})
-	if err != nil {
-		return domain.StickerSet{}, nil, err
-	}
-	if len(set.DocumentIDs) <= 1 {
-		return domain.StickerSet{}, nil, domain.ErrStickerSetEmpty
-	}
-	idx := indexInt64(set.DocumentIDs, documentID)
-	if idx < 0 {
-		return domain.StickerSet{}, nil, domain.ErrStickerSetFileInvalid
-	}
-	set.DocumentIDs = removeInt64At(set.DocumentIDs, idx)
-	set.Count = len(set.DocumentIDs)
-	set.Packs = removeDocumentFromStickerPacks(set.Packs, documentID)
-	set.Keywords = removeStickerKeywords(set.Keywords, documentID)
-	doc = detachStickerSetFromDocument(doc)
-	docs = removeDocumentByID(docs, documentID)
-	if set.ThumbDocumentID == documentID {
-		clearStickerSetThumb(&set)
-		if len(docs) > 0 {
-			setStickerSetThumbFromDocument(&set, docs[0])
-		}
-	}
-	set.Hash = stickerSetHash(set)
-	return s.persistStickerSetMutation(ctx, set, docs, []domain.Document{doc})
+	return s.RemoveStickerFromSetAs(ctx, domain.StickerSetEditor{UserID: actorUserID}, documentID, accessHash)
 }
 
 func (s *Service) ChangeStickerPosition(ctx context.Context, actorUserID int64, documentID int64, accessHash int64, position int) (domain.StickerSet, []domain.Document, error) {
-	doc, err := s.loadStickerInputDocument(ctx, documentID, accessHash)
-	if err != nil {
-		return domain.StickerSet{}, nil, err
+	if actorUserID <= 0 {
+		return domain.StickerSet{}, nil, domain.ErrStickerSetCreatorInvalid
 	}
-	setID, setAccessHash, ok := doc.StickerSetRef()
-	if !ok || setID == 0 {
-		return domain.StickerSet{}, nil, domain.ErrStickerSetFileInvalid
-	}
-	set, docs, err := s.resolveOwnedStickerSet(ctx, actorUserID, domain.StickerSetRef{Kind: domain.StickerSetRefByID, ID: setID, AccessHash: setAccessHash})
-	if err != nil {
-		return domain.StickerSet{}, nil, err
-	}
-	if position < 0 || position >= len(set.DocumentIDs) {
-		return domain.StickerSet{}, nil, domain.ErrStickerSetPositionInvalid
-	}
-	from := indexInt64(set.DocumentIDs, documentID)
-	if from < 0 {
-		return domain.StickerSet{}, nil, domain.ErrStickerSetFileInvalid
-	}
-	set.DocumentIDs = moveInt64(set.DocumentIDs, from, position)
-	docs = orderDocuments(docs, set.DocumentIDs)
-	set.Hash = stickerSetHash(set)
-	return s.persistStickerSetMutation(ctx, set, docs, nil)
+	return s.ChangeStickerPositionAs(ctx, domain.StickerSetEditor{UserID: actorUserID}, documentID, accessHash, position)
 }
 
 func (s *Service) RenameStickerSet(ctx context.Context, actorUserID int64, ref domain.StickerSetRef, title string) (domain.StickerSet, []domain.Document, error) {
-	set, docs, err := s.resolveOwnedStickerSet(ctx, actorUserID, ref)
-	if err != nil {
-		return domain.StickerSet{}, nil, err
+	if actorUserID <= 0 {
+		return domain.StickerSet{}, nil, domain.ErrStickerSetCreatorInvalid
 	}
-	title = strings.TrimSpace(title)
-	if err := validateStickerSetTitle(title); err != nil {
-		return domain.StickerSet{}, nil, err
-	}
-	set.Title = title
-	set.Hash = stickerSetHash(set)
-	return s.persistStickerSetMutation(ctx, set, docs, nil)
+	return s.RenameStickerSetAs(ctx, domain.StickerSetEditor{UserID: actorUserID}, ref, title)
 }
 
 func (s *Service) DeleteStickerSet(ctx context.Context, actorUserID int64, ref domain.StickerSetRef) (domain.StickerSetKind, error) {
-	set, _, err := s.resolveOwnedStickerSet(ctx, actorUserID, ref)
+	if actorUserID <= 0 {
+		return "", domain.ErrStickerSetCreatorInvalid
+	}
+	set, err := s.DeleteStickerSetAs(ctx, domain.StickerSetEditor{UserID: actorUserID}, ref)
 	if err != nil {
 		return "", err
 	}
-	if err := s.media.DeleteStickerSet(ctx, set.ID, actorUserID); err != nil {
-		return "", err
-	}
-	s.deleteCachedStickerSet(set)
 	return set.Kind, nil
 }
 
 // AdminSetStickerSetArchived toggles a set's archived flag with no ownership
-// check, so admins can hide/show any pack — including seed-imported system
-// and regular packs, which have no creator_user_id to match against.
+// check, so admins can hide/show any pack — including seed-imported and
+// sticker-pack sets, which have no creator_user_id to match against. System
+// sets are refused: archived, animated emoji / dice / status emoji would
+// silently drop out of the emoji index and the clients' set lists.
 func (s *Service) AdminSetStickerSetArchived(ctx context.Context, setID int64, archived bool) (bool, error) {
 	set, found, err := s.media.GetStickerSetByID(ctx, setID)
 	if err != nil {
@@ -144,6 +62,9 @@ func (s *Service) AdminSetStickerSetArchived(ctx context.Context, setID int64, a
 	}
 	if !found || set.Deleted {
 		return false, domain.ErrStickerSetInvalid
+	}
+	if set.Kind == domain.StickerSetKindSystem && !set.Archived {
+		return false, domain.ErrStickerSetSystem
 	}
 	if set.Archived == archived {
 		return false, nil
@@ -165,6 +86,9 @@ func (s *Service) AdminSetStickerSetSortOrder(ctx context.Context, setID int64, 
 	}
 	if !found || set.Deleted {
 		return false, domain.ErrStickerSetInvalid
+	}
+	if err := adminStickerSetLocked(set); err != nil {
+		return false, err
 	}
 	if set.SortOrder == order {
 		return false, nil
@@ -191,6 +115,9 @@ func (s *Service) AdminRenameStickerSet(ctx context.Context, setID int64, title 
 	if !found || set.Deleted {
 		return domain.StickerSet{}, domain.ErrStickerSetInvalid
 	}
+	if err := adminStickerSetLocked(set); err != nil {
+		return domain.StickerSet{}, err
+	}
 	set.Title = title
 	set.Hash = stickerSetHash(set)
 	if err := s.media.UpdateStickerSet(ctx, set, nil); err != nil {
@@ -205,7 +132,8 @@ func (s *Service) AdminRenameStickerSet(ctx context.Context, setID int64, title 
 // ownership for: sticker_sets has no incoming foreign keys, so there's no
 // cascade to worry about. Seed-imported sets will reappear on next restart
 // if their source files are still under data/sticker-seed — this only
-// removes the DB row.
+// removes the DB row. Sets owned by a sticker pack and system sets are
+// refused (adminStickerSetLocked): remove the pack instead.
 func (s *Service) AdminDeleteStickerSet(ctx context.Context, setID int64) (domain.StickerSetKind, error) {
 	set, found, err := s.media.GetStickerSetByID(ctx, setID)
 	if err != nil {
@@ -214,6 +142,9 @@ func (s *Service) AdminDeleteStickerSet(ctx context.Context, setID int64) (domai
 	if !found || set.Deleted {
 		return "", domain.ErrStickerSetInvalid
 	}
+	if err := adminStickerSetLocked(set); err != nil {
+		return "", err
+	}
 	if err := s.media.AdminDeleteStickerSet(ctx, setID); err != nil {
 		return "", err
 	}
@@ -221,27 +152,26 @@ func (s *Service) AdminDeleteStickerSet(ctx context.Context, setID int64) (domai
 	return set.Kind, nil
 }
 
+// adminStickerSetLocked refuses an admin edit of a set's title, stickers,
+// order or existence when a sticker pack owns the set (the next import would
+// undo the edit) or when it is a system set (animated emoji, dice, status
+// pack, ...: clients address them by system key and expect their exact
+// content). Archive/unarchive is not locked.
+func adminStickerSetLocked(set domain.StickerSet) error {
+	if set.PackID != "" {
+		return domain.ErrStickerSetFromPack
+	}
+	if set.Kind == domain.StickerSetKindSystem {
+		return domain.ErrStickerSetSystem
+	}
+	return nil
+}
+
 func (s *Service) resolveOwnedStickerSet(ctx context.Context, actorUserID int64, ref domain.StickerSetRef) (domain.StickerSet, []domain.Document, error) {
 	if actorUserID <= 0 {
 		return domain.StickerSet{}, nil, domain.ErrStickerSetCreatorInvalid
 	}
-	if ref.Kind != domain.StickerSetRefByID && ref.Kind != domain.StickerSetRefByShortName {
-		return domain.StickerSet{}, nil, domain.ErrStickerSetInvalid
-	}
-	set, docs, found, err := s.ResolveStickerSet(ctx, ref)
-	if err != nil {
-		return domain.StickerSet{}, nil, err
-	}
-	if !found || set.ID == 0 || set.Deleted {
-		return domain.StickerSet{}, nil, domain.ErrStickerSetInvalid
-	}
-	if ref.Kind == domain.StickerSetRefByID && set.AccessHash != ref.AccessHash {
-		return domain.StickerSet{}, nil, domain.ErrStickerSetInvalid
-	}
-	if set.CreatorUserID != actorUserID {
-		return domain.StickerSet{}, nil, domain.ErrStickerSetNotOwned
-	}
-	return set, docs, nil
+	return s.resolveEditableStickerSet(ctx, domain.StickerSetEditor{UserID: actorUserID}, ref)
 }
 
 func (s *Service) loadStickerInputDocument(ctx context.Context, documentID int64, accessHash int64) (domain.Document, error) {
@@ -355,6 +285,9 @@ func detachStickerSetFromDocument(doc domain.Document) domain.Document {
 
 func setStickerSetThumbFromDocument(set *domain.StickerSet, doc domain.Document) {
 	set.ThumbDocumentID = doc.ID
+	if set.ThumbFileDocumentID != 0 {
+		return // wave3-stickers: a thumbnail file stays the set's icon
+	}
 	set.Thumbs = copyPhotoSizes(doc.Thumbs)
 	set.ThumbDCID = doc.DCID
 	set.ThumbVersion = 0
@@ -365,6 +298,9 @@ func setStickerSetThumbFromDocument(set *domain.StickerSet, doc domain.Document)
 
 func clearStickerSetThumb(set *domain.StickerSet) {
 	set.ThumbDocumentID = 0
+	if set.ThumbFileDocumentID != 0 {
+		return // wave3-stickers: a thumbnail file stays the set's icon
+	}
 	set.Thumbs = nil
 	set.ThumbDCID = 0
 	set.ThumbVersion = 0

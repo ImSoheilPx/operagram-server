@@ -72,6 +72,15 @@ type Config struct {
 	// 阈值。<=0 关闭（默认行为不变）。
 	CatchupRateLimit  int
 	CatchupRateWindow time.Duration
+	// SRPRateLimit bounds 2FA password verification RPCs per user (per auth key while pre-auth); <=0 disables.
+	SRPRateLimit  int
+	SRPRateWindow time.Duration
+	// WithdrawalRateLimit bounds star-gift and Stars revenue withdrawal RPCs per user; <=0 disables.
+	WithdrawalRateLimit  int
+	WithdrawalRateWindow time.Duration
+	// PaymentRateLimit bounds money-moving payments.* RPCs (forms, transfers, offers, upgrades, crafting) per user; <=0 disables.
+	PaymentRateLimit  int
+	PaymentRateWindow time.Duration
 	// ChannelNudgeMaxTargets 是一次 fan-out 的 >cap nudge 目标上限（设计 Phase 0b 限速兜底）；
 	// <=0 用内置默认 defaultChannelNudgeMaxTargets。
 	ChannelNudgeMaxTargets int
@@ -86,9 +95,29 @@ type Config struct {
 	RtmpIngestURL string
 	// PublicBaseURL 是所有客户端可见 telesrv 链接的公开根 URL。
 	PublicBaseURL string
+	// CryptoCheckoutBaseURL is the origin of the crypto checkout page the
+	// payment form points at (<base>/pay/<token>); empty uses PublicBaseURL.
+	CryptoCheckoutBaseURL string
+	// StarsTermsURL / PremiumTermsURL are this server's own terms pages
+	// (internal/terms), set as terms_url on the Stars payment forms of bot
+	// invoices and of Premium. Empty sends none.
+	StarsTermsURL   string
+	PremiumTermsURL string
+	// wave3-money: StarsPaidOnlyBotPayments mirrors
+	// TELESRV_STARS_PAID_ONLY_BOT_PAYMENTS (the stores enforce it; the RPC
+	// layer only explains it on payment forms).
+	StarsPaidOnlyBotPayments bool
+	// wave4-misc: StarRefDisabled is TELESRV_STARREF_ENABLED=false: affiliate
+	// programs are hidden and refused (rpc/star_ref_switch_misc.go).
+	StarRefDisabled bool
 	// UpdatePublicURL is advertised as help.getConfig.autoupdate_url_prefix.
 	// Empty keeps the native desktop updater disabled.
 	UpdatePublicURL string
+	// PublicSiteURL (TELESRV_PUBLIC_SITE_URL) and PublicDownloadURL
+	// (TELESRV_PUBLIC_DOWNLOAD_URL) give help.getInviteText its download
+	// link (inviteDownloadURL).
+	PublicSiteURL     string
+	PublicDownloadURL string
 	// PublicAppScheme/PublicAppLinkBase 控制客户端 deep link；base 为空时
 	// 保持 <scheme>://<route>，非空时生成 <base>/<route>。
 	PublicAppScheme   string
@@ -117,6 +146,9 @@ type Config struct {
 	PresenceLastSeenBatchQueue   int
 	PresenceLastSeenBatchTimeout time.Duration
 	PresenceLastSeenDrainTimeout time.Duration
+	// PremiumGating holds the free/premium limits for stories and the voice
+	// transcription trial; the zero value means Telegram's values.
+	PremiumGating domain.PremiumGatingLimits
 }
 
 // Router 把解密后的 RPC 请求按 semantic method 路由到 typed handler（tlprofile.Dispatcher）。
@@ -157,8 +189,10 @@ type Router struct {
 	channelFullBotSF           singleflight.Group
 	presence                   *presenceTracker
 	callbacks                  *callbackRegistry
+	preCheckouts               *preCheckoutRegistry
 	inlines                    *inlineRegistry
 	webviews                   *webViewRegistry
+	widgets                    *widgetRegistry
 	loginTokens                *loginTokenRegistry
 	botAPIUpdates              *botAPIUpdateNotifier
 	instanceID                 string
@@ -166,6 +200,11 @@ type Router struct {
 	// botAPIEnqueueQueue 把 user→bot 私聊消息的 bot_api_updates 写入移出发送者 RPC 同步
 	// 路径（性能审计 H2）；队列满同步回退，绝不丢（队列行是 Bot API 投递真值）。
 	botAPIEnqueueQueue *botAPIEnqueueDispatcher
+	// archivePolicyQueue applies the recipient's archive rules
+	// (archive_and_mute_new_noncontact_peers / keep_archived_*) after a
+	// private send, off the sender's RPC path. Started with RunBotAPIEnqueue;
+	// runs jobs synchronously until then.
+	archivePolicyQueue *botAPIEnqueueDispatcher
 
 	// presenceCandidateCache 缓存 presence fan-out 的候选 peer 集合（联系人 ∪ 私聊对端，
 	// online 过滤前），按 userID 短 TTL；零值 sync.Map 即可用，无需构造器初始化。候选集变动
@@ -190,9 +229,11 @@ type Router struct {
 	userFullProjectionCache      *userFullProjectionCache
 	peerSettingsProjectionCache  *peerSettingsProjectionCache
 	channelFullProjectionCache   *channelFullProjectionCache
+	deletedChannelTombstones     deletedChannelTombstoneLimiter
 	peerIdentityCache            *peerIdentityCache
 	availableReactionDocuments   availableReactionDocumentMapCache
 	emojiStickers                *emojiStickerIndex
+	customEmojiIndex             *emojiStickerIndex
 	notifySettings               *notifySettingsCache
 	stickerCatalog               *stickerCatalogCache
 	transientPrivateBigReactions transientPrivateBigReactionCache
@@ -274,6 +315,9 @@ type authUserCacheEntry struct {
 
 // New 创建 Router，由各业务域自行注册其 RPC handler（registerHelp/Auth/Users/Updates）。
 func New(cfg Config, deps Deps, log *zap.Logger, clk clock.Clock) *Router {
+	if log != nil {
+		channelAccessHashMismatchLog.Store(log)
+	}
 	assertNoTypedNilDeps(deps)
 	appLinks, err := links.NewAppLinkBuilder(cfg.PublicAppScheme, cfg.PublicAppLinkBase)
 	if err != nil {
@@ -283,9 +327,10 @@ func New(cfg Config, deps Deps, log *zap.Logger, clk clock.Clock) *Router {
 	if instanceID == "" {
 		instanceID = fmt.Sprintf("%016x", randomNonZeroInt64())
 	}
-	r := &Router{cfg: cfg, appLinks: appLinks, log: log, clock: clk, deps: deps, exactProfiles: make(map[clientInfoSessionKey]exactSessionProfileEntry), authLayerEvidence: make(map[[8]byte]authLayerDefaultEvidence), presence: newPresenceTracker(), callbacks: newCallbackRegistry(deps.BotCallbacks), inlines: newInlineRegistry(botInlineQueryTTL, deps.Inline), webviews: newWebViewRegistry(webViewSessionTTL, deps.Inline), loginTokens: newLoginTokenRegistry(), botAPIUpdates: newBotAPIUpdateNotifier(), tempKeyResolveCache: newTempKeyResolveCache(cfg.TempKeyResolveCacheMaxEntries), storyProjectionCache: newStoryProjectionCache(clk.Now), storySparseProjectionCache: newStorySparseProjectionCache(deps.ReadModelVersions, cfg.StoryActivePeerCacheMaxEntries, cfg.StoryHiddenListCacheMaxEntries, cfg.StoryHiddenListCacheMaxBytes), storyPinnedCache: newStoryPinnedAvailableCache(clk.Now), storyPinnedListCache: newStoryPinnedStoriesCache(clk.Now), channelFullBotCache: newChannelFullBotInfoCache(clk.Now), userFullProjectionCache: newUserFullProjectionCache(clk.Now), peerSettingsProjectionCache: newPeerSettingsProjectionCache(clk.Now), channelFullProjectionCache: newChannelFullProjectionCache(clk.Now), peerIdentityCache: newPeerIdentityCache(cfg.PeerIdentityCacheMaxEntries), emojiStickers: newEmojiStickerIndex(clk.Now), notifySettings: newNotifySettingsCache(clk.Now), stickerCatalog: newStickerCatalogCache(clk.Now), accountSettings: newAccountSettingsCache(clk.Now), accountFreezeWake: make(chan struct{}, 1), instanceID: instanceID, accountDeletionWake: make(chan struct{}, 1)}
+	r := &Router{cfg: cfg, appLinks: appLinks, log: log, clock: clk, deps: deps, exactProfiles: make(map[clientInfoSessionKey]exactSessionProfileEntry), authLayerEvidence: make(map[[8]byte]authLayerDefaultEvidence), presence: newPresenceTracker(), callbacks: newCallbackRegistry(deps.BotCallbacks), preCheckouts: newPreCheckoutRegistry(), inlines: newInlineRegistry(botInlineQueryTTL, deps.Inline), webviews: newWebViewRegistry(webViewSessionTTL, deps.Inline), widgets: newWidgetRegistry(), loginTokens: newLoginTokenRegistry(), botAPIUpdates: newBotAPIUpdateNotifier(), tempKeyResolveCache: newTempKeyResolveCache(cfg.TempKeyResolveCacheMaxEntries), storyProjectionCache: newStoryProjectionCache(clk.Now), storySparseProjectionCache: newStorySparseProjectionCache(deps.ReadModelVersions, cfg.StoryActivePeerCacheMaxEntries, cfg.StoryHiddenListCacheMaxEntries, cfg.StoryHiddenListCacheMaxBytes), storyPinnedCache: newStoryPinnedAvailableCache(clk.Now), storyPinnedListCache: newStoryPinnedStoriesCache(clk.Now), channelFullBotCache: newChannelFullBotInfoCache(clk.Now), userFullProjectionCache: newUserFullProjectionCache(clk.Now), peerSettingsProjectionCache: newPeerSettingsProjectionCache(clk.Now), channelFullProjectionCache: newChannelFullProjectionCache(clk.Now), peerIdentityCache: newPeerIdentityCache(cfg.PeerIdentityCacheMaxEntries), emojiStickers: newEmojiStickerIndex(clk.Now), customEmojiIndex: newEmojiStickerIndex(clk.Now), notifySettings: newNotifySettingsCache(clk.Now), stickerCatalog: newStickerCatalogCache(clk.Now), accountSettings: newAccountSettingsCache(clk.Now), accountFreezeWake: make(chan struct{}, 1), instanceID: instanceID, accountDeletionWake: make(chan struct{}, 1)}
 	r.channelFanout = newChannelFanoutDispatcher(r, defaultChannelFanoutShards, defaultChannelFanoutBuffer)
 	r.botAPIEnqueueQueue = newBotAPIEnqueueDispatcher(log, defaultBotAPIEnqueueBuffer)
+	r.archivePolicyQueue = newBotAPIEnqueueDispatcher(log.Named("archive-policy"), defaultBotAPIEnqueueBuffer)
 	// Zero-valued hand-built Router configs are used by focused unit tests and
 	// retain the direct fake-store path. Validated production config always
 	// supplies positive batch bounds, so the real server cannot disable this
@@ -337,8 +382,13 @@ func New(cfg Config, deps Deps, log *zap.Logger, clk clock.Clock) *Router {
 	r.registerPremium(d)
 	r.registerAiCompose(d)
 	r.registerBots(d)
+	r.registerWidgets(d)
+	r.registerFeed(d)
 	r.registerFragment(d)
 	r.registerEphemeral(d)
+	r.registerProfileMainTab(d)
+	r.registerTranscriptionExtras(d)
+	r.registerJoinRequestQueries(d) // wave5-joinq
 
 	r.dispatcher = d
 	return r
@@ -437,7 +487,14 @@ func (r *Router) dispatchGeneratedSafely(ctx context.Context, method string, req
 			err = internalErr()
 		}
 	}()
-	return r.dispatcher.Dispatch(ctx, request)
+	result, err = r.dispatcher.Dispatch(ctx, request)
+	if err == nil && result != nil {
+		// Response boundary for bot profile flags: every user vector a result
+		// carries leaves with its bot_inline_* / bot_* profile flags, whichever
+		// builder projected it (see bot_profile_flags_outbound.go).
+		r.applyBotProfileFlagsToOutbound(ctx, result.CanonicalValue())
+	}
+	return result, err
 }
 
 func (r *Router) effectiveAuthKeyID(ctx context.Context, rawAuthKeyID [8]byte, sessionID int64) ([8]byte, error) {
@@ -816,6 +873,9 @@ func (r *Router) dispatch(ctx context.Context, b *bin.Buffer, depth int, meta *r
 			return nil, err
 		}
 		if err := r.checkFrozenRPC(ctx, tlTypeName(id)); err != nil {
+			return nil, err
+		}
+		if err := r.checkSensitiveRPCRateLimit(ctx, id); err != nil {
 			return nil, err
 		}
 		// 任何未包 invokeWithoutUpdates 的已登录 RPC 都把当前 session 视为 updates

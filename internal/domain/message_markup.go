@@ -114,6 +114,10 @@ type BotRequestPeerFilter struct {
 	BotIsMember        bool                   `json:"bot_is_member,omitempty"`
 	UserAdminRights    *BotRequestAdminRights `json:"user_admin_rights,omitempty"`
 	BotAdminRights     *BotRequestAdminRights `json:"bot_admin_rights,omitempty"`
+	// wave5-managed: requestPeerTypeCreateBot (RequestPeerType "create_bot").
+	BotManaged        bool   `json:"bot_managed,omitempty"`
+	SuggestedName     string `json:"suggested_name,omitempty"`
+	SuggestedUsername string `json:"suggested_username,omitempty"`
 }
 
 // MarkupButton 是一颗消息键盘按钮。reply keyboard 当前只接受普通文本按钮；
@@ -319,6 +323,12 @@ func validateMarkupButton(b MarkupButton, replyKeyboard bool) error {
 				return ErrButtonInvalid
 			}
 		case MarkupButtonRequestPeer:
+			if b.RequestPeerType == RequestPeerTypeCreateBot { // wave5-managed
+				if !validCreateBotRequestButton(b) {
+					return ErrButtonInvalid
+				}
+				break
+			}
 			if b.ButtonID == 0 || b.MaxQuantity < 1 || b.MaxQuantity > 10 ||
 				(b.RequestPeerType != "user" && b.RequestPeerType != "chat" && b.RequestPeerType != "broadcast") {
 				return ErrButtonInvalid
@@ -355,7 +365,7 @@ func validateMarkupButton(b MarkupButton, replyKeyboard bool) error {
 			return ErrButtonDataInvalid
 		}
 	case MarkupButtonURL:
-		if err := validateButtonURL(b.URL); err != nil {
+		if err := validateButtonURL(b.URL); err != nil && !IsPaymentURI(b.URL) {
 			return err
 		}
 	case MarkupButtonLoginURL:
@@ -376,6 +386,11 @@ func validateMarkupButton(b MarkupButton, replyKeyboard bool) error {
 		}
 	case MarkupButtonCopy:
 		if b.CopyText == "" || utf8.RuneCountInString(b.CopyText) > 256 {
+			return ErrButtonInvalid
+		}
+	case MarkupButtonGame: // wave3-games
+		if len(b.Data) != 0 || b.URL != "" || b.Query != "" || b.CopyText != "" ||
+			b.RequiresPassword || b.LoginBotUserID != 0 || b.ButtonID != 0 {
 			return ErrButtonInvalid
 		}
 	case MarkupButtonBuy:
@@ -400,6 +415,26 @@ func validateButtonURL(raw string) error {
 		return ErrButtonURLInvalid
 	}
 	return nil
+}
+
+// paymentURISchemes are the wallet payment links a URL button may open
+// besides https: EIP-681 "ethereum:" payment requests, which the built-in
+// @premiumbot's crypto invoices use for "Open in wallet". Clients hand such a
+// link to the OS, which opens the user's wallet app.
+var paymentURISchemes = map[string]bool{"ethereum": true}
+
+// IsPaymentURI reports whether raw is a wallet payment link (an opaque URI
+// with one of paymentURISchemes, e.g. "ethereum:0x...@11155111?value=1").
+func IsPaymentURI(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > MaxBotMenuButtonURLLen {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !paymentURISchemes[strings.ToLower(u.Scheme)] || u.Opaque == "" || u.Host != "" {
+		return false
+	}
+	return true
 }
 
 // validateLoginButtonURL performs only the protocol-shape validation shared by

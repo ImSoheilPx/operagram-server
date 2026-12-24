@@ -25,6 +25,10 @@ export type AccountRow = {
   LastActiveAt: string;
   DeviceCount: number;
   LoginEmail: string;
+  // users.signup_email: set for an account that signed up with an email. Its
+  // Phone is then a stand-in number, so the panel shows this instead (see
+  // displayContact in lib/format.ts). Empty for phone accounts.
+  SignupEmail?: string;
 };
 
 export type RestrictionRow = {
@@ -110,6 +114,156 @@ export type AccountRatingRow = {
   Computed: boolean;
 };
 
+// Stars ledger audit (cmd/telesrv-admin/stars_ledger.go). int64 fields are
+// decimal strings so large values never pass through a float.
+export type StarsAccountRow = {
+  UserID: string;
+  Phone: string;
+  SignupEmail?: string;
+  Username: string;
+  FirstName: string;
+  LastName: string;
+  Deleted: boolean;
+  Balance: string;
+  Granted: boolean;
+  UpdatedAt: string;
+  TxnCount: string;
+};
+
+export type StarsTotals = {
+  Accounts: string;
+  TotalBalance: string;
+  AdminCredited: string;
+  AdminDebited: string;
+};
+
+export type StarsTopResponse = {
+  rows: StarsAccountRow[];
+  has_more: boolean;
+  next_before_id: string;
+  totals?: StarsTotals;
+};
+
+export type CryptoInvoiceRow = {
+  ID: string;
+  UserID: string;
+  Username: string;
+  FirstName: string;
+  Deleted: boolean;
+  Chain: string;
+  Asset: string;
+  Stars: string;
+  USDCents: string;
+  Rate: string;
+  Address: string;
+  Amount: string;
+  Received: string;
+  Confirmed: string;
+  Surplus: string;
+  SurplusResolved: boolean;
+  Status: string;
+  Late: boolean;
+  Confirmations: number;
+  TxHash: string;
+  TxConfirmations: string;
+  TxURL: string;
+  AddressURL: string;
+  StarsCredited: string;
+  CreditedBy: string;
+  Note: string;
+  CreatedAt: string;
+  ExpiresAt: string;
+  CreditedAt: string | null;
+  // Hosted provider invoices (NOWPayments); "" for the server wallet.
+  Provider: string;
+  ProviderInvoiceID: string;
+  ProviderURL: string;
+  ProviderSandbox: boolean;
+  ProviderPaymentID: string;
+  ProviderStatus: string;
+  PayCurrency: string;
+  ActuallyPaid: string;
+  OutcomeAmount: string;
+  OutcomeCurrency: string;
+  // Provider payments beyond the one the invoice was settled by (paid
+  // twice); Resolution "" = needs the operator.
+  Extra: CryptoExtraPayment[] | null;
+};
+
+export type CryptoExtraPayment = {
+  PaymentID: string;
+  Status: string;
+  PayCurrency: string;
+  PayAmount: string;
+  ActuallyPaid: string;
+  Resolution: string;
+  ResolvedBy: string;
+  StarsCredited: string;
+  Note: string;
+  CreatedAt: string;
+};
+
+export type CryptoPayTotals = {
+  Invoices: string;
+  Credited: string;
+  StarsCredited: string;
+  USDCredited: string;
+  NeedsAttention: string;
+};
+
+export type CryptoInvoiceListResponse = {
+  rows: CryptoInvoiceRow[];
+  has_more: boolean;
+  next_before_id: string;
+  totals?: CryptoPayTotals;
+};
+
+export type StarsLedgerEntryRow = {
+  ID: string;
+  Amount: string;
+  Date: string;
+  Reason: string;
+  Title: string;
+  Description: string;
+  PeerType: string;
+  PeerID: string;
+};
+
+// wave3-money: a bot's or a channel's Stars wallet.
+export type StarsWalletStatusRow = {
+  Balance: string;
+  Available: string;
+  Pending: string;
+  OverallRevenue: string;
+  NextReleaseAt: string;
+};
+
+export type StarsWalletEntryRow = {
+  ID: string;
+  Amount: string;
+  Date: string;
+  Reason: string;
+  PeerType: string;
+  PeerID: string;
+  ActorID: string;
+  Key: string;
+  HoldUntil: string;
+};
+
+export type StarsWalletResponse = {
+  status: StarsWalletStatusRow;
+  entries: StarsWalletEntryRow[];
+  has_more: boolean;
+  next_before_id?: string;
+};
+
+export type StarsLedgerResponse = {
+  account: StarsAccountRow;
+  entries: StarsLedgerEntryRow[];
+  has_more: boolean;
+  next_before_id: string;
+};
+
 export type AccountRatingListResponse = {
   rows: AccountRatingRow[];
   has_more: boolean;
@@ -165,6 +319,7 @@ export type AccountDetail = {
   Fake: boolean;
   Support: boolean;
   Bot: boolean;
+  Deleted?: boolean;
   Restriction: RestrictionRow;
   HasRestriction: boolean;
   Authorizations: AuthorizationRow[];
@@ -209,6 +364,7 @@ export type ChannelDetail = {
   Channel: ChannelRow;
   ChannelJSON: string;
   AuditLogs: AuditLogRow[];
+  FeedExcluded: boolean;
 };
 
 export type BotRow = {
@@ -222,6 +378,22 @@ export type BotRow = {
   OwnerUserID: number;
   CreatedAt: string;
   UpdatedAt: string;
+};
+
+export type BotAPIRequestStatRow = {
+  bot_user_id: number;
+  bot_username: string;
+  method: string;
+  status: number;
+  error: string;
+  count: number;
+  last_at: string;
+};
+
+export type BotAPIRequestStatsResponse = {
+  days: number;
+  bot_id: number;
+  rows: BotAPIRequestStatRow[];
 };
 
 export type BotDetail = {
@@ -670,6 +842,9 @@ export type AdminSession = {
   // 404, so this is a UI convenience on top of a real enforcement, not the
   // enforcement itself.
   hide_third_party_verification?: boolean;
+  // "email" when accounts on this server sign up and sign in with an email
+  // (TELESRV_EMAIL_SIGNUP_ENABLE), "phone" otherwise. Missing reads as phone.
+  account_identity?: AccountIdentity;
   // False until the first-run setup wizard has been finished -- see
   // identity.Store.SetupPending. Missing/undefined is treated as true (an
   // admin binary older than this field never gates on it), so only an
@@ -761,9 +936,86 @@ export type StickerSetRow = {
   // Id of the set's first document, for a small list thumbnail — empty when
   // the set has no documents. Same string-not-number reasoning as ID.
   CoverDocumentID: string;
+  // PackID names the sticker pack that owns the set ("" for sets made here,
+  // by users or by the old seed): the pack sets its title, stickers and
+  // order, so those are read-only in the panel.
+  PackID: string;
+  // FeaturedHidden: the pack keeps the set out of Trending.
+  FeaturedHidden: boolean;
 };
 
 export type StickerSetListResponse = { rows: StickerSetRow[] };
+
+// StickerPackRow is one imported sticker / emoji / system pack (see
+// docs/sticker-packs.md).
+export type StickerPackRow = {
+  PackID: string;
+  Kind: "stickers" | "emoji" | "system";
+  Name: string;
+  Author: string;
+  Description: string;
+  Version: number;
+  SetCount: number;
+  ItemCount: number;
+  LiveSets: number;
+  Source: string;
+  ImportedAt: string;
+};
+
+// StickerPackImportResult is stickerpack.Result on the server: what an
+// import of one pack did (or, for a dry run, would do).
+export type StickerPackImportResult = {
+  pack_id: string;
+  kind: string;
+  name: string;
+  version: number;
+  from_version?: number;
+  source: string;
+  status: "imported" | "upgraded" | "repaired" | "up_to_date" | "older_version_ignored";
+  dry_run?: boolean;
+  sets: number;
+  items: number;
+  sets_created: number;
+  sets_adopted: number;
+  sets_updated: number;
+  sets_removed: number;
+  items_removed: number;
+  uploaded: number;
+  reused: number;
+  reactions?: number;
+  effects?: number;
+  skipped?: { set_id: string; short_name: string; reason: string }[];
+  error?: string;
+};
+
+export type StickerPackUploadItem = { document_id: string; name?: string; emoji: string[]; mime: string; bytes: number; has_thumb: boolean };
+export type StickerPackUploadSet = {
+  id: string;
+  short_name: string;
+  title: string;
+  type: string;
+  format: string;
+  system_key?: string;
+  featured: boolean;
+  count: number;
+  items?: StickerPackUploadItem[];
+};
+
+// StickerPackUpload is a pack uploaded in the panel and checked, waiting for
+// the operator to confirm (stickerpack.Upload on the server).
+export type StickerPackUpload = {
+  upload_id: string;
+  file_name: string;
+  bytes: number;
+  author?: string;
+  description?: string;
+  license?: string;
+  license_note?: string;
+  homepage?: string;
+  result: StickerPackImportResult;
+  expires_at: string;
+  sets?: StickerPackUploadSet[];
+};
 
 // GifCatalogCategories mirrors domain.GifCatalogCategories -- the titles
 // internal/seed/catalog/emoji_groups.json uses for the GIF picker's category
@@ -784,9 +1036,120 @@ export type GifCatalogRow = {
   Category: string;
   CreatedBy: string;
   CreatedAt: string;
+  // PackID names the GIF pack the entry came from; "" for a panel upload.
+  PackID: string;
 };
 
 export type GifCatalogListResponse = { rows: GifCatalogRow[] };
+
+// GifPackRow is one imported GIF pack (see docs/gif-packs.md): the live
+// version and how many of its GIFs the catalog holds now.
+export type GifPackRow = {
+  PackID: string;
+  Name: string;
+  Author: string;
+  Description: string;
+  Version: number;
+  GifCount: number;
+  InCatalog: number;
+  Source: string;
+  ImportedAt: string;
+};
+
+// GifPackImportResult is what an import of one GIF pack did (or, for a dry
+// run, would do) -- gifpack.Result on the server.
+export type GifPackImportResult = {
+  pack_id: string;
+  name: string;
+  version: number;
+  from_version?: number;
+  source: string;
+  status: "imported" | "upgraded" | "repaired" | "up_to_date" | "older_version_ignored";
+  dry_run?: boolean;
+  uploaded: number;
+  reused: number;
+  adopted: number;
+  removed: number;
+  legacy_removed: number;
+  error?: string;
+};
+
+// GifPackUpload is a pack uploaded in the panel and checked, waiting for the
+// operator to confirm the import (gifpack.Upload on the server).
+export type GifPackUpload = {
+  upload_id: string;
+  file_name: string;
+  bytes: number;
+  author?: string;
+  description?: string;
+  categories: Record<string, number>;
+  result: GifPackImportResult;
+  expires_at: string;
+  gifs?: { id: string; title: string; category: string; bytes: number }[];
+};
+
+// WallpaperLook is how a gallery wallpaper is drawn: colours are 0xRRGGBB
+// (1 = solid, 2 = gradient, 3-4 = freeform gradient), intensity is the
+// pattern opacity (negative = dark pattern mode), rotation is 0..315 by 45.
+export type WallpaperLook = {
+  dark: boolean;
+  colors?: number[];
+  intensity?: number;
+  rotation?: number;
+  blur?: boolean;
+  motion?: boolean;
+};
+
+export type GalleryWallpaper = {
+  // String: 64-bit ids, past JS's safe-integer limit.
+  id: string;
+  slug?: string;
+  // seed = built-in default set, image = uploaded, fill = solid/gradient.
+  kind: "seed" | "image" | "fill";
+  default: boolean;
+  pattern: boolean;
+  hidden: boolean;
+  position: number;
+  document_id?: string;
+  mime_type?: string;
+  width?: number;
+  height?: number;
+  size?: number;
+  has_thumb: boolean;
+  look: WallpaperLook;
+  created_at?: number;
+};
+
+export type WallpaperGalleryResponse = {
+  // false = the gallery is still the built-in default set.
+  customized: boolean;
+  wallpapers: GalleryWallpaper[];
+  max: number;
+  max_upload_bytes: number;
+};
+
+// AttachMenuBot is one bot registered for the attachment/side menu
+// (GET /api/attach-menu-bots).
+export type AttachMenuBot = {
+  bot_user_id: string;
+  label: string;
+  username: string;
+  owner_user_id: string;
+  review_status: "pending" | "approved" | "disabled";
+  promoted: boolean;
+  show_in_attach_menu: boolean;
+  show_in_side_menu: boolean;
+  has_own_icon: boolean;
+  enabled_users: number;
+  system: boolean;
+  reviewed_by: string;
+  reviewed_at?: string;
+  created_at: string;
+};
+
+export type AttachMenuBotsResponse = {
+  bots: AttachMenuBot[];
+};
 
 // StarGiftCatalogRow is one entry of the admin-curated StarGift storefront.
 // Auction/collectible fields are deliberately absent -- see
@@ -888,7 +1251,9 @@ export type AccountListResponse = {
 };
 
 export type AccountStatsResponse = {
+  // Live accounts; deleted ones are counted separately.
   total: number;
+  deleted?: number;
   online: number;
   // How many accounts each list filter matches across the whole server.
   filters?: { premium: number; verified: number; frozen: number; has_email: number };
@@ -899,6 +1264,7 @@ export type AccountStatsResponse = {
 export type SharedDeviceAccount = {
   UserID: number;
   Phone: string;
+  SignupEmail?: string;
   Username: string;
   FirstName: string;
   LastName: string;
@@ -935,10 +1301,18 @@ export type StorageStatsResponse = {
   PhotoCount: string;
   AccountCount: string;
   BackendKind: string;
+  // When these totals were computed (RFC 3339). They are cached server-side
+  // and refreshed every couple of minutes, so the page says how old they are.
+  as_of?: string;
 };
 
 export type DashboardCounts = {
+  // Live accounts (deleted ones excluded).
   Users: number;
+  // Deleted account tombstones; absent on older servers.
+  DeletedUsers?: number;
+  // Live accounts created in the last 30 UTC days, today included.
+  NewUsers30?: number;
   OnlineUsers: number;
   Bots: number;
   BroadcastChannels: number;
@@ -972,7 +1346,10 @@ export type HostSample = {
 
 export type DashboardResponse = {
   counts: DashboardCounts;
-  storage: StorageStatsResponse;
+  // Absent until the server's first storage count has finished (the
+  // overview never waits for it); filled in on a later poll.
+  storage?: StorageStatsResponse;
+  storage_as_of?: string;
   host?: HostStatsSnapshot;
   // The last ~15 minutes of host samples, oldest first; empty after a restart.
   host_history?: HostSample[];
@@ -1020,9 +1397,49 @@ export type DashboardActivity = {
 
 export type ActivityRange = "30" | "90" | "365" | "all";
 
+// An operator's note on one UTC day of the statistics (server_stats_notes),
+// e.g. "account count corrected after the abuse cleanup". Several per day.
+export type StatsNote = {
+  id: number;
+  day: string;
+  text: string;
+  created_at: string;
+  created_by: string;
+};
+
 // "Online now" over the last 24 hours, one point per 5 minutes.
 export type OnlineCurve = {
   points: { t: number; online: number }[];
+};
+
+// One content-addressed object in the storage inventory (deduplicated across
+// the file_blobs rows that share it). MimeType is the stored uploader hint.
+export type StorageObjectRow = {
+  Backend: string;
+  ObjectKey: string;
+  SizeBytes: string;
+  ReferenceCount: string;
+  MimeType: string;
+  CreatedAt: string;
+};
+
+export type StorageObjectListResponse = {
+  rows: StorageObjectRow[] | null;
+  has_more: boolean;
+  next_offset: number;
+};
+
+// Read-only reconciliation of the active blob backend against file_blobs.
+export type StorageOrphanReport = {
+  Backend: string;
+  Supported: boolean;
+  OnDiskCount: number;
+  ReferencedCount: number;
+  OrphanCount: number;
+  OrphanBytes: number;
+  YoungCount: number;
+  Orphans: { ObjectKey: string; SizeBytes: number }[] | null;
+  Truncated: boolean;
 };
 
 export type AccountStorageRow = {
@@ -1151,10 +1568,32 @@ export type EnvField = {
   value: string;
 };
 
+export type AccountIdentity = "email" | "phone";
+
+// GET /api/server/sign-in (cmd/telesrv-admin/signin.go).
+export type SignInOverview = {
+  identity: AccountIdentity;
+  accounts?: {
+    accounts: number;
+    email_signup: number;
+    phone_with_email: number;
+    phone_only: number;
+  };
+};
+
 export type EnvGroup = {
   title: string;
   description: string;
   fields: EnvField[];
+};
+
+// An invalid .env setting (GET /api/server/config-issues). blocking: the
+// server will not start because of it; otherwise the server ignores it and
+// runs with the setting's default.
+export type ConfigIssue = {
+  key: string;
+  problem: string;
+  blocking: boolean;
 };
 
 export type ServerStatus = {
@@ -1164,6 +1603,24 @@ export type ServerStatus = {
   ServerAlive: boolean;
   AdminPID: number;
   AdminAlive: boolean;
+  // Every other service the server uses and has enabled (database, AI model
+  // server, voice transcription, mail, ...). Mirrors serviceStatus in
+  // cmd/telesrv-admin/services.go; a disabled service has no entry.
+  services?: ServiceStatus[];
+};
+
+export type ServiceStatus = {
+  id: string;
+  name: string;
+  detail: string;
+  up: boolean;
+  state: "running" | "reachable" | "down" | "not_ready";
+  // A third-party service: the panel only knows it answers ("Reachable").
+  // Listed under "External services".
+  remote: boolean;
+  pid?: number;
+  // Why it is down.
+  note?: string;
 };
 
 // Where PostgreSQL and uploaded media live -- the first-run wizard's storage
@@ -1217,6 +1674,9 @@ export type AdminConsoleSystemOperator = {
 };
 
 export type AdminConsoleUserList = {
+  // Who is looking: their operator id (0 for the built-in login) and whether
+  // they hold full access -- only then is Delete offered, never on their own row.
+  viewer?: { id: number; full_access: boolean };
   system?: AdminConsoleSystemOperator;
   rows: AdminConsoleUser[];
   // The rights the server is willing to assign, so the editor cannot drift
@@ -1229,4 +1689,122 @@ export type AdminConsoleUserList = {
 export type PublicBranding = {
   name: string;
   has_icon: boolean;
+};
+
+// --- Payments (internal/app/cryptopay) --------------------------------------
+
+// A payment provider card (cryptopay ProviderSummary). Never holds a
+// credential, not even a masked one.
+export type PaymentProviderState = "enabled" | "disabled" | "not_configured" | "problem";
+
+export type PaymentProvider = {
+  id: string;
+  name: string;
+  kind: "crypto" | "card" | "other" | string;
+  kind_label: string;
+  summary: string;
+  website?: string;
+  dashboard?: string;
+  setup: string[];
+  fees?: string;
+  method_title: string;
+  method_hint?: string;
+  supports_connection_test: boolean;
+  supports_test_mode: boolean;
+  enabled: boolean;
+  configured: boolean;
+  ready: boolean;
+  test_mode: boolean;
+  state: PaymentProviderState;
+  state_text: string;
+  problems: string[];
+  open_invoices: number;
+  needs_attention: number;
+  updated_by?: string;
+  updated_at?: string;
+  settings_version: number;
+};
+
+// A way to pay the checkout offers now (an enabled, working provider).
+export type PaymentMethod = {
+  id: string;
+  title: string;
+  hint?: string;
+  kind: string;
+  provider: string;
+  test_mode: boolean;
+};
+
+export type PaymentsPricing = {
+  currency: string;
+  packages_setting: CryptoSettingValue;
+  settings_version: number;
+  package_rows: CryptoPackageRow[] | null;
+  minimum_usd?: string;
+  minimum_note?: string;
+  apply_error?: string;
+};
+
+export type PaymentsOverview = {
+  available: boolean;
+  methods: PaymentMethod[];
+  providers: PaymentProvider[];
+  pricing: PaymentsPricing;
+};
+
+// --- NOWPayments settings (internal/app/cryptopay provider.go) -------------
+
+// One crypto payment setting: the value in effect, whether it was saved in
+// the admin panel or is the built-in default, and that default.
+export type CryptoSettingValue = { value: string; source: "panel" | "default"; default: string };
+
+// One Stars package of the settings table. offered: on sale (not below the
+// minimum payment); added: the minimum package the server adds.
+export type CryptoPackageRow = { stars: number; usd: string; offered: boolean; added: boolean };
+
+// Crypto payments settings (NOWPayments). provider "nowpayments" = on,
+// "off" = off. The API key and IPN secret are never sent back: only whether
+// they are set and a masked hint.
+export type CryptoProviderView = {
+  provider: "nowpayments" | "off" | string;
+  enabled: boolean;
+  active: boolean;
+  sandbox: boolean;
+  api_base_url: string;
+  api_key_set: boolean;
+  api_key_hint?: string;
+  ipn_secret_set: boolean;
+  ipn_secret_hint?: string;
+  ipn_callback_url: string;
+  return_url_example: string;
+  // The buyer pays NOWPayments' fees on top of the price (is_fee_paid_by_user).
+  fee_paid_by_user: boolean;
+  // The payout currency the minimum payment is measured for.
+  payout_currency: string;
+  payout_currency_set: boolean;
+  packages: string[];
+  minimum_usd?: string;
+  minimum_note?: string;
+  package_rows: CryptoPackageRow[] | null;
+  packages_setting: CryptoSettingValue;
+  settings_version: number;
+  apply_error?: string;
+  problems: string[];
+  version: number;
+  updated_by?: string;
+  updated_at?: string;
+  open_invoices: number;
+  needs_attention: number;
+  credentials_sealed: boolean;
+};
+
+export type CryptoProviderTestResult = {
+  base_url: string;
+  sandbox: boolean;
+  status_ok: boolean;
+  status_error?: string;
+  key_ok: boolean;
+  key_error?: string;
+  coins: number;
+  coins_sample?: string[];
 };

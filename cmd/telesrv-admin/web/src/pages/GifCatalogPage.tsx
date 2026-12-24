@@ -1,10 +1,11 @@
-import { ChevronLeft, ChevronRight, ImageOff, Loader2, Plus, RefreshCw, Search, Upload, X } from "../components/icons";
+import { ChevronLeft, ChevronRight, ImageOff, Loader2, Lock, Plus, RefreshCw, Search, Trash2, Upload, X } from "../components/icons";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, errorMessage } from "../api";
 import { ActionButton } from "../components/ActionButton";
-import { Alert, Badge, EmptyRow, Metric, PageFrame, QueryPanel } from "../components/ui";
-import { GIF_CATALOG_CATEGORIES, type GifCatalogRow } from "../types";
+import { Alert, Badge, EmptyRow, Metric, PageFrame, QueryPanel, SectionHead } from "../components/ui";
+import { GIF_CATALOG_CATEGORIES, type GifCatalogRow, type GifPackRow } from "../types";
+import { UploadGifPackModal } from "./UploadGifPackModal";
 
 type GifPageSize = 10 | 20 | 50 | 100 | "all";
 
@@ -35,10 +36,24 @@ function GifPreviewThumb({ documentID }: { documentID: string }) {
   );
 }
 
+// PackLocked stands in for an editor on a GIF that belongs to a pack: the
+// pack sets its category and order (the server refuses edits there, the next
+// import would undo them anyway), so the value is shown read-only.
+function PackLocked({ value, pack }: { value: string; pack: string }) {
+  return (
+    <span className="gif-pack-locked" title={`Set by GIF pack ${pack}. Change it in the pack and upload a new version.`}>
+      <Lock size={12} aria-hidden="true" /> {value}
+    </span>
+  );
+}
+
 // Manage view for the admin-curated GIF catalog the built-in @gif inline bot
 // serves for the client's GIF picker trending/search panel.
+type GifPageTab = "gifs" | "packs";
+
 export function GifCatalogPage() {
   const [rows, setRows] = useState<GifCatalogRow[]>([]);
+  const [packs, setPacks] = useState<GifPackRow[]>([]);
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -47,12 +62,16 @@ export function GifCatalogPage() {
   const [orderDrafts, setOrderDrafts] = useState<Record<string, string>>({});
   const [categoryDrafts, setCategoryDrafts] = useState<Record<string, string>>({});
   const [createOpen, setCreateOpen] = useState(false);
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [tab, setTab] = useState<GifPageTab>("gifs");
 
   async function load() {
     setBusy(true);
     setError("");
     try {
-      setRows((await api.gifCatalog()).rows ?? []);
+      const [catalog, packList] = await Promise.all([api.gifCatalog(), api.gifPacks()]);
+      setRows(catalog.rows ?? []);
+      setPacks(packList.packs ?? []);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -66,7 +85,8 @@ export function GifCatalogPage() {
     const normalized = query.trim().toLowerCase();
     if (!normalized) return rows;
     return rows.filter((row) =>
-      row.ID.includes(normalized) || row.Title.toLowerCase().includes(normalized)
+      row.ID.includes(normalized) || row.Title.toLowerCase().includes(normalized) ||
+      row.Category.toLowerCase().includes(normalized) || row.PackID.toLowerCase().includes(normalized)
     );
   }, [rows, query]);
 
@@ -91,29 +111,30 @@ export function GifCatalogPage() {
   return (
     <PageFrame
       title={"GIFs"}
-      eyebrow={"Curated GIFs served by @gif in the client's GIF picker (trending + search)"}
+      eyebrow={"GIFs served by @gif in the client's GIF picker: GIF packs plus single uploads"}
       actions={
         <>
           <button className="btn" type="button" onClick={() => load()} disabled={busy}>
             <RefreshCw size={15} /> {"Refresh"}
           </button>
-          <ActionButton
-            tone="neutral"
-            label={"Auto-categorize"}
-            path="/api/actions/auto-categorize-gif-catalog"
-            payload={() => ({})}
-            onDone={() => void load()}
-          />
-          <ActionButton
-            tone="danger"
-            label={"Delete uncategorized"}
-            path="/api/actions/delete-uncategorized-gifs"
-            payload={() => ({})}
-            onDone={() => void load()}
-          />
-          <button className="btn primary" type="button" onClick={() => setCreateOpen(true)}>
-            <Plus size={15} /> {"Add GIF"}
-          </button>
+          {tab === "packs" ? (
+            <>
+              <ActionButton
+                tone="neutral"
+                label={"Rescan folder"}
+                path="/api/actions/import-gif-packs"
+                payload={() => ({})}
+                onDone={() => void load()}
+              />
+              <button className="btn primary" type="button" onClick={() => setUploadOpen(true)}>
+                <Upload size={15} /> {"Upload pack"}
+              </button>
+            </>
+          ) : (
+            <button className="btn" type="button" onClick={() => setCreateOpen(true)}>
+              <Plus size={15} /> {"Add GIF"}
+            </button>
+          )}
         </>
       }
     >
@@ -123,133 +144,198 @@ export function GifCatalogPage() {
         <Metric label={"Enabled"} value={String(counts.enabled)} tone="good" />
         <Metric label={"Uncategorized"} value={String(counts.uncategorized)} tone={counts.uncategorized > 0 ? "warn" : undefined} />
       </div>
-      <QueryPanel>
-        <div className="toolbar">
-          <label className="searchbox">
-            <Search size={15} />
-            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={"Search ID or title"} />
-          </label>
-          <label className="gift-page-size">
-            <span>{"Per page"}</span>
-            <select
-              value={String(pageSize)}
-              onChange={(event) => setPageSize(event.target.value === "all" ? "all" : (Number(event.target.value) as GifPageSize))}
-            >
-              <option value="10">10</option>
-              <option value="20">20</option>
-              <option value="50">50</option>
-              <option value="100">100</option>
-              <option value="all">{"All"}</option>
-            </select>
-          </label>
-          <span className="gift-list-summary">{`Showing ${visible.length} of ${rows.length}`}</span>
-        </div>
-      </QueryPanel>
-      <div className="table-wrap gift-table-wrap">
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>{"Preview"}</th>
-              <th>{"ID"}</th>
-              <th>{"Title"}</th>
-              <th>{"Document ID"}</th>
-              <th>{"Added by"}</th>
-              <th>{"Status"}</th>
-              <th>{"Category"}</th>
-              <th>{"Sort order"}</th>
-              <th>{"Actions"}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {paged.map((row) => (
-              <tr className={row.Enabled ? "" : "gift-row-disabled"} key={row.ID}>
-                <td><GifPreviewThumb documentID={row.DocumentID} /></td>
-                <td className="mono">{row.ID}</td>
-                <td>{row.Title || <span className="muted-cell">{"Untitled"}</span>}</td>
-                <td className="mono">{row.DocumentID}</td>
-                <td>{row.CreatedBy || <span className="muted-cell">{"—"}</span>}</td>
-                <td>{!row.Enabled && <Badge tone="danger">{"Disabled"}</Badge>}</td>
-                <td>
-                  <div className="sort-order-editor">
-                    <select
-                      className="small-input"
-                      value={categoryDrafts[row.ID] ?? row.Category}
-                      onChange={(event) => setCategoryDrafts((prev) => ({ ...prev, [row.ID]: event.target.value }))}
-                    >
-                      <option value="">{"Uncategorized"}</option>
-                      {GIF_CATALOG_CATEGORIES.map((category) => (
-                        <option key={category} value={category}>{category}</option>
-                      ))}
-                    </select>
-                    <ActionButton
-                      compact
-                      tone="neutral"
-                      label={"Save"}
-                      path="/api/actions/set-gif-catalog-category"
-                      payload={() => ({ id: row.ID, category: categoryDrafts[row.ID] ?? row.Category })}
-                      onDone={() => void load()}
-                    />
-                  </div>
-                </td>
-                <td>
-                  <div className="sort-order-editor">
-                    <input
-                      type="number"
-                      className="small-input"
-                      value={orderDrafts[row.ID] ?? String(row.SortOrder)}
-                      onChange={(event) => setOrderDrafts((prev) => ({ ...prev, [row.ID]: event.target.value }))}
-                    />
-                    <ActionButton
-                      compact
-                      tone="neutral"
-                      label={"Save"}
-                      path="/api/actions/set-gif-catalog-sort-order"
-                      payload={() => ({ id: row.ID, sort_order: Number(orderDrafts[row.ID] ?? row.SortOrder) })}
-                      onDone={() => void load()}
-                    />
-                  </div>
-                </td>
-                <td>
-                  <div className="gift-table-actions">
-                    <ActionButton
-                      compact
-                      tone="neutral"
-                      label={row.Enabled ? "Disable" : "Enable"}
-                      path="/api/actions/set-gif-catalog-enabled"
-                      payload={() => ({ id: row.ID, enabled: !row.Enabled })}
-                      onDone={() => void load()}
-                    />
+      <div className="tab-bar" role="tablist" aria-label="GIF sections">
+        {([["gifs", "GIFs"], ["packs", "Packs"]] as const).map(([key, label]) => (
+          <button key={key} className={`tab-btn ${tab === key ? "active" : ""}`} type="button" role="tab" aria-selected={tab === key} onClick={() => setTab(key)}>
+            {`${label} (${key === "gifs" ? rows.length : packs.length})`}
+          </button>
+        ))}
+      </div>
+      {tab === "packs" && <>
+        <SectionHead
+          title={"GIF packs"}
+          text={"Upload pack previews a pack .zip and imports it into the catalog. The archive is kept in the server's packs folder (TELESRV_GIF_PACKS_DIR), which is also imported at every start and by Rescan folder. A pack sets its GIFs' title, category and order; on the GIFs tab you can only enable or disable them."}
+        />
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>{"Pack"}</th>
+                <th>{"Version"}</th>
+                <th>{"GIFs"}</th>
+                <th>{"In catalog"}</th>
+                <th>{"Imported"}</th>
+                <th>{"Actions"}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {packs.map((pack) => (
+                <tr key={pack.PackID}>
+                  <td>
+                    <div>{pack.Name}{pack.Author && <span className="muted-cell">{` by ${pack.Author}`}</span>}</div>
+                    <div className="muted-cell mono">{pack.PackID}</div>
+                  </td>
+                  <td>{pack.Version}</td>
+                  <td>{pack.GifCount}</td>
+                  <td>{pack.InCatalog < pack.GifCount ? <Badge tone="warn">{String(pack.InCatalog)}</Badge> : pack.InCatalog}</td>
+                  <td>
+                    <div>{new Date(pack.ImportedAt).toLocaleString()}</div>
+                    <div className="muted-cell mono">{pack.Source}</div>
+                  </td>
+                  <td>
                     <ActionButton
                       compact
                       tone="danger"
-                      label={"Delete"}
-                      path="/api/actions/delete-gif-catalog-entry"
-                      payload={() => ({ id: row.ID })}
+                      label={"Remove"}
+                      icon={<Trash2 size={14} />}
+                      path="/api/actions/remove-gif-pack"
+                      payload={() => ({ pack_id: pack.PackID })}
                       onDone={() => void load()}
                     />
-                  </div>
-                </td>
-              </tr>
-            ))}
-            {paged.length === 0 && <EmptyRow colSpan={9} />}
-          </tbody>
-        </table>
-      </div>
-      {pageSize !== "all" && visible.length > 0 && (
-        <div className="gift-pager">
-          <span className="gift-pager-range">{`Showing ${rangeStart}-${rangeEnd} of ${visible.length}`}</span>
-          <div className="gift-pager-controls">
-            <button className="btn compact-btn" type="button" onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={currentPage <= 1}>
-              <ChevronLeft size={14} /> {"Previous"}
-            </button>
-            <span className="gift-pager-page">{`Page ${currentPage} of ${totalPages}`}</span>
-            <button className="btn compact-btn" type="button" onClick={() => setPage((p) => Math.min(totalPages, p + 1))} disabled={currentPage >= totalPages}>
-              {"Next"} <ChevronRight size={14} />
-            </button>
-          </div>
+                  </td>
+                </tr>
+              ))}
+              {packs.length === 0 && <EmptyRow colSpan={6} />}
+            </tbody>
+          </table>
         </div>
-      )}
+      </>}
+      {tab === "gifs" && <>
+        <QueryPanel>
+          <div className="toolbar">
+            <label className="searchbox">
+              <Search size={15} />
+              <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={"Search ID, title, category or pack"} />
+            </label>
+            <label className="gift-page-size">
+              <span>{"Per page"}</span>
+              <select
+                value={String(pageSize)}
+                onChange={(event) => setPageSize(event.target.value === "all" ? "all" : (Number(event.target.value) as GifPageSize))}
+              >
+                <option value="10">10</option>
+                <option value="20">20</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+                <option value="all">{"All"}</option>
+              </select>
+            </label>
+            <span className="gift-list-summary">{`Showing ${visible.length} of ${rows.length}`}</span>
+          </div>
+        </QueryPanel>
+        <div className="table-wrap gift-table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>{"Preview"}</th>
+                <th>{"ID"}</th>
+                <th>{"Title"}</th>
+                <th>{"Document ID"}</th>
+                <th>{"Pack"}</th>
+                <th>{"Status"}</th>
+                <th>{"Category"}</th>
+                <th>{"Sort order"}</th>
+                <th>{"Actions"}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {paged.map((row) => (
+                <tr className={row.Enabled ? "" : "gift-row-disabled"} key={row.ID}>
+                  <td><GifPreviewThumb documentID={row.DocumentID} /></td>
+                  <td className="mono">{row.ID}</td>
+                  <td>{row.Title || <span className="muted-cell">{"Untitled"}</span>}</td>
+                  <td className="mono">{row.DocumentID}</td>
+                  <td className="mono">{row.PackID || <span className="muted-cell">{row.CreatedBy || "upload"}</span>}</td>
+                  <td>{!row.Enabled && <Badge tone="danger">{"Disabled"}</Badge>}</td>
+                  <td>
+                    {row.PackID ? <PackLocked value={row.Category || "Uncategorized"} pack={row.PackID} /> : (
+                      <div className="sort-order-editor">
+                        <select
+                          className="small-input"
+                          value={categoryDrafts[row.ID] ?? row.Category}
+                          onChange={(event) => setCategoryDrafts((prev) => ({ ...prev, [row.ID]: event.target.value }))}
+                        >
+                          <option value="">{"Uncategorized"}</option>
+                          {GIF_CATALOG_CATEGORIES.map((category) => (
+                            <option key={category} value={category}>{category}</option>
+                          ))}
+                        </select>
+                        <ActionButton
+                          compact
+                          tone="neutral"
+                          label={"Save"}
+                          path="/api/actions/set-gif-catalog-category"
+                          payload={() => ({ id: row.ID, category: categoryDrafts[row.ID] ?? row.Category })}
+                          onDone={() => void load()}
+                        />
+                      </div>
+                    )}
+                  </td>
+                  <td>
+                    {row.PackID ? <PackLocked value={String(row.SortOrder)} pack={row.PackID} /> : (
+                      <div className="sort-order-editor">
+                        <input
+                          type="number"
+                          className="small-input"
+                          value={orderDrafts[row.ID] ?? String(row.SortOrder)}
+                          onChange={(event) => setOrderDrafts((prev) => ({ ...prev, [row.ID]: event.target.value }))}
+                        />
+                        <ActionButton
+                          compact
+                          tone="neutral"
+                          label={"Save"}
+                          path="/api/actions/set-gif-catalog-sort-order"
+                          payload={() => ({ id: row.ID, sort_order: Number(orderDrafts[row.ID] ?? row.SortOrder) })}
+                          onDone={() => void load()}
+                        />
+                      </div>
+                    )}
+                  </td>
+                  <td>
+                    <div className="gift-table-actions">
+                      <ActionButton
+                        compact
+                        tone="neutral"
+                        label={row.Enabled ? "Disable" : "Enable"}
+                        path="/api/actions/set-gif-catalog-enabled"
+                        payload={() => ({ id: row.ID, enabled: !row.Enabled })}
+                        onDone={() => void load()}
+                      />
+                      {!row.PackID && (
+                        <ActionButton
+                          compact
+                          tone="danger"
+                          label={"Delete"}
+                          path="/api/actions/delete-gif-catalog-entry"
+                          payload={() => ({ id: row.ID })}
+                          onDone={() => void load()}
+                        />
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {paged.length === 0 && <EmptyRow colSpan={9} />}
+            </tbody>
+          </table>
+        </div>
+        {pageSize !== "all" && visible.length > 0 && (
+          <div className="gift-pager">
+            <span className="gift-pager-range">{`Showing ${rangeStart}-${rangeEnd} of ${visible.length}`}</span>
+            <div className="gift-pager-controls">
+              <button className="btn compact-btn" type="button" onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={currentPage <= 1}>
+                <ChevronLeft size={14} /> {"Previous"}
+              </button>
+              <span className="gift-pager-page">{`Page ${currentPage} of ${totalPages}`}</span>
+              <button className="btn compact-btn" type="button" onClick={() => setPage((p) => Math.min(totalPages, p + 1))} disabled={currentPage >= totalPages}>
+                {"Next"} <ChevronRight size={14} />
+              </button>
+            </div>
+          </div>
+        )}
+      </>}
       {createOpen && <AddGifModal onClose={() => setCreateOpen(false)} onCreated={() => void load()} />}
+      {uploadOpen && <UploadGifPackModal onClose={() => setUploadOpen(false)} onImported={() => void load()} />}
     </PageFrame>
   );
 }

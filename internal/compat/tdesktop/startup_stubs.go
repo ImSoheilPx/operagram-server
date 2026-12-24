@@ -1,8 +1,11 @@
 package tdesktop
 
 import (
+	"hash/fnv"
+	"sync"
 	"time"
 
+	"github.com/owpengram/owpengram-td/bin"
 	"github.com/owpengram/owpengram-td/tg"
 
 	"telesrv/internal/branding"
@@ -58,9 +61,7 @@ func GlobalPrivacySettings() *tg.GlobalPrivacySettings {
 	return &tg.GlobalPrivacySettings{}
 }
 
-const chatThemesHash int64 = 2026080101
 const uniqueGiftChatThemesHash int64 = 2026061201
-const wallPapersHash int64 = 2026062502
 const peerColorsHash = 2026061202
 const peerProfileColorsHash = 2026062801
 
@@ -74,31 +75,75 @@ func IsChatThemeEmoticon(token string) bool {
 	return false
 }
 
+// ChatThemes serves account.getChatThemes: the emoji chat themes in the
+// per-chat settings order (chatThemePerChatBases). The hash is derived from
+// the list itself, so a changed seed (colours, wallpapers, a theme added)
+// makes every client that cached the old list refetch it.
 func ChatThemes(hash int64) tg.AccountThemesClass {
-	if hash == chatThemesHash {
+	listHash := chatThemesHash()
+	if hash == listHash {
 		return &tg.AccountThemesNotModified{}
 	}
 	return &tg.AccountThemes{
-		Hash:   chatThemesHash,
+		Hash:   listHash,
 		Themes: chatThemeList(),
 	}
 }
 
-// chatThemeList 用官方外观 catalog(appearancefetch 导出)的聊天主题。
-func chatThemeList() []tg.Theme {
-	return catalogChatThemes(appearance.Default().ChatThemes)
+// ChatThemesHash is the account.getChatThemes hash of the embedded catalog.
+func ChatThemesHash() int64 { return chatThemesHash() }
+
+var chatThemesHash = sync.OnceValue(func() int64 {
+	return themeListHash("owpg-chat-themes/1", chatThemeList())
+})
+
+var defaultThemesHash = sync.OnceValue(func() int64 {
+	return themeListHash("owpg-default-themes/1", DefaultThemeList())
+})
+
+// themeListHash hashes the TL encoding of themes, in order (the order is part
+// of what clients cache). Positive and non-zero: 0 is what a client without a
+// cache sends.
+func themeListHash(prefix string, themes []tg.Theme) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(prefix))
+	var b bin.Buffer
+	for i := range themes {
+		b.Reset()
+		if err := themes[i].Encode(&b); err != nil {
+			panic("tdesktop: encode chat theme: " + err.Error())
+		}
+		_, _ = h.Write(b.Buf)
+	}
+	sum := int64(h.Sum64() & 0x7fffffffffffffff)
+	if sum == 0 {
+		sum = 1
+	}
+	return sum
 }
 
-// catalogChatThemes 把官方聊天主题转成 tg.Theme。官方每个主题只带 classic+tinted 两组
-// settings,而 DrKLO 选择器丢弃 base-theme 设置 <4 的主题
-// (MediaDataController.generateEmojiPreviewThemes),故扩展到 telesrv 宣告的 5 个 base:
-// 浅色 base(classic/day/arctic)复用官方浅色设置,深色 base(tinted/night)复用官方深色设置。
-func catalogChatThemes(cts []appearance.ChatTheme) []tg.Theme {
+// chatThemeList is the account.getChatThemes list: the seed's chat themes,
+// settings in the per-chat order.
+func chatThemeList() []tg.Theme {
+	return catalogChatThemes(appearance.Default().ChatThemes, chatThemePerChatBases)
+}
+
+// catalogChatThemes turns the seed's chat themes into tg.Theme, one
+// ThemeSettings per entry of bases, in that order. A base the seed has
+// settings for uses them; a missing one falls back to the theme's first
+// light (classic/day/arctic) or dark (night/tinted) settings — the upstream
+// catalog shipped only classic + tinted, while DrKLO drops a theme with
+// fewer than four settings (MediaDataController.generateEmojiPreviewThemes).
+func catalogChatThemes(cts []appearance.ChatTheme, bases []chatThemeBase) []tg.Theme {
 	out := make([]tg.Theme, 0, len(cts))
 	for i, ct := range cts {
 		var light, dark *appearance.ThemeSettings
+		byBase := make(map[string]*appearance.ThemeSettings, len(ct.Settings))
 		for j := range ct.Settings {
 			s := &ct.Settings[j]
+			if _, seen := byBase[s.BaseTheme]; !seen {
+				byBase[s.BaseTheme] = s
+			}
 			if s.BaseTheme == "tinted" || s.BaseTheme == "night" {
 				if dark == nil {
 					dark = s
@@ -122,11 +167,14 @@ func catalogChatThemes(cts []appearance.ChatTheme) []tg.Theme {
 			theme.SetEmoticon(ct.Emoticon)
 		}
 		theme.SetInstallsCount(1)
-		settings := make([]tg.ThemeSettings, 0, len(chatThemeBaseThemes))
-		for _, b := range chatThemeBaseThemes {
-			src := light
-			if b.dark {
-				src = dark
+		settings := make([]tg.ThemeSettings, 0, len(bases))
+		for _, b := range bases {
+			src := byBase[b.name]
+			if src == nil {
+				src = light
+				if b.dark {
+					src = dark
+				}
 			}
 			settings = append(settings, catalogThemeSettings(*src, b.make()))
 		}
@@ -161,22 +209,25 @@ func catalogThemeSettings(s appearance.ThemeSettings, base tg.BaseThemeClass) tg
 // A fresh client has no cached emoji themes and therefore sends getThemes with
 // hash 0; returning themesNotModified to that request leaves defaultEmojiThemes
 // empty, so the strip stays stuck on its FlickerLoadingView shimmer forever.
-// We return the same catalog as ChatThemes with every entry marked default so
-// the strip resolves into real preview cards.
+// We return the same themes as ChatThemes with every entry marked default so
+// the strip resolves into real preview cards; their settings follow the
+// picker's base order (chatThemeBaseThemes), not the per-chat one.
 func DefaultThemes(hash int64) tg.AccountThemesClass {
-	if hash == chatThemesHash {
+	listHash := defaultThemesHash()
+	if hash == listHash {
 		return &tg.AccountThemesNotModified{}
 	}
 	return &tg.AccountThemes{
-		Hash:   chatThemesHash,
+		Hash:   listHash,
 		Themes: DefaultThemeList(),
 	}
 }
 
 // DefaultThemeList 返回内置默认主题切片(全标 is_default=true)。account.getThemes
-// 把它与用户自定义主题合并(rpc 层),故单独暴露列表。
+// 把它与用户自定义主题合并(rpc 层),故单独暴露列表。Settings 按 DrKLO 选择器的
+// base 顺序(chatThemeBaseThemes)。
 func DefaultThemeList() []tg.Theme {
-	themes := chatThemeList()
+	themes := catalogChatThemes(appearance.Default().ChatThemes, chatThemeBaseThemes)
 	for i := range themes {
 		themes[i].SetDefault(true)
 	}
@@ -187,22 +238,44 @@ func DefaultThemeList() []tg.Theme {
 // by DefaultThemeList. ID references must carry the matching access hash; slug
 // references are public and match by their exact non-empty slug.
 //
+// The id and access hash of a theme of an earlier catalog (appearance.Legacy:
+// the emoji themes used to carry Telegram's own ids) resolve to the current
+// theme with the same emoticon, so clients that stored the old identity
+// (iOS polls account.getTheme for the app theme it keeps by id) get the
+// current theme, under its current id.
+//
 // These themes are an immutable server catalog rather than rows in the custom
 // cloud-theme store. RPCs which accept a Theme returned by account.getThemes
 // use this lookup before consulting that store.
 func LookupDefaultTheme(input tg.InputThemeClass) (tg.Theme, bool) {
-	for _, theme := range DefaultThemeList() {
-		switch in := input.(type) {
-		case *tg.InputTheme:
+	themes := DefaultThemeList()
+	switch in := input.(type) {
+	case *tg.InputTheme:
+		for _, theme := range themes {
 			if in.ID == theme.ID && in.AccessHash == theme.AccessHash {
 				return theme, true
 			}
-		case *tg.InputThemeSlug:
-			if in.Slug != "" && in.Slug == theme.Slug {
+		}
+		for _, catalog := range appearance.Legacy() {
+			for _, old := range catalog.ChatThemes {
+				if old.ID == 0 || in.ID != old.ID || in.AccessHash != old.AccessHash || old.Emoticon == "" {
+					continue
+				}
+				for _, theme := range themes {
+					if emoticon, ok := theme.GetEmoticon(); ok && emoticon == old.Emoticon {
+						return theme, true
+					}
+				}
+			}
+		}
+	case *tg.InputThemeSlug:
+		if in.Slug == "" {
+			return tg.Theme{}, false
+		}
+		for _, theme := range themes {
+			if in.Slug == theme.Slug {
 				return theme, true
 			}
-		default:
-			return tg.Theme{}, false
 		}
 	}
 	return tg.Theme{}, false
@@ -223,38 +296,59 @@ func UniqueGiftChatThemes(hash int64) tg.AccountChatThemesClass {
 // WallPapers returns the read-only default wallpaper catalog. User wallpaper
 // upload/save/install remains outside the current TDesktop compatibility scope.
 func WallPapers(hash int64) tg.AccountWallPapersClass {
-	if hash == wallPapersHash {
+	listHash := DefaultWallPapersHash()
+	if hash == listHash {
 		return &tg.AccountWallPapersNotModified{}
 	}
 	wallpapers := DefaultWallPapers()
 	return &tg.AccountWallPapers{
-		Hash:       wallPapersHash,
+		Hash:       listHash,
 		Wallpapers: wallpapers,
 	}
 }
 
-// chatThemeBaseThemes enumerates the base themes every emoji chat theme ships
-// settings for. The order is part of the DrKLO client contract: the basic Chat
-// Settings picker selects index 0 for day and index 2 for night, matching its
-// built-in Blue, Day, Night, Dark Blue ordering. Arctic is an additional base
-// and therefore follows those four stable slots.
-//
-// The client matches a chat theme's settings to whichever base theme the user
-// currently runs, and DrKLO's theme picker only surfaces a chat theme whose
-// settings cover at least four base themes
-// (MediaDataController.generateEmojiPreviewThemes drops anything whose
-// items.size() < 4, one item per ThemeSettings). dark selects the bubble/accent
-// palette used for that base theme.
-var chatThemeBaseThemes = []struct {
+// chatThemeBase is one ThemeSettings slot of an emitted chat theme: the seed
+// base_theme name it is taken from, the TL base theme, and whether it falls
+// back to the theme's dark settings when the seed has none for it.
+type chatThemeBase struct {
+	name string
 	make func() tg.BaseThemeClass
 	dark bool
-}{
-	{func() tg.BaseThemeClass { return &tg.BaseThemeClassic{} }, false},
-	{func() tg.BaseThemeClass { return &tg.BaseThemeDay{} }, false},
-	{func() tg.BaseThemeClass { return &tg.BaseThemeNight{} }, true},
-	{func() tg.BaseThemeClass { return &tg.BaseThemeTinted{} }, true},
-	{func() tg.BaseThemeClass { return &tg.BaseThemeArctic{} }, false},
 }
+
+var (
+	baseClassic = chatThemeBase{"classic", func() tg.BaseThemeClass { return &tg.BaseThemeClassic{} }, false}
+	baseDay     = chatThemeBase{"day", func() tg.BaseThemeClass { return &tg.BaseThemeDay{} }, false}
+	baseNight   = chatThemeBase{"night", func() tg.BaseThemeClass { return &tg.BaseThemeNight{} }, true}
+	baseTinted  = chatThemeBase{"tinted", func() tg.BaseThemeClass { return &tg.BaseThemeTinted{} }, true}
+	baseArctic  = chatThemeBase{"arctic", func() tg.BaseThemeClass { return &tg.BaseThemeArctic{} }, false}
+)
+
+// chatThemeBaseThemes is the settings order of account.getThemes'
+// is_default themes (DefaultThemeList). The order is part of the DrKLO client
+// contract: the Chat Settings "Color theme" strip (DefaultThemesPreviewCell)
+// builds one preview item per ThemeSettings
+// (EmojiThemes.createPreviewFullTheme) and selects index 0 for day and index
+// 2 for night in the basic picker, 0/1/2/3 for its built-in Blue, Day, Night,
+// Dark Blue themes otherwise. Arctic is an additional base and therefore
+// follows those four stable slots.
+//
+// MediaDataController.generateEmojiPreviewThemes drops a theme whose settings
+// cover fewer than four base themes (items.size() < 4), so every theme ships
+// all five.
+var chatThemeBaseThemes = []chatThemeBase{baseClassic, baseDay, baseNight, baseTinted, baseArctic}
+
+// chatThemePerChatBases is the settings order of account.getChatThemes
+// (ChatThemes). DrKLO turns each of those themes into exactly two items,
+// settings[0] for light and settings[1] for dark
+// (new EmojiThemes(account, theme, false); ChatActivity, ChatThemeBottomSheet
+// and ChannelColorActivity pick index isDark ? 1 : 0), so a dark setting
+// must come second or a chat's theme shows its light look in dark mode.
+// Telegram's own catalog ships [classic, tinted]. tdesktop
+// (CloudThemes::parseChatThemes), iOS and the web client choose settings by
+// base theme, so the remaining bases can follow in any order; they keep the
+// list at five for clients that count settings.
+var chatThemePerChatBases = []chatThemeBase{baseClassic, baseTinted, baseDay, baseNight, baseArctic}
 
 func AutoDownloadSettings() *tg.AccountAutoDownloadSettings {
 	settings := tg.AutoDownloadSettings{
@@ -389,24 +483,60 @@ func StickerSet(req *tg.MessagesGetStickerSetRequest) tg.MessagesStickerSetClass
 // EmojiGroups 返回 emoji 分类目录(客户端 emoji 面板顶部的主题快捷标签)。优先用 catalog
 // 固化的官方分组,未 seed 时回 NotModified(客户端保留本地/无分组)。icon_emoji_id 指向
 // custom-emoji 文档,本地缺该文档时分类图标回退占位,不影响分组与按词搜索。
+// The GIF panel shows the same strip.
 func EmojiGroups(hash int) tg.MessagesEmojiGroupsClass {
 	groups, h := catalog.EmojiGroups()
-	if len(groups) == 0 || hash == h {
+	return emojiGroupsResult(groups, h, hash)
+}
+
+// EmojiStickerGroups is messages.getEmojiStickerGroups: the sticker panel's
+// strip, the emoji groups plus the greeting and premium groups.
+func EmojiStickerGroups(hash int) tg.MessagesEmojiGroupsClass {
+	groups, h := catalog.EmojiStickerGroups()
+	return emojiGroupsResult(groups, h, hash)
+}
+
+// EmojiStatusGroups is messages.getEmojiStatusGroups: the emoji-status
+// picker's strip.
+func EmojiStatusGroups(hash int) tg.MessagesEmojiGroupsClass {
+	groups, h := catalog.EmojiStatusGroups()
+	return emojiGroupsResult(groups, h, hash)
+}
+
+// EmojiProfilePhotoGroups is messages.getEmojiProfilePhotoGroups: the strip
+// of the profile-photo-from-emoji builder.
+func EmojiProfilePhotoGroups(hash int) tg.MessagesEmojiGroupsClass {
+	groups, h := catalog.EmojiProfilePhotoGroups()
+	return emojiGroupsResult(groups, h, hash)
+}
+
+// emojiGroupsResult answers a client that holds hash: notModified when it
+// is current, else the whole strip. An unseeded strip is an empty list with
+// hash 0 (never notModified: a client holding nothing must not keep a stale
+// strip from before).
+func emojiGroupsResult(groups []catalog.EmojiGroup, h, hash int) tg.MessagesEmojiGroupsClass {
+	if len(groups) == 0 {
+		return &tg.MessagesEmojiGroups{Hash: 0, Groups: []tg.EmojiGroupClass{}}
+	}
+	if hash == h {
 		return &tg.MessagesEmojiGroupsNotModified{}
 	}
 	out := make([]tg.EmojiGroupClass, 0, len(groups))
 	for _, g := range groups {
-		out = append(out, &tg.EmojiGroup{Title: g.Title, IconEmojiID: g.IconEmojiID, Emoticons: g.Emoticons})
+		emoticons := g.Emoticons
+		if emoticons == nil {
+			emoticons = []string{}
+		}
+		switch g.Kind {
+		case catalog.EmojiGroupKindGreeting:
+			out = append(out, &tg.EmojiGroupGreeting{Title: g.Title, IconEmojiID: g.IconEmojiID, Emoticons: emoticons})
+		case catalog.EmojiGroupKindPremium:
+			out = append(out, &tg.EmojiGroupPremium{Title: g.Title, IconEmojiID: g.IconEmojiID})
+		default:
+			out = append(out, &tg.EmojiGroup{Title: g.Title, IconEmojiID: g.IconEmojiID, Emoticons: emoticons})
+		}
 	}
 	return &tg.MessagesEmojiGroups{Hash: h, Groups: out}
-}
-
-func EmojiStatusGroups() tg.MessagesEmojiGroupsClass {
-	return &tg.MessagesEmojiGroups{Hash: 0, Groups: []tg.EmojiGroupClass{}}
-}
-
-func EmojiProfilePhotoGroups() tg.MessagesEmojiGroupsClass {
-	return &tg.MessagesEmojiGroups{Hash: 0, Groups: []tg.EmojiGroupClass{}}
 }
 
 func AttachMenuBots() tg.AttachMenuBotsClass {

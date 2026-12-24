@@ -5,10 +5,19 @@ import type {
   AccountListResponse,
   AccountStatsResponse,
   AccountStorageListResponse,
+  StorageObjectListResponse,
+  StorageOrphanReport,
   AuditLogListResponse,
   PremiumPlanListResponse,
   PremiumPaymentIntent,
   AccountRatingListResponse,
+  StarsTopResponse,
+  StarsLedgerResponse,
+  StarsWalletResponse,
+  CryptoInvoiceListResponse,
+  CryptoProviderTestResult,
+  CryptoProviderView,
+  PaymentsOverview,
   AccountRatingDetail,
   StarGiftCatalogListResponse,
   StarGiftCollectiblePreview,
@@ -18,9 +27,11 @@ import type {
   ActivityRange,
   DashboardActivity,
   OnlineCurve,
+  StatsNote,
   DashboardResponse,
   AdminLoginResult,
   AdminSession,
+  BotAPIRequestStatsResponse,
   BotDetail,
   BotListResponse,
   BotVerificationCountsResponse,
@@ -36,7 +47,9 @@ import type {
   CollectibleUsernameDetail,
   CollectibleUsernameListResponse,
   CommandResult,
+  ConfigIssue,
   EnvGroup,
+  SignInOverview,
   ServerIdentity,
   ServerStartupLog,
   ServerStatus,
@@ -50,10 +63,17 @@ import type {
   ModerationReport,
   StickerSetListResponse,
   GifCatalogListResponse,
+  GifPackRow,
+  GifPackUpload,
+  StickerPackRow,
+  StickerPackUpload,
+  WallpaperGalleryResponse,
+  AttachMenuBotsResponse,
   VerificationApplicationDetail,
   VerificationApplicationListResponse,
   VerificationCountsResponse
 } from "./types";
+import { withBase } from "./lib/base";
 
 export class APIError extends Error {
   status: number;
@@ -135,7 +155,7 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
       headers[csrfHeaderName] = token;
     }
   }
-  const response = await fetch(url, {
+  const response = await fetch(withBase(url), {
     credentials: "same-origin",
     // This is an operator console showing live server state -- GET /api/session
     // in particular is polled by the Restart/Update overlay specifically to
@@ -150,12 +170,52 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
     headers
   });
   const text = await response.text();
-  const data = text ? JSON.parse(text) : null;
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    // Not the panel's own answer: a reverse proxy in front of it replied with an
+    // HTML page. Say what happened instead of surfacing a JSON syntax error.
+    throw new APIError(response.status, response.status === 413
+      ? "The file is too large for the web server in front of the panel (HTTP 413). Raise its upload limit (nginx: client_max_body_size) or choose a smaller file."
+      : `Unexpected non-JSON response from the server (HTTP ${response.status})`);
+  }
   if (!response.ok) {
     const message = data?.error || data?.Error || data?.message || response.statusText;
     throw new APIError(response.status, message);
   }
   return data as T;
+}
+
+// uploadWithProgress posts a multipart form like request<T>, but over
+// XMLHttpRequest so a big upload (a GIF pack is ~100 MB) can report progress.
+function uploadWithProgress<T>(url: string, form: FormData, onProgress?: (loaded: number, total: number) => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", withBase(url));
+    xhr.withCredentials = true;
+    const token = csrfToken();
+    if (token) xhr.setRequestHeader(csrfHeaderName, token);
+    if (onProgress) xhr.upload.onprogress = (event) => onProgress(event.loaded, event.lengthComputable ? event.total : 0);
+    xhr.onerror = () => reject(new APIError(0, "The upload failed: the connection to the panel was lost."));
+    xhr.onload = () => {
+      let data: any = null;
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        reject(new APIError(xhr.status, xhr.status === 413
+          ? "The file is too large for the web server in front of the panel (HTTP 413). Raise its upload limit (nginx: client_max_body_size) or choose a smaller file."
+          : `Unexpected non-JSON response from the server (HTTP ${xhr.status})`));
+        return;
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new APIError(xhr.status, data?.error || data?.Error || data?.message || xhr.statusText));
+        return;
+      }
+      resolve(data as T);
+    };
+    xhr.send(form);
+  });
 }
 
 export function errorMessage(error: unknown): string {
@@ -169,7 +229,7 @@ export const api = {
   session: () => request<AdminSession>("/api/session"),
   // Reachable before login: the sign-in screen says which server it belongs to.
   publicBranding: () => request<PublicBranding>("/api/public/branding"),
-  publicIconURL: () => `/api/public/icon?t=${Date.now()}`,
+  publicIconURL: () => withBase(`/api/public/icon?t=${Date.now()}`),
   // The built-in operator is named "operagram" and is checked against the
   // configured TELESRV_ADMIN_UI_PASSWORD / _TOKEN -- the break-glass login
   // that still works when the database is unreachable. A blank username is
@@ -194,6 +254,8 @@ export const api = {
   bots: (params: URLSearchParams) => request<BotListResponse>(`/api/bots?${params.toString()}`),
   broadcasts: (params: URLSearchParams) => request<BroadcastListResponse>(`/api/broadcasts?${params.toString()}`),
   bot: (id: number) => request<BotDetail>(`/api/bots/${id}`),
+  botAPIStats: (days: number, botID?: number) =>
+    request<BotAPIRequestStatsResponse>(`/api/bot-api-stats?days=${days}${botID !== undefined ? `&bot_id=${botID}` : ""}`),
   collectibleUsernames: (params: URLSearchParams) =>
     request<CollectibleUsernameListResponse>(`/api/collectible-usernames?${params.toString()}`),
   collectibleUsername: (id: string) =>
@@ -202,14 +264,41 @@ export const api = {
   dashboardActivity: (range: ActivityRange = "30") =>
     request<DashboardActivity>(`/api/dashboard/activity?range=${encodeURIComponent(range)}`),
   dashboardOnline: () => request<OnlineCurve>("/api/dashboard/online"),
+  // Day notes on the statistics. Adding/deleting is one confirmed step: the
+  // server still records each as a command in the audit log.
+  dashboardNotes: (range: ActivityRange = "30") =>
+    request<{ notes: StatsNote[] }>(`/api/dashboard/notes?range=${encodeURIComponent(range)}`),
+  addStatsNote: (day: string, text: string) =>
+    request<CommandResult>("/api/actions/add-stats-note", {
+      method: "POST",
+      body: JSON.stringify({ day, text, confirm: true })
+    }),
+  deleteStatsNote: (id: number) =>
+    request<CommandResult>("/api/actions/delete-stats-note", {
+      method: "POST",
+      body: JSON.stringify({ id, confirm: true })
+    }),
   auditLogs: (params: URLSearchParams) => request<AuditLogListResponse>(`/api/audit-logs?${params.toString()}`),
   premiumPlans: () => request<PremiumPlanListResponse>("/api/premium/plans"),
   premiumPayment: (id: string) => request<PremiumPaymentIntent>(`/api/premium/payments/${encodeURIComponent(id)}`),
+  cryptoInvoices: (params: URLSearchParams) =>
+    request<CryptoInvoiceListResponse>(`/api/cryptopay/invoices?${params.toString()}`),
+  payments: () => request<PaymentsOverview>("/api/payments"),
+  cryptoProvider: () => request<CryptoProviderView>("/api/cryptopay/provider"),
+  cryptoProviderTest: (body: { api_key?: string; sandbox?: boolean }) =>
+    request<CryptoProviderTestResult>("/api/actions/cryptopay-provider-test", { method: "POST", body: JSON.stringify(body) }),
+  starsTop: (params: URLSearchParams) => request<StarsTopResponse>(`/api/stars/top?${params.toString()}`),
+  starsLedger: (userID: string, params: URLSearchParams) =>
+    request<StarsLedgerResponse>(`/api/stars/ledger/${encodeURIComponent(userID)}?${params.toString()}`),
+  starsWallet: (kind: "bots" | "channels", id: number, params: URLSearchParams) =>
+    request<StarsWalletResponse>(`/api/stars/${kind}/${id}?${params.toString()}`),
   accountRatings: (params: URLSearchParams) => request<AccountRatingListResponse>(`/api/account-ratings?${params.toString()}`),
   accountRating: (userID: string) => request<AccountRatingDetail>(`/api/account-ratings/${encodeURIComponent(userID)}`),
   storageStats: () => request<StorageStatsResponse>("/api/storage/stats"),
   storageAccounts: (params: URLSearchParams) =>
     request<AccountStorageListResponse>(`/api/storage/accounts?${params.toString()}`),
+  storageObjects: (params: URLSearchParams) => request<StorageObjectListResponse>(`/api/storage/objects?${params.toString()}`),
+  storageOrphans: (limit = 200) => request<StorageOrphanReport>(`/api/storage/orphans?limit=${limit}`),
   verificationApplications: (params: URLSearchParams) =>
     request<VerificationApplicationListResponse>(`/api/verification/applications?${params.toString()}`),
   // The application id is an int64 decimal string end to end, so it is never
@@ -267,17 +356,33 @@ export const api = {
     }),
 	stickerSets: (kind: string) => request<StickerSetListResponse>(`/api/stickers?kind=${encodeURIComponent(kind)}`),
 	stickerSetDocuments: (setID: string) => request<{ document_ids: string[] }>(`/api/stickers/${encodeURIComponent(setID)}/documents`),
-	stickerDocumentAnimationURL: (documentID: string) => `/api/stickers/documents/${encodeURIComponent(documentID)}/animation`,
-	gifCatalogDocumentPreviewURL: (documentID: string) => `/api/gif-catalog/documents/${encodeURIComponent(documentID)}/preview`,
+	stickerDocumentAnimationURL: (documentID: string) => withBase(`/api/stickers/documents/${encodeURIComponent(documentID)}/animation`),
+	gifCatalogDocumentPreviewURL: (documentID: string) => withBase(`/api/gif-catalog/documents/${encodeURIComponent(documentID)}/preview`),
 	createStickerSet: (form: FormData) => request<CommandResult>("/api/actions/create-sticker-set", { method: "POST", body: form }),
 	setAccountAvatar: (form: FormData) => request<CommandResult>("/api/actions/set-account-avatar", { method: "POST", body: form }),
 	setAccountAvatarVideo: (form: FormData) => request<CommandResult>("/api/actions/set-account-avatar-video", { method: "POST", body: form }),
 	setChannelAvatar: (form: FormData) => request<CommandResult>("/api/actions/set-channel-avatar", { method: "POST", body: form }),
 	addStickerToSet: (form: FormData) => request<CommandResult>("/api/actions/add-sticker-to-set", { method: "POST", body: form }),
+	stickerPacks: (kind: string) => request<{ packs: StickerPackRow[] }>(`/api/sticker-packs?kind=${encodeURIComponent(kind)}`),
+	uploadStickerPack: (form: FormData, onProgress?: (loaded: number, total: number) => void) =>
+		uploadWithProgress<CommandResult>("/api/actions/upload-sticker-pack", form, onProgress),
+	stickerPackUpload: (uploadID: string) => request<StickerPackUpload>(`/api/sticker-packs/uploads/${encodeURIComponent(uploadID)}`),
+	stickerPackUploadFileURL: (uploadID: string, documentID: string, thumb = false) =>
+		withBase(`/api/sticker-packs/uploads/${encodeURIComponent(uploadID)}/files/${encodeURIComponent(documentID)}${thumb ? "?thumb=1" : ""}`),
 	gifCatalog: () => request<GifCatalogListResponse>("/api/gif-catalog"),
+	gifPacks: () => request<{ packs: GifPackRow[] }>("/api/gif-packs"),
+	uploadGifPack: (form: FormData, onProgress?: (loaded: number, total: number) => void) =>
+		uploadWithProgress<CommandResult>("/api/actions/upload-gif-pack", form, onProgress),
+	gifPackUpload: (uploadID: string) => request<GifPackUpload>(`/api/gif-packs/uploads/${encodeURIComponent(uploadID)}`),
+	gifPackUploadGifURL: (uploadID: string, gifID: string) =>
+		withBase(`/api/gif-packs/uploads/${encodeURIComponent(uploadID)}/gifs/${encodeURIComponent(gifID)}`),
 	createGifCatalogEntry: (form: FormData) => request<CommandResult>("/api/actions/create-gif-catalog-entry", { method: "POST", body: form }),
+	wallpaperGallery: () => request<WallpaperGalleryResponse>("/api/wallpapers"),
+	attachMenuBots: () => request<AttachMenuBotsResponse>("/api/attach-menu-bots"),
+	wallpaperThumbURL: (id: string) => withBase(`/api/wallpapers/${encodeURIComponent(id)}/thumb`),
+	createGalleryWallpaper: (form: FormData) => request<CommandResult>("/api/actions/create-gallery-wallpaper", { method: "POST", body: form }),
 	starGiftCatalog: () => request<StarGiftCatalogListResponse>("/api/star-gift-catalog"),
-	starGiftCatalogAnimationURL: (giftID: string) => `/api/star-gift-catalog/${encodeURIComponent(giftID)}/animation`,
+	starGiftCatalogAnimationURL: (giftID: string) => withBase(`/api/star-gift-catalog/${encodeURIComponent(giftID)}/animation`),
 	giftAnimation: (giftID: string) => request<Record<string, unknown>>(`/api/star-gift-catalog/${encodeURIComponent(giftID)}/animation`),
 	createStarGiftCatalogEntry: (form: FormData) => request<CommandResult>("/api/actions/create-star-gift-catalog-entry", { method: "POST", body: form }),
 	giftCollectibles: (giftID: string) => request<StarGiftCollectiblePreview>(`/api/star-gift-catalog/${encodeURIComponent(giftID)}/collectibles`),
@@ -292,12 +397,22 @@ export const api = {
   // share_url is the https page carrying the same link; absent when no public URL is set.
   addServerLink: () => request<{ link: string; share_url?: string }>("/api/server/add-server-link"),
   uploadServerIcon: (form: FormData) => request<CommandResult>("/api/actions/upload-server-icon", { method: "POST", body: form }),
-  serverIconURL: () => `/api/server/icon?t=${Date.now()}`,
+  serverIconURL: () => withBase(`/api/server/icon?t=${Date.now()}`),
   serverEnv: () => request<EnvGroup[]>("/api/server/env"),
+  // Invalid .env settings: blocking ones stop operagram-server, the rest it
+  // ignores in favour of the default. Re-read from .env on every call.
+  configIssues: () => request<{ issues: ConfigIssue[] }>("/api/server/config-issues"),
+  // The save-time check on values being edited, without saving anything.
+  validateServerEnv: (values: Record<string, string>) =>
+    request<{ ok: boolean; key?: string; error?: string }>("/api/server/env/validate", {
+      method: "POST",
+      body: JSON.stringify({ values })
+    }),
+  signInOverview: () => request<SignInOverview>("/api/server/sign-in"),
   serverStatus: () => request<ServerStatus>("/api/server/status"),
   serverStartupLog: () => request<ServerStartupLog>("/api/server/startup-log"),
   serverStorage: () => request<StorageSettings>("/api/server/storage"),
-  checkServerUpdates: () => request<{ commits_behind: number }>("/api/server/check-updates"),
+  checkServerUpdates: () => request<{ commits_behind: number; release_latest?: string; release_available?: boolean }>("/api/server/check-updates"),
   action: (path: string, payload: Record<string, unknown>) => request<CommandResult>(path, {
     method: "POST",
     body: JSON.stringify(payload)

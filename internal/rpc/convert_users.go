@@ -180,11 +180,15 @@ func tgUserEmojiStatusValue(value domain.UserEmojiStatus) tg.EmojiStatusClass {
 	return status
 }
 
+// applyTgUserColorFields projects the name and profile colours. Like the
+// emoji status, the colours of an account whose Premium has lapsed are shown
+// as the default (stored values are kept, so renewing brings them back).
 func applyTgUserColorFields(out *tg.User, u domain.User) {
-	if color := tgUserPeerColor(u.Color); color != nil {
+	now := time.Now().Unix()
+	if color := tgUserPeerColor(u.VisiblePeerColor(now)); color != nil {
 		out.SetColor(color)
 	}
-	if color := tgUserPeerColor(u.ProfileColor); color != nil {
+	if color := tgUserPeerColor(u.VisibleProfileColor(now)); color != nil {
 		out.SetProfileColor(color)
 	}
 }
@@ -192,6 +196,9 @@ func applyTgUserColorFields(out *tg.User, u domain.User) {
 func tgUserPeerColor(color domain.PeerColor) tg.PeerColorClass {
 	if color.Empty() {
 		return nil
+	}
+	if color.Collectible.Valid() {
+		return tgCollectiblePeerColor(color.Collectible)
 	}
 	out := &tg.PeerColor{}
 	if color.HasColor {
@@ -287,15 +294,15 @@ func tgUserStatus(status domain.UserStatus) tg.UserStatusClass {
 			return &tg.UserStatusOffline{WasOnline: status.WasOnline}
 		}
 	case domain.UserStatusLastWeek:
-		return &tg.UserStatusLastWeek{}
+		return &tg.UserStatusLastWeek{ByMe: status.ByMe}
 	case domain.UserStatusLastMonth:
-		return &tg.UserStatusLastMonth{}
+		return &tg.UserStatusLastMonth{ByMe: status.ByMe}
 	case domain.UserStatusEmpty:
 		return &tg.UserStatusEmpty{}
 	case domain.UserStatusRecently, domain.UserStatusUnknown:
-		return &tg.UserStatusRecently{}
+		return &tg.UserStatusRecently{ByMe: status.ByMe}
 	}
-	return &tg.UserStatusRecently{}
+	return &tg.UserStatusRecently{ByMe: status.ByMe}
 }
 
 // tgUsernames builds the vector carried by updateUserName. Ordinary user/channel
@@ -471,4 +478,11 @@ func tgChannelEmojiStatus(status domain.ChannelEmojiStatus) tg.EmojiStatusClass 
 		out.SetUntil(status.Until)
 	}
 	return out
+}
+
+func tgCollectiblePeerColor(color domain.CollectiblePeerColor) *tg.PeerColorCollectible {
+	return &tg.PeerColorCollectible{
+		CollectibleID: color.ID, GiftEmojiID: color.GiftEmojiID, BackgroundEmojiID: color.BackgroundEmojiID,
+		AccentColor: color.AccentColor, Colors: color.StripeColors[:],
+	}
 }

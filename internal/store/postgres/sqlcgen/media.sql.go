@@ -86,7 +86,7 @@ WHERE ($1::timestamptz IS NULL OR p.created_at < $1::timestamptz)
   AND EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'photo:' || p.id::text
-       OR fb.location_key LIKE 'photo:' || p.id::text || ':%'
+       OR (fb.location_key ~>=~ ('photo:' || p.id::text || ':') AND fb.location_key ~<~ ('photo:' || p.id::text || ';'))
   )
 `
 
@@ -105,7 +105,7 @@ WHERE ($1::timestamptz IS NULL OR d.created_at < $1::timestamptz)
   AND EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'doc:' || d.id::text
-       OR fb.location_key LIKE 'doc:' || d.id::text || ':%'
+       OR (fb.location_key ~>=~ ('doc:' || d.id::text || ':') AND fb.location_key ~<~ ('doc:' || d.id::text || ';'))
   )
 `
 
@@ -147,7 +147,7 @@ WHERE ($1::timestamptz IS NULL OR p.created_at < $1::timestamptz)
   AND EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'photo:' || p.id::text
-       OR fb.location_key LIKE 'photo:' || p.id::text || ':%'
+       OR (fb.location_key ~>=~ ('photo:' || p.id::text || ':') AND fb.location_key ~<~ ('photo:' || p.id::text || ';'))
   )
 `
 
@@ -894,6 +894,8 @@ const listAvatarOrphanedPhotoIDsOlderThan = `-- name: ListAvatarOrphanedPhotoIDs
 SELECT p.id FROM photos p
 WHERE p.orphaned_at IS NOT NULL AND p.orphaned_at < $1::timestamptz
   AND EXISTS (SELECT 1 FROM profile_photos pp WHERE pp.photo_id = p.id AND pp.active)
+  AND NOT EXISTS (SELECT 1 FROM media_references r WHERE r.media_kind = 'photo' AND r.media_id = p.id)
+  AND NOT public.media_holder_exists('photo', p.id)
 ORDER BY p.orphaned_at ASC
 LIMIT $2::int
 `
@@ -909,6 +911,8 @@ type ListAvatarOrphanedPhotoIDsOlderThanParams struct {
 // active profile_photos row is itself a media_references entry), so this
 // bucket is expected to stay empty under "orphan" mode; kept for symmetry
 // with the "hard" mode avatar split, which is the one that actually matters.
+// With media_holder_exists counting an active avatar as held, this stays
+// empty: a live avatar is never deleted by the orphan sweep.
 func (q *Queries) ListAvatarOrphanedPhotoIDsOlderThan(ctx context.Context, arg ListAvatarOrphanedPhotoIDsOlderThanParams) ([]int64, error) {
 	rows, err := q.db.Query(ctx, listAvatarOrphanedPhotoIDsOlderThan, arg.Cutoff, arg.BatchLimit)
 	if err != nil {
@@ -936,7 +940,7 @@ WHERE ($1::timestamptz IS NULL OR p.created_at < $1::timestamptz)
   AND EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'photo:' || p.id::text
-       OR fb.location_key LIKE 'photo:' || p.id::text || ':%'
+       OR (fb.location_key ~>=~ ('photo:' || p.id::text || ':') AND fb.location_key ~<~ ('photo:' || p.id::text || ';'))
   )
 ORDER BY p.created_at ASC
 LIMIT $2::int
@@ -978,7 +982,7 @@ WHERE ($1::timestamptz IS NULL OR d.created_at < $1::timestamptz)
   AND EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'doc:' || d.id::text
-       OR fb.location_key LIKE 'doc:' || d.id::text || ':%'
+       OR (fb.location_key ~>=~ ('doc:' || d.id::text || ':') AND fb.location_key ~<~ ('doc:' || d.id::text || ';'))
   )
 ORDER BY d.created_at ASC
 LIMIT $3::int
@@ -1004,6 +1008,14 @@ type ListDocumentIDsForHardRetentionOlderThanParams struct {
 // action, which unlike the automatic sweep can target "everything" with no
 // age cutoff. The automatic sweep (files.Service.DeleteBlobBytesForMediaOlderThan)
 // always passes a real, non-null cutoff.
+//
+// "Has a variant key doc:<id>:..." is written as the byte-order range
+// [doc:<id>: , doc:<id>;) with the ~>=~/~<~ operators (';' follows ':'),
+// not LIKE 'doc:' || id || ':%': a LIKE whose pattern is built per row can
+// never use an index, so every document scanned all of file_blobs (~30 s per
+// count on prod, 2026-12-20). The range is answered by
+// file_blobs_location_key_pattern_idx (text_pattern_ops), ~0.1 s. Same in
+// every query below.
 func (q *Queries) ListDocumentIDsForHardRetentionOlderThan(ctx context.Context, arg ListDocumentIDsForHardRetentionOlderThanParams) ([]int64, error) {
 	rows, err := q.db.Query(ctx, listDocumentIDsForHardRetentionOlderThan, arg.Cutoff, arg.Category, arg.BatchLimit)
 	if err != nil {
@@ -1125,7 +1137,7 @@ SELECT d.id, d.created_at FROM documents d
 WHERE EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'doc:' || d.id::text
-       OR fb.location_key LIKE 'doc:' || d.id::text || ':%'
+       OR (fb.location_key ~>=~ ('doc:' || d.id::text || ':') AND fb.location_key ~<~ ('doc:' || d.id::text || ';'))
   )
 ORDER BY d.created_at ASC
 LIMIT $1::int
@@ -1168,7 +1180,7 @@ SELECT p.id, p.created_at FROM photos p
 WHERE EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'photo:' || p.id::text
-       OR fb.location_key LIKE 'photo:' || p.id::text || ':%'
+       OR (fb.location_key ~>=~ ('photo:' || p.id::text || ':') AND fb.location_key ~<~ ('photo:' || p.id::text || ';'))
   )
 ORDER BY p.created_at ASC
 LIMIT $1::int
@@ -1203,10 +1215,12 @@ func (q *Queries) ListOldestPhotosForEviction(ctx context.Context, batchLimit in
 }
 
 const listOrphanedDocumentIDsOlderThan = `-- name: ListOrphanedDocumentIDsOlderThan :many
-SELECT id FROM documents
-WHERE orphaned_at IS NOT NULL AND orphaned_at < $1::timestamptz
-  AND category = $2::smallint
-ORDER BY orphaned_at ASC
+SELECT d.id FROM documents d
+WHERE d.orphaned_at IS NOT NULL AND d.orphaned_at < $1::timestamptz
+  AND d.category = $2::smallint
+  AND NOT EXISTS (SELECT 1 FROM media_references r WHERE r.media_kind = 'document' AND r.media_id = d.id)
+  AND NOT public.media_holder_exists('document', d.id)
+ORDER BY d.orphaned_at ASC
 LIMIT $3::int
 `
 
@@ -1220,6 +1234,9 @@ type ListOrphanedDocumentIDsOlderThanParams struct {
 // retention age, see internal/app/files/retention.go) -- 0 (MediaCategoryNone)
 // covers unclassified documents (e.g. stickers), which always use the shared
 // global age since there is no per-category override for that bucket.
+// A row that is referenced or held again is never a candidate, even if its
+// orphaned_at was not cleared (belt and braces; DeleteDocumentAndBlobs checks
+// once more under a row lock).
 func (q *Queries) ListOrphanedDocumentIDsOlderThan(ctx context.Context, arg ListOrphanedDocumentIDsOlderThanParams) ([]int64, error) {
 	rows, err := q.db.Query(ctx, listOrphanedDocumentIDsOlderThan, arg.Cutoff, arg.Category, arg.BatchLimit)
 	if err != nil {
@@ -1244,6 +1261,8 @@ const listOrphanedPhotoIDsOlderThan = `-- name: ListOrphanedPhotoIDsOlderThan :m
 SELECT p.id FROM photos p
 WHERE p.orphaned_at IS NOT NULL AND p.orphaned_at < $1::timestamptz
   AND NOT EXISTS (SELECT 1 FROM profile_photos pp WHERE pp.photo_id = p.id AND pp.active)
+  AND NOT EXISTS (SELECT 1 FROM media_references r WHERE r.media_kind = 'photo' AND r.media_id = p.id)
+  AND NOT public.media_holder_exists('photo', p.id)
 ORDER BY p.orphaned_at ASC
 LIMIT $2::int
 `
@@ -1282,7 +1301,7 @@ WHERE ($1::timestamptz IS NULL OR p.created_at < $1::timestamptz)
   AND EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'photo:' || p.id::text
-       OR fb.location_key LIKE 'photo:' || p.id::text || ':%'
+       OR (fb.location_key ~>=~ ('photo:' || p.id::text || ':') AND fb.location_key ~<~ ('photo:' || p.id::text || ';'))
   )
 ORDER BY p.created_at ASC
 LIMIT $2::int
@@ -1521,8 +1540,11 @@ WHERE id = $1::bigint
   AND NOT EXISTS (
     SELECT 1 FROM media_references WHERE media_kind = 'document' AND media_id = $1::bigint
   )
+  AND NOT public.media_holder_exists('document', $1::bigint)
 `
 
+// Not orphaned while anything holds it outside messages either (sticker sets,
+// emoji statuses, wallpapers, gifts... see media_holder_exists).
 func (q *Queries) OrphanDocumentIfUnreferenced(ctx context.Context, mediaID int64) error {
 	_, err := q.db.Exec(ctx, orphanDocumentIfUnreferenced, mediaID)
 	return err
@@ -1535,8 +1557,11 @@ WHERE id = $1::bigint
   AND NOT EXISTS (
     SELECT 1 FROM media_references WHERE media_kind = 'photo' AND media_id = $1::bigint
   )
+  AND NOT public.media_holder_exists('photo', $1::bigint)
 `
 
+// Not orphaned while anything holds it outside messages either (a channel's
+// current photo, a contact photo, an active avatar... see media_holder_exists).
 func (q *Queries) OrphanPhotoIfUnreferenced(ctx context.Context, mediaID int64) error {
 	_, err := q.db.Exec(ctx, orphanPhotoIfUnreferenced, mediaID)
 	return err

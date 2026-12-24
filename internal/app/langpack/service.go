@@ -9,29 +9,81 @@ import (
 
 	"telesrv/internal/branding"
 	"telesrv/internal/domain"
+	"telesrv/internal/premiumtext"
 	"telesrv/internal/store"
 )
 
 // Service 提供客户端语言包查询。
+//
+// Packs are served exactly as SeedDirectory stored them: every
+// server-specific value (name, links, Premium limits) was filled in once,
+// at seed time (fill.go), from the processed seed (process.go).
 type Service struct {
 	packs         store.LangPackStore
 	packCache     *langPackCache
 	languageCache *languageListCache
 	packLoads     singleflight.Group
 	languageLoads singleflight.Group
-	publicBaseURL string
+	// fill holds this server's values for the seed tokens.
+	fill FillValues
 }
 
-// Option configures user-visible language-pack projection.
+// Option configures the values filled into the seed.
 type Option func(*Service)
 
-// WithPublicBaseURL replaces official public hosts embedded in upstream
-// language-pack values with this deployment's public link root.
+// WithPublicBaseURL sets the public link root that replaces official
+// t.me / telegram.me / telegram.dog links (⟦url⟧, ⟦host⟧).
 func WithPublicBaseURL(value string) Option {
 	return func(s *Service) {
 		if strings.TrimSpace(value) != "" {
-			s.publicBaseURL = value
+			s.fill.PublicBaseURL = value
 		}
+	}
+}
+
+// WithPublicSiteURL sets the website that replaces telegram.org links
+// (⟦site⟧, ⟦sitehost⟧): terms, privacy policy, FAQ, blog. Empty keeps
+// Telegram's own site (DefaultPublicSiteURL).
+func WithPublicSiteURL(value string) Option {
+	return func(s *Service) {
+		s.fill.PublicSiteURL = strings.TrimSpace(value)
+	}
+}
+
+// WithTermsBaseURL sets the base of this server's own terms pages
+// (terms.PublicBaseURL): the telegram.org/tos, /tos/stars and /tos/premium
+// links go there, whatever the website (WithPublicSiteURL) is. Empty
+// leaves them with the other website links.
+func WithTermsBaseURL(value string) Option {
+	return func(s *Service) {
+		s.fill.TermsBaseURL = strings.TrimSpace(value)
+	}
+}
+
+// WithPublicWebClientURL sets this server's web client, which replaces
+// Telegram's (web.telegram.org: ⟦site:web⟧, ⟦sitehost:web⟧). Empty leaves
+// those links with the other website links.
+func WithPublicWebClientURL(value string) Option {
+	return func(s *Service) {
+		s.fill.WebClientURL = strings.TrimSpace(value)
+	}
+}
+
+// WithPremiumLimits sets the limits filled into the Premium limit copy.
+func WithPremiumLimits(limits premiumtext.Limits) Option {
+	return func(s *Service) {
+		s.fill.Limits = limits
+	}
+}
+
+// WithBranding sets the server name, Premium/Stars names and product
+// username filled into the seed (default: branding.Current()).
+func WithBranding(cfg branding.Config) Option {
+	return func(s *Service) {
+		s.fill.ServerName = cfg.ProductName
+		s.fill.PremiumName = cfg.PremiumName
+		s.fill.StarsName = cfg.StarsName
+		s.fill.Username = cfg.ProductUsername
 	}
 }
 
@@ -54,7 +106,7 @@ func newServiceWithCacheLimits(packs store.LangPackStore, maxBytes int64, maxEnt
 		packs:         packs,
 		packCache:     newLangPackCache(maxBytes, maxEntries),
 		languageCache: newLanguageListCache(languageEntries),
-		publicBaseURL: branding.PublicBaseURL(),
+		fill:          DefaultFillValues(),
 	}
 }
 
@@ -175,7 +227,7 @@ func (s *Service) rawPack(ctx context.Context, langPack, langCode string) (domai
 		if err != nil {
 			return domain.LangPack{}, err
 		}
-		return s.brandPack(pack), nil
+		return pack, nil
 	})
 }
 
@@ -258,7 +310,6 @@ func (s *Service) cachedLanguages(ctx context.Context, langPack string) ([]domai
 			}
 			for i := range languages {
 				languages[i] = completeLanguageMetadata(langPack, languages[i])
-				languages[i] = s.brandLanguage(languages[i])
 			}
 			return cachedLanguagesLoadResult{
 				languages: languages,
@@ -292,27 +343,6 @@ func (s *Service) validateLanguage(ctx context.Context, langPack, langCode strin
 		}
 	}
 	return domain.ErrLangCodeNotSupported
-}
-
-func (s *Service) brandPack(pack domain.LangPack) domain.LangPack {
-	for i := range pack.Strings {
-		item := &pack.Strings[i]
-		item.Value = branding.UserVisibleText(item.Value, s.publicBaseURL)
-		item.ZeroValue = branding.UserVisibleText(item.ZeroValue, s.publicBaseURL)
-		item.OneValue = branding.UserVisibleText(item.OneValue, s.publicBaseURL)
-		item.TwoValue = branding.UserVisibleText(item.TwoValue, s.publicBaseURL)
-		item.FewValue = branding.UserVisibleText(item.FewValue, s.publicBaseURL)
-		item.ManyValue = branding.UserVisibleText(item.ManyValue, s.publicBaseURL)
-		item.OtherValue = branding.UserVisibleText(item.OtherValue, s.publicBaseURL)
-	}
-	return pack
-}
-
-func (s *Service) brandLanguage(lang domain.LangPackLanguage) domain.LangPackLanguage {
-	lang.Name = branding.UserVisibleText(lang.Name, s.publicBaseURL)
-	lang.NativeName = branding.UserVisibleText(lang.NativeName, s.publicBaseURL)
-	lang.TranslationsURL = branding.UserVisibleText(lang.TranslationsURL, s.publicBaseURL)
-	return lang
 }
 
 func (s *Service) flushCaches() {

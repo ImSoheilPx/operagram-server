@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"telesrv/internal/admin"
+	"telesrv/internal/app/gifpack"
+	"telesrv/internal/app/stickerpack"
 	"telesrv/internal/app/giftpack"
 	"telesrv/internal/domain"
 )
@@ -313,6 +315,30 @@ func (fakeService) GrantStars(_ context.Context, req admin.GrantStarsRequest) (a
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
+func (fakeService) DebitStars(_ context.Context, req admin.DebitStarsRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) GrantStarsAll(_ context.Context, req admin.GrantStarsAllRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) CreditCryptoInvoice(_ context.Context, req admin.CryptoPayInvoiceRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Action: admin.ActionCryptoPayCredit, Status: "ok"}, nil
+}
+
+func (fakeService) ResolveCryptoInvoice(_ context.Context, req admin.CryptoPayInvoiceRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Action: admin.ActionCryptoPayResolve, Status: "ok"}, nil
+}
+
+func (fakeService) DeleteAccount(_ context.Context, req admin.DeleteAccountRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) AutoSubscribeBackfill(_ context.Context, req admin.AutoSubscribeBackfillRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
 func (fakeService) UpsertPremiumPlan(_ context.Context, req admin.UpsertPremiumPlanRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
@@ -337,6 +363,10 @@ func (fakeService) CreateBroadcast(_ context.Context, req admin.CreateBroadcastR
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
+func (fakeService) SetBotInfo(_ context.Context, req admin.SetBotInfoRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
 func (fakeService) DeleteBot(_ context.Context, req admin.DeleteBotRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
@@ -350,6 +380,10 @@ func (fakeService) SetUserFlags(_ context.Context, req admin.SetUserFlagsRequest
 }
 
 func (fakeService) SetChannelFlags(_ context.Context, req admin.SetChannelFlagsRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) SetChannelFeedExcluded(_ context.Context, req admin.SetChannelFeedExcludedRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
@@ -539,16 +573,104 @@ func (fakeService) GiftPackAnimation(context.Context, string, string) ([]byte, b
 	return nil, false, nil
 }
 
-func (fakeService) AutoCategorizeGifCatalog(_ context.Context, req admin.AutoCategorizeGifCatalogRequest) (admin.CommandResult, error) {
+func (fakeService) ImportGifPacks(_ context.Context, req admin.ImportGifPacksRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
-func (fakeService) DeleteUncategorizedGifs(_ context.Context, req admin.DeleteUncategorizedGifsRequest) (admin.CommandResult, error) {
+func (fakeService) UploadGifPack(_ context.Context, req admin.UploadGifPackRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: true}, nil
+}
+
+func (fakeService) GifPackUpload(context.Context, string) (gifpack.Upload, error) {
+	return gifpack.Upload{}, gifpack.ErrUploadNotFound
+}
+
+func (fakeService) GifPackUploadGif(context.Context, string, string) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+func (fakeService) InstallGifPack(_ context.Context, req admin.InstallGifPackRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) RemoveGifPack(_ context.Context, req admin.RemoveGifPackRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) ImportStickerPacks(_ context.Context, req admin.ImportStickerPacksRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) UploadStickerPack(_ context.Context, req admin.UploadStickerPackRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: true}, nil
+}
+
+func (fakeService) StickerPackUpload(context.Context, string) (stickerpack.Upload, error) {
+	return stickerpack.Upload{}, stickerpack.ErrUploadNotFound
+}
+
+func (fakeService) StickerPackUploadFile(context.Context, string, int64, bool) ([]byte, string, bool, error) {
+	return nil, "", false, nil
+}
+
+func (fakeService) InstallStickerPack(_ context.Context, req admin.InstallStickerPackRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) RemoveStickerPack(_ context.Context, req admin.RemoveStickerPackRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
 func (fakeService) DeleteGifCatalogEntry(_ context.Context, req admin.DeleteGifCatalogEntryRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) WallpaperGallery(context.Context) (admin.WallpaperGalleryView, error) {
+	return admin.WallpaperGalleryView{}, nil
+}
+
+func (fakeService) WallpaperGalleryThumb(context.Context, int64) ([]byte, string, bool, error) {
+	return nil, "", false, nil
+}
+
+func (fakeService) CreateGalleryWallpaper(_ context.Context, req admin.CreateGalleryWallpaperRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) SetGalleryWallpaperHidden(_ context.Context, req admin.SetGalleryWallpaperHiddenRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) EditGalleryWallpaper(_ context.Context, req admin.EditGalleryWallpaperRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) DeleteGalleryWallpaper(_ context.Context, req admin.DeleteGalleryWallpaperRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) ReorderGalleryWallpapers(_ context.Context, req admin.ReorderGalleryWallpapersRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) ResetWallpaperGallery(_ context.Context, req admin.ResetWallpaperGalleryRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) AttachMenuBots(context.Context) (admin.AttachMenuBotsView, error) {
+	return admin.AttachMenuBotsView{}, nil
+}
+
+func (fakeService) SetAttachMenuBotReview(_ context.Context, req admin.SetAttachMenuBotReviewRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) StorageOrphans(context.Context, int) (domain.StorageOrphanReport, error) {
+	return domain.StorageOrphanReport{Supported: true}, nil
+}
+
+func (fakeService) PurgeStorageOrphans(_ context.Context, req admin.PurgeStorageOrphansRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, DryRun: req.DryRun}, nil
 }
 
 func (fakeService) ManualPurgeStorage(_ context.Context, req admin.ManualPurgeStorageRequest) (admin.CommandResult, error) {

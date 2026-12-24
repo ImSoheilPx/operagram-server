@@ -9,6 +9,8 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/seed/catalog"
+	"telesrv/internal/seed/categoryicons"
 )
 
 func TestStickerSetsCatalogHashMatchesTDesktopFormula(t *testing.T) {
@@ -388,9 +390,14 @@ func TestMessagesGetFeaturedStickersSurfacesSeededSets(t *testing.T) {
 				{ID: 10, AccessHash: 100, ShortName: "one", Title: "One", Count: 2, Hash: 123, DocumentIDs: []int64{201, 202}},
 				{ID: 11, AccessHash: 110, ShortName: "two", Title: "Two", Count: 1, Hash: 456, DocumentIDs: []int64{301}},
 				{ID: 12, AccessHash: 120, ShortName: "arch", Title: "Arch", Hash: 789, Archived: true, DocumentIDs: []int64{301}},
+				{ID: 13, AccessHash: 130, ShortName: "mine", Title: "Mine", Count: 1, Hash: 790, CreatorUserID: 777, DocumentIDs: []int64{301}},
+				{ID: 14, AccessHash: 140, ShortName: "botset_by_x_bot", Title: "Bot set", Count: 1, Hash: 791, CreatorUserID: 778, CreatorBotID: 99, DocumentIDs: []int64{301}},
+				// A sticker pack can keep its set out of Trending (featured: false).
+				{ID: 15, AccessHash: 150, ShortName: "packhidden", Title: "Pack hidden", Count: 1, Hash: 792, PackID: "p", FeaturedHidden: true, DocumentIDs: []int64{301}},
 			},
 			domain.StickerSetKindEmoji: {
 				{ID: 20, AccessHash: 200, ShortName: "emo", Title: "Emo", Count: 1, Hash: 999, Emojis: true, DocumentIDs: []int64{201}},
+				{ID: 21, AccessHash: 210, ShortName: "myemo", Title: "My emo", Count: 1, Hash: 998, Emojis: true, CreatorUserID: 777, DocumentIDs: []int64{201}},
 			},
 		},
 	}
@@ -405,7 +412,7 @@ func TestMessagesGetFeaturedStickersSurfacesSeededSets(t *testing.T) {
 		t.Fatalf("first getFeaturedStickers = %T, want *tg.MessagesFeaturedStickers", first)
 	}
 	if full.Count != 2 || len(full.Sets) != 2 {
-		t.Fatalf("featured = count %d / %d sets, want 2/2 (archived excluded)", full.Count, len(full.Sets))
+		t.Fatalf("featured = count %d / %d sets, want 2/2 (archived, user/bot-made and pack-hidden sets excluded)", full.Count, len(full.Sets))
 	}
 	covered, ok := full.Sets[0].(*tg.StickerSetMultiCovered)
 	if !ok {
@@ -437,7 +444,7 @@ func TestMessagesGetFeaturedStickersSurfacesSeededSets(t *testing.T) {
 	}
 }
 
-func TestMessagesGetOldFeaturedStickersUsesFeaturedCatalog(t *testing.T) {
+func TestMessagesGetOldFeaturedStickersExcludesCurrentFeatured(t *testing.T) {
 	ctx := context.Background()
 	files := &fakeFiles{
 		docs: map[int64]domain.Document{
@@ -459,40 +466,34 @@ func TestMessagesGetOldFeaturedStickersUsesFeaturedCatalog(t *testing.T) {
 		},
 	}
 	r := &Router{deps: Deps{Files: files}}
-	res, err := r.onMessagesGetOldFeaturedStickers(ctx, &tg.MessagesGetOldFeaturedStickersRequest{Limit: 20})
+	featured, err := r.onMessagesGetFeaturedStickers(ctx, 0)
 	if err != nil {
-		t.Fatalf("getOldFeaturedStickers: %v", err)
+		t.Fatalf("getFeaturedStickers: %v", err)
 	}
-	full, ok := res.(*tg.MessagesFeaturedStickers)
-	if !ok {
-		t.Fatalf("getOldFeaturedStickers = %T, want *tg.MessagesFeaturedStickers", res)
+	if got := len(featured.(*tg.MessagesFeaturedStickers).Sets); got != 1 {
+		t.Fatalf("featured sets = %d, want one", got)
 	}
-	if len(full.Sets) != 1 {
-		t.Fatalf("old featured sets = %d, want one", len(full.Sets))
+
+	// Clients append old-featured pages after the current featured list, so a set
+	// already returned by getFeaturedStickers must never come back here.
+	for _, offset := range []int{0, 1} {
+		res, err := r.onMessagesGetOldFeaturedStickers(ctx, &tg.MessagesGetOldFeaturedStickersRequest{Offset: offset, Limit: 40})
+		if err != nil {
+			t.Fatalf("getOldFeaturedStickers offset %d: %v", offset, err)
+		}
+		page, ok := res.(*tg.MessagesFeaturedStickers)
+		if !ok {
+			t.Fatalf("getOldFeaturedStickers offset %d = %T, want *tg.MessagesFeaturedStickers", offset, res)
+		}
+		if len(page.Sets) != 0 {
+			t.Fatalf("old featured offset %d = %d sets, want none", offset, len(page.Sets))
+		}
 	}
 }
 
-func TestMessagesGetEmojiStickerGroupsUsesSeededEmojiCatalog(t *testing.T) {
+func TestMessagesGetEmojiStickerGroupsAddsGreetingAndPremium(t *testing.T) {
 	ctx := context.Background()
-	files := &fakeFiles{
-		sets: map[domain.StickerSetKind][]domain.StickerSet{
-			domain.StickerSetKindEmoji: {
-				{
-					ID:              20,
-					AccessHash:      200,
-					ShortName:       "emoji",
-					Title:           "Emoji",
-					Kind:            domain.StickerSetKindEmoji,
-					Count:           1,
-					Hash:            999,
-					Emojis:          true,
-					ThumbDocumentID: 555,
-					DocumentIDs:     []int64{201},
-				},
-			},
-		},
-	}
-	r := &Router{deps: Deps{Files: files}}
+	r := &Router{}
 	first, err := r.onMessagesGetEmojiStickerGroups(ctx, 0)
 	if err != nil {
 		t.Fatalf("getEmojiStickerGroups: %v", err)
@@ -501,12 +502,32 @@ func TestMessagesGetEmojiStickerGroupsUsesSeededEmojiCatalog(t *testing.T) {
 	if !ok {
 		t.Fatalf("getEmojiStickerGroups = %T, want *tg.MessagesEmojiGroups", first)
 	}
-	if len(full.Groups) != 1 {
-		t.Fatalf("emoji sticker groups = %d, want one", len(full.Groups))
+	emoji, _ := catalog.EmojiGroups()
+	// Telegram's sticker strip: the emoji groups, the greeting (waving hand)
+	// after Cheers, the premium star at the end.
+	if len(emoji) != 11 || len(full.Groups) != len(emoji)+2 {
+		t.Fatalf("emoji sticker groups = %d, want the %d emoji groups + greeting + premium", len(full.Groups), len(emoji))
 	}
-	group, ok := full.Groups[0].(*tg.EmojiGroupPremium)
-	if !ok || group.IconEmojiID != 555 {
-		t.Fatalf("emoji sticker group = %T %+v, want premium icon 555", full.Groups[0], full.Groups[0])
+	plain := 0
+	for i, g := range full.Groups {
+		switch g := g.(type) {
+		case *tg.EmojiGroup:
+			want := emoji[plain]
+			plain++
+			if g.Title != want.Title || g.IconEmojiID != want.IconEmojiID || len(g.Emoticons) == 0 {
+				t.Errorf("sticker group %d = %q icon %d, want %q icon %d with emoticons", i, g.Title, g.IconEmojiID, want.Title, want.IconEmojiID)
+			}
+		case *tg.EmojiGroupGreeting:
+			if i != 4 || g.IconEmojiID != categoryicons.DocumentID("greeting") || len(g.Emoticons) == 0 || g.Emoticons[0] != "👋" {
+				t.Errorf("greeting group at %d = %+v, want 5th with the waving hand", i, g)
+			}
+		case *tg.EmojiGroupPremium:
+			if i != len(full.Groups)-1 || g.IconEmojiID != categoryicons.DocumentID("premium") {
+				t.Errorf("premium group at %d = %+v, want last with the star icon", i, g)
+			}
+		default:
+			t.Fatalf("sticker group %d = %T", i, g)
+		}
 	}
 	second, err := r.onMessagesGetEmojiStickerGroups(ctx, full.Hash)
 	if err != nil {

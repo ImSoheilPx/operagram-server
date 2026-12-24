@@ -98,7 +98,7 @@ func (r *Router) onMessagesGetInlineBotResults(ctx context.Context, req *tg.Mess
 	// query_id」这条路径（与 cacheKey 命中时同一个函数），它不写 cacheKey 查询
 	// 缓存，因此管理员改动目录后下一次查询依旧立即生效。
 	if r.deps.ServiceBotInlineResults != nil && r.deps.ServiceBotInlineResults.HandlesInlineBot(bot.ID) {
-		results, handled, err := r.deps.ServiceBotInlineResults.OnInlineQuery(ctx, bot.ID, userID, req.Query, req.Offset)
+		results, handled, err := r.deps.ServiceBotInlineResults.OnInlineQuery(ctx, bot.ID, userID, req.Query, req.Offset, queryGeo)
 		if err != nil {
 			r.log.Warn("service bot inline query",
 				zap.Int64("bot_user_id", bot.ID), zap.Int64("user_id", userID), zap.Error(err))
@@ -129,7 +129,7 @@ func (r *Router) onMessagesGetInlineBotResults(ctx context.Context, req *tg.Mess
 		return r.tgBotInlineResults(ctx, userID, results), nil
 	}
 	if service := r.deps.ServiceBotInlineResults; service != nil && service.HandlesInlineBot(bot.ID) {
-		results, handled, err := service.OnInlineQuery(ctx, bot.ID, userID, req.Query, req.Offset)
+		results, handled, err := service.OnInlineQuery(ctx, bot.ID, userID, req.Query, req.Offset, queryGeo)
 		if err != nil {
 			return nil, internalErr()
 		}
@@ -173,6 +173,7 @@ func (r *Router) onMessagesGetInlineBotResults(ctx context.Context, req *tg.Mess
 		push.Geo = &geo
 	}
 	r.publishInlineBotQuery(ctx, push)
+	r.enqueueBotAPIInlineQuery(ctx, push) // wave2-updates
 
 	waitCtx, cancel := context.WithTimeout(ctx, botInlineQueryTTL)
 	defer cancel()
@@ -191,6 +192,13 @@ func (r *Router) onMessagesSetInlineBotResults(ctx context.Context, req *tg.Mess
 	results, err := r.domainInlineResultsFromTG(ctx, botID, req)
 	if err != nil {
 		return false, err
+	}
+	// Inline results are delivered to users verbatim when they pick one, so the
+	// chat-text policy applies to the bot's result bodies as well.
+	for _, result := range results.Results {
+		if err := r.checkMessageTextPolicy(ctx, "messages.setInlineBotResults", result.Message); err != nil {
+			return false, err
+		}
 	}
 	if !r.inlines.resolveContext(ctx, r.clock.Now(), botID, req.QueryID, results) {
 		return false, queryIDInvalidErr()
@@ -245,6 +253,11 @@ func (r *Router) onMessagesSendInlineBotResult(ctx context.Context, req *tg.Mess
 		return nil, peerIDInvalidErr()
 	}
 	media := cloneInlineMedia(result.Media)
+	if media.IsGame() { // wave3-games: no games in broadcast channels
+		if err := r.checkGamePeer(ctx, userID, peer); err != nil {
+			return nil, err
+		}
+	}
 	if result.MediaAuto {
 		media, err = r.domainInlineExternalContentMedia(ctx, result)
 		if err != nil {
@@ -269,6 +282,7 @@ func (r *Router) onMessagesSendInlineBotResult(ctx context.Context, req *tg.Mess
 	}
 	if !duplicate {
 		r.pushInlineBotSendFeedback(ctx, userID, results, result, updates)
+		r.enqueueBotAPIChosenInlineResult(ctx, userID, results, result, updates) // wave2-updates
 		r.inlines.consumeContext(ctx, req.QueryID)
 		r.autoSaveSentGif(ctx, userID, media)
 	}
@@ -543,6 +557,66 @@ func (r *Router) domainInlineResultFromTG(ctx context.Context, botID int64, raw 
 				ReplyMarkup: markup,
 				Media:       media,
 			}, nil
+		case *tg.InputBotInlineMessageWidget:
+			if err := validateInlineWidgetText(msg.Message, msg.Entities); err != nil {
+				return domain.BotInlineResult{}, err
+			}
+			mediaInput := &tg.InputMediaWidget{
+				AllowQueries: msg.AllowQueries, SharedWidget: msg.SharedWidget,
+				Width: msg.Width, Height: msg.Height, HTML: msg.HTML,
+			}
+			if publicData, ok := msg.GetPublicData(); ok {
+				mediaInput.SetPublicData(publicData)
+			}
+			if chatData, ok := msg.GetChatData(); ok {
+				mediaInput.SetChatData(chatData)
+			}
+			media, err := r.domainWidgetFromInline(ctx, botID, mediaInput)
+			if err != nil {
+				return domain.BotInlineResult{}, err
+			}
+			media.InvertMedia = msg.InvertMedia
+			markup, err := domainReplyMarkupForSender(msg.ReplyMarkup, true)
+			if err != nil {
+				return domain.BotInlineResult{}, replyMarkupErr(err)
+			}
+			return domain.BotInlineResult{
+				ID:          result.ID,
+				Type:        result.Type,
+				Title:       result.Title,
+				Description: result.Description,
+				Message:     msg.Message,
+				Entities:    domainMessageEntitiesForViewer(botID, msg.Entities),
+				ReplyMarkup: markup,
+				Media:       media,
+			}, nil
+		case *tg.InputBotInlineMessageWidgetID:
+			if err := validateInlineWidgetText(msg.Message, msg.Entities); err != nil {
+				return domain.BotInlineResult{}, err
+			}
+			mediaInput := &tg.InputMediaWidgetID{WidgetID: msg.WidgetID}
+			if chatData, ok := msg.GetChatData(); ok {
+				mediaInput.SetChatData(chatData)
+			}
+			media, err := r.domainWidgetFromID(ctx, botID, mediaInput)
+			if err != nil {
+				return domain.BotInlineResult{}, err
+			}
+			media.InvertMedia = msg.InvertMedia
+			markup, err := domainReplyMarkupForSender(msg.ReplyMarkup, true)
+			if err != nil {
+				return domain.BotInlineResult{}, replyMarkupErr(err)
+			}
+			return domain.BotInlineResult{
+				ID:          result.ID,
+				Type:        result.Type,
+				Title:       result.Title,
+				Description: result.Description,
+				Message:     msg.Message,
+				Entities:    domainMessageEntitiesForViewer(botID, msg.Entities),
+				ReplyMarkup: markup,
+				Media:       media,
+			}, nil
 		default:
 			return domain.BotInlineResult{}, sendMessageTypeInvalidErr()
 		}
@@ -600,6 +674,8 @@ func (r *Router) domainInlineResultFromTG(ctx context.Context, botID int64, raw 
 			ReplyMarkup: markup,
 			Media:       media,
 		}, nil
+	case *tg.InputBotInlineResultGame: // wave3-games
+		return r.domainInlineGameResultFromTG(ctx, botID, result)
 	default:
 		return domain.BotInlineResult{}, resultTypeInvalidErr()
 	}
@@ -721,6 +797,18 @@ func domainInlineTextMessage(botID int64, msg *tg.InputBotInlineMessageText) (st
 		return "", nil, nil, false, replyMarkupErr(err)
 	}
 	return msg.Message, domainMessageEntitiesForViewer(botID, msg.Entities), markup, msg.NoWebpage, nil
+}
+
+// validateInlineWidgetText bounds the optional caption carried alongside an
+// inline widget message.
+func validateInlineWidgetText(message string, entities []tg.MessageEntityClass) error {
+	if utf8.RuneCountInString(message) > maxSendMessageTextLength {
+		return messageTooLongErr()
+	}
+	if len(entities) > maxMessageEntityCount {
+		return entitiesTooLongErr()
+	}
+	return nil
 }
 
 func domainInlineMediaAutoMessage(botID int64, raw tg.InputBotInlineMessageClass) (string, []domain.MessageEntity, *domain.MessageReplyMarkup, error) {
@@ -1089,6 +1177,9 @@ func (r *Router) tgBotInlineResults(ctx context.Context, viewerUserID int64, in 
 }
 
 func tgBotInlineResult(in domain.BotInlineResult) tg.BotInlineResultClass {
+	if in.Media.IsGame() { // wave3-games
+		return tgBotInlineGameResult(in)
+	}
 	if in.Media != nil && !in.Media.IsZero() {
 		msg := tgBotInlineMediaMessage(in)
 		out := &tg.BotInlineResult{
@@ -1100,7 +1191,8 @@ func tgBotInlineResult(in domain.BotInlineResult) tg.BotInlineResultClass {
 		}
 		if in.Media.Kind == domain.MessageMediaKindGeo ||
 			in.Media.Kind == domain.MessageMediaKindVenue ||
-			in.Media.Kind == domain.MessageMediaKindContact {
+			in.Media.Kind == domain.MessageMediaKindContact ||
+			in.Media.Kind == domain.MessageMediaKindWidget {
 			return out
 		}
 		mediaMsg := &tg.BotInlineMessageMediaAuto{
@@ -1215,6 +1307,32 @@ func tgBotInlineMediaMessage(in domain.BotInlineResult) tg.BotInlineMessageClass
 			FirstName:   in.Media.Contact.FirstName,
 			LastName:    in.Media.Contact.LastName,
 			Vcard:       in.Media.Contact.Vcard,
+		}
+		if markup := tgReplyMarkup(in.ReplyMarkup); markup != nil {
+			msg.SetReplyMarkup(markup)
+		}
+		return msg
+	case in.Media.Kind == domain.MessageMediaKindWidget && in.Media.Widget != nil:
+		widget := in.Media.Widget
+		msg := &tg.BotInlineMessageWidget{
+			Width:    widget.Width,
+			Height:   widget.Height,
+			Payload:  append([]byte(nil), domain.WidgetClientPayload(widget.Payload)...), // wave4-content
+			Message:  in.Message,
+			Entities: tgMessageEntities(in.Entities),
+		}
+		if widget.PublicData != "" {
+			msg.SetPublicData(widget.PublicData)
+			msg.SetPublicDataHash(widget.PublicDataHash)
+		}
+		if widget.ChatData != "" {
+			msg.SetChatData(widget.ChatData)
+		}
+		if widget.WidgetID != 0 {
+			msg.SetWidgetID(widget.WidgetID)
+		}
+		if in.Media.InvertMedia {
+			msg.SetInvertMedia(true)
 		}
 		if markup := tgReplyMarkup(in.ReplyMarkup); markup != nil {
 			msg.SetReplyMarkup(markup)

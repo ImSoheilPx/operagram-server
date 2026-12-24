@@ -208,6 +208,12 @@ func (s *Service) filterBotChannelHistory(ctx context.Context, userID int64, his
 	if s.bots == nil || userID == 0 || history.Channel.ID == 0 {
 		return history
 	}
+	// wave4-content: privacy mode does not apply to a channel's direct
+	// messages chat; the store already limits it to the administrators who
+	// manage direct messages (and a subscriber to its own topic).
+	if history.Channel.Monoforum {
+		return history
+	}
 	profile, found, err := s.bots.BotInfo(ctx, userID)
 	if err != nil || !found || profile.ChatHistory {
 		return history
@@ -265,7 +271,7 @@ func (s *Service) filterBotChannelDifference(ctx context.Context, userID int64, 
 
 func (s *Service) filterBotChannelEvent(ctx context.Context, botUserID int64, event domain.ChannelUpdateEvent) (domain.ChannelUpdateEvent, bool) {
 	switch event.Type {
-	case domain.ChannelUpdateNewMessage, domain.ChannelUpdateEditMessage:
+	case domain.ChannelUpdateNewMessage, domain.ChannelUpdateEditMessage, domain.ChannelUpdateWidgetData:
 		if event.Message.ID == 0 {
 			return event, true
 		}
@@ -317,7 +323,9 @@ func (s *Service) botCanSeeChannelMessage(ctx context.Context, botUserID int64, 
 	if msg.Mentioned || containsInt64(mentionUserIDs, botUserID) {
 		return true, nil
 	}
-	if msg.Action != nil && containsInt64(msg.Action.UserIDs, botUserID) {
+	// Privacy mode never hides service messages (joins, leaves, title and
+	// photo changes, pins, ...): Telegram delivers all of them to every bot.
+	if msg.Action != nil {
 		return true, nil
 	}
 	if messageIsCommand(msg.Body) {

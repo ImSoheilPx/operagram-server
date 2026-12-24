@@ -19,9 +19,9 @@ import (
 
 	"github.com/owpengram/owpengram-td/tg"
 	"github.com/owpengram/owpengram-td/tlprofile"
-	"golang.org/x/sync/errgroup"
 
 	"telesrv/internal/admin"
+	"telesrv/internal/config"
 	"telesrv/internal/domain"
 	"telesrv/internal/hoststats"
 	"telesrv/internal/identity"
@@ -39,6 +39,8 @@ type server struct {
 	hostStats *hoststats.Poller
 	web       fs.FS
 	webServer http.Handler
+	// indexHTML is the dist's index.html with the base-path tag filled in.
+	indexHTML []byte
 	identity  *identity.Store
 	serverCtl *procctl.Manager
 	// updates remembers whether GitHub has a newer server release; see
@@ -47,10 +49,17 @@ type server struct {
 	// stats answers the overview/Storage aggregates from memory; see
 	// statscache.go. nil without a read store.
 	stats *statsCaches
+	// services checks the database, AI, transcription, mail, ... rows of
+	// the Processes card (services.go).
+	services *serviceMonitor
 }
 
 func newServer(cfg uiConfig, read *readStore, hostStats *hoststats.Poller) (*server, error) {
 	web, err := fs.Sub(webDist, "web/dist")
+	if err != nil {
+		return nil, err
+	}
+	indexHTML, err := renderIndexHTML(web, cfg.BasePath)
 	if err != nil {
 		return nil, err
 	}
@@ -60,10 +69,16 @@ func newServer(cfg uiConfig, read *readStore, hostStats *hoststats.Poller) (*ser
 		hostStats: hostStats,
 		web:       web,
 		webServer: http.FileServer(http.FS(web)),
+		indexHTML: indexHTML,
 		identity:  identity.NewStore(cfg.IdentityDir),
-		serverCtl: procctl.NewManager(cfg.RepoRoot),
+		serverCtl: newServerCtl(cfg.RepoRoot),
 		updates:   updatecheck.New(cfg.UpdateCheckEnabled, version.Release, ""),
 		stats:     newStatsCaches(read),
+		services: newServiceMonitor(cfg.ServiceProbes, probeDeps{
+			Ping:           read.ping(),
+			SpeechModels:   read.speechModels(),
+			CryptoProvider: read.cryptoProvider(),
+		}),
 	}, nil
 }
 
@@ -91,9 +106,20 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/actions/create-admin-operator", s.requireAdminsManage(http.HandlerFunc(s.handleCreateAdminUserAPI)))
 	mux.Handle("POST /api/actions/set-admin-operator-access", s.requireAdminsManage(http.HandlerFunc(s.handleUpdateAdminUserAPI)))
 	mux.Handle("POST /api/actions/set-admin-operator-password", s.requireAdminsManage(http.HandlerFunc(s.handleSetAdminUserPasswordAPI)))
+	// Deleting additionally needs full access; the handler enforces that.
+	mux.Handle("POST /api/actions/delete-admin-operator", s.requireAdminsManage(http.HandlerFunc(s.handleDeleteAdminUserAPI)))
 	mux.Handle("GET /api/dashboard", s.scopedRoute(permissionDashboardRead, http.HandlerFunc(s.handleDashboardAPI)))
 	mux.Handle("GET /api/dashboard/activity", s.scopedRoute(permissionDashboardRead, http.HandlerFunc(s.handleDashboardActivityAPI)))
 	mux.Handle("GET /api/dashboard/online", s.scopedRoute(permissionDashboardRead, http.HandlerFunc(s.handleDashboardOnlineAPI)))
+	// Day notes on the statistics: read with the overview, written with
+	// dashboard.manage (stats_notes.go).
+	mux.Handle("GET /api/dashboard/notes", s.scopedRoute(permissionDashboardRead, http.HandlerFunc(s.handleDashboardNotesAPI)))
+	mux.Handle("POST /api/actions/add-stats-note", s.scopedRouteAll(
+		[]string{permissionDashboardRead, permissionDashboardManage},
+		http.HandlerFunc(s.handleAddStatsNoteAPI)))
+	mux.Handle("POST /api/actions/delete-stats-note", s.scopedRouteAll(
+		[]string{permissionDashboardRead, permissionDashboardManage},
+		http.HandlerFunc(s.handleDeleteStatsNoteAPI)))
 	mux.Handle("GET /api/audit-logs", s.scopedRoute(permissionAuditRead, http.HandlerFunc(s.handleAuditLogsAPI)))
 	mux.Handle("GET /api/account-ratings", s.scopedRoute(permissionRatingsRead, http.HandlerFunc(s.handleAccountRatingsAPI)))
 	mux.Handle("GET /api/account-ratings/{user_id}", s.scopedRoute(permissionRatingsRead, http.HandlerFunc(s.handleAccountRatingDetailAPI)))
@@ -114,6 +140,9 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/channels/{id}/avatar", s.scopedRoute(permissionChannelsRead, http.HandlerFunc(s.handleChannelAvatarAPI)))
 	mux.Handle("GET /api/bots", s.scopedRoute(permissionBotsRead, http.HandlerFunc(s.handleBotsAPI)))
 	mux.Handle("GET /api/bots/{id}", s.scopedRoute(permissionBotsRead, http.HandlerFunc(s.handleBotDetailAPI)))
+	mux.Handle("GET /api/bot-api-stats", s.scopedRoute(permissionBotsRead, http.HandlerFunc(s.handleBotAPIStatsAPI)))
+	mux.Handle("GET /api/attach-menu-bots", s.scopedRoute(permissionBotsRead, http.HandlerFunc(s.handleAttachMenuBotsAPI)))
+	mux.Handle("POST /api/actions/set-attach-menu-bot-review", s.scopedRoute(permissionBotsManage, http.HandlerFunc(s.handleSetAttachMenuBotReviewAPI)))
 	mux.Handle("GET /api/emoji", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleEmojiAPI)))
 	mux.Handle("GET /api/emoji/{id}/animation", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleEmojiAnimationAPI)))
 	// Raw message rows sit behind the same password re-check as the viewer.
@@ -126,6 +155,8 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/collectible-usernames/{id}", s.scopedRoute(permissionUsernamesRead, http.HandlerFunc(s.handleCollectibleUsernameDetailAPI)))
 	mux.Handle("GET /api/storage/stats", s.scopedRoute(permissionStorageRead, http.HandlerFunc(s.handleStorageStatsAPI)))
 	mux.Handle("GET /api/storage/accounts", s.scopedRoute(permissionStorageRead, http.HandlerFunc(s.handleStorageAccountsAPI)))
+	mux.Handle("GET /api/storage/objects", s.scopedRoute(permissionStorageRead, http.HandlerFunc(s.handleStorageObjectsAPI)))
+	mux.Handle("GET /api/storage/orphans", s.scopedRoute(permissionStorageRead, http.HandlerFunc(s.handleStorageOrphansAPI)))
 	mux.Handle("GET /api/moderation/cases", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleModerationCasesAPI)))
 	mux.Handle("GET /api/moderation/cases/{id}", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleModerationCaseAPI)))
 	mux.Handle("GET /api/moderation/reports/{id}", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleModerationReportAPI)))
@@ -137,15 +168,37 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/actions/set-frozen", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetAccountFrozenAPI)))
 	mux.Handle("POST /api/actions/grant-premium", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleGrantPremiumAPI)))
 	mux.Handle("POST /api/actions/grant-stars", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleGrantStarsAPI)))
+	mux.Handle("POST /api/actions/debit-stars", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleDebitStarsAPI)))
+	mux.Handle("POST /api/actions/grant-stars-all", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleGrantStarsAllAPI)))
+	mux.Handle("POST /api/actions/delete-account", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleDeleteAccountAPI)))
+	mux.Handle("POST /api/actions/auto-subscribe-backfill", s.scopedRoute(permissionChannelsManage, http.HandlerFunc(s.handleAutoSubscribeBackfillAPI)))
+	mux.Handle("GET /api/stars/top", s.scopedRoute(permissionStarsRead, http.HandlerFunc(s.handleStarsTopAPI)))
+	mux.Handle("GET /api/stars/ledger/{user_id}", s.scopedRoute(permissionStarsRead, http.HandlerFunc(s.handleStarsLedgerAPI)))
+	// wave3-money: bot and channel wallet movements.
+	mux.Handle("GET /api/stars/bots/{id}", s.scopedRoute(permissionStarsRead, http.HandlerFunc(s.handleBotStarsWalletAPI)))
+	mux.Handle("GET /api/stars/channels/{id}", s.scopedRoute(permissionStarsRead, http.HandlerFunc(s.handleChannelStarsWalletAPI)))
 	mux.Handle("GET /api/premium/plans", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handlePremiumPlansAPI)))
 	mux.Handle("GET /api/premium/payments/{id}", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handlePremiumPaymentAPI)))
 	mux.Handle("POST /api/actions/premium-upsert-plan", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleUpsertPremiumPlanAPI)))
 	mux.Handle("POST /api/actions/premium-refund", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleRefundPremiumAPI)))
+	mux.Handle("GET /api/cryptopay/invoices", s.scopedRoute(permissionStarsRead, http.HandlerFunc(s.handleCryptoInvoicesAPI)))
+	mux.Handle("POST /api/actions/cryptopay-credit", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleCryptoCreditAPI)))
+	mux.Handle("POST /api/actions/cryptopay-resolve", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleCryptoResolveAPI)))
+	mux.Handle("POST /api/actions/cryptopay-settings", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleCryptoPaySettingsActionAPI)))
+	mux.Handle("GET /api/cryptopay/provider", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleCryptoPayProviderAPI)))
+	mux.Handle("POST /api/actions/cryptopay-provider", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleCryptoPayProviderActionAPI)))
+	mux.Handle("POST /api/actions/cryptopay-provider-test", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleCryptoPayProviderTestAPI)))
+	mux.Handle("POST /api/actions/cryptopay-provider-reconcile", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleCryptoPayProviderReconcileAPI)))
+	mux.Handle("POST /api/actions/cryptopay-sandbox-pay", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleCryptoPaySandboxPayAPI)))
+	mux.Handle("POST /api/actions/cryptopay-provider-extra", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handleCryptoPayProviderExtraAPI)))
+	mux.Handle("GET /api/payments", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handlePaymentsAPI)))
+	mux.Handle("POST /api/actions/payments-provider-enabled", s.scopedRoute(permissionPremiumManage, http.HandlerFunc(s.handlePaymentsProviderEnabledAPI)))
 	mux.Handle("POST /api/actions/recompute-account-rating", s.scopedRoute(permissionRatingsManage, http.HandlerFunc(s.handleRecomputeAccountRatingAPI)))
 	mux.Handle("POST /api/actions/adjust-account-rating", s.scopedRoute(permissionRatingsManage, http.HandlerFunc(s.handleAdjustAccountRatingAPI)))
 	mux.Handle("POST /api/actions/set-verified", s.scopedRoute(permissionVerificationReview, http.HandlerFunc(s.handleSetVerifiedAPI)))
 	mux.Handle("POST /api/actions/set-account-flags", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetUserFlagsAPI)))
 	mux.Handle("POST /api/actions/set-channel-flags", s.scopedRoute(permissionChannelsManage, http.HandlerFunc(s.handleSetChannelFlagsAPI)))
+	mux.Handle("POST /api/actions/set-channel-feed-excluded", s.scopedRoute(permissionChannelsManage, http.HandlerFunc(s.handleSetChannelFeedExcludedAPI)))
 	mux.Handle("POST /api/actions/set-support", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetSupportAPI)))
 	mux.Handle("POST /api/actions/set-account-username", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetUsernameAPI)))
 	mux.Handle("POST /api/actions/set-account-profile", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetProfileAPI)))
@@ -163,6 +216,7 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/actions/create-bot", s.scopedRoute(permissionBotsManage, http.HandlerFunc(s.handleCreateBotAPI)))
 	mux.Handle("POST /api/actions/create-broadcast", s.scopedRoute(permissionBroadcastsSend, http.HandlerFunc(s.handleCreateBroadcastAPI)))
 	mux.Handle("POST /api/actions/delete-bot", s.scopedRoute(permissionBotsManage, http.HandlerFunc(s.handleDeleteBotAPI)))
+	mux.Handle("POST /api/actions/set-bot-info", s.scopedRoute(permissionBotsManage, http.HandlerFunc(s.handleSetBotInfoAPI)))
 	mux.Handle("POST /api/actions/export-bot-token", s.scopedRoute(permissionBotTokenRead, http.HandlerFunc(s.handleExportBotTokenAPI)))
 	mux.Handle("POST /api/actions/set-channel-verified", s.scopedRoute(permissionVerificationReview, http.HandlerFunc(s.handleSetChannelVerifiedAPI)))
 	mux.Handle("POST /api/actions/revoke-sessions", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleRevokeSessionsAPI)))
@@ -180,6 +234,9 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/actions/add-sticker-to-set", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleAddStickerToSetAPI)))
 	mux.Handle("POST /api/actions/remove-sticker-from-set", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleRemoveStickerFromSetAPI)))
 	mux.Handle("GET /api/gif-catalog", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleGifCatalogAPI)))
+	mux.Handle("GET /api/gif-packs", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleGifPacksAPI)))
+	mux.Handle("GET /api/gif-packs/uploads/{upload_id}", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleGifPackUploadAPI)))
+	mux.Handle("GET /api/gif-packs/uploads/{upload_id}/gifs/{gif_id}", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleGifPackUploadGifAPI)))
 	mux.Handle("POST /api/actions/create-gif-catalog-entry", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleCreateGifCatalogEntryAPI)))
 	mux.Handle("POST /api/actions/create-star-gift-catalog-entry", s.scopedRoute(permissionStarGiftsManage, http.HandlerFunc(s.handleCreateStarGiftCatalogEntryAPI)))
 	mux.Handle("POST /api/actions/set-star-gift-catalog-enabled", s.scopedRoute(permissionStarGiftsManage, http.HandlerFunc(s.handleSetStarGiftCatalogEnabledAPI)))
@@ -192,10 +249,28 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/actions/set-gif-catalog-enabled", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleSetGifCatalogEnabledAPI)))
 	mux.Handle("POST /api/actions/set-gif-catalog-sort-order", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleSetGifCatalogSortOrderAPI)))
 	mux.Handle("POST /api/actions/set-gif-catalog-category", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleSetGifCatalogCategoryAPI)))
-	mux.Handle("POST /api/actions/auto-categorize-gif-catalog", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleAutoCategorizeGifCatalogAPI)))
-	mux.Handle("POST /api/actions/delete-uncategorized-gifs", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleDeleteUncategorizedGifsAPI)))
+	mux.Handle("POST /api/actions/import-gif-packs", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleImportGifPacksAPI)))
+	mux.Handle("POST /api/actions/upload-gif-pack", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleUploadGifPackAPI)))
+	mux.Handle("POST /api/actions/install-gif-pack", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleInstallGifPackAPI)))
+	mux.Handle("POST /api/actions/remove-gif-pack", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleRemoveGifPackAPI)))
+	mux.Handle("GET /api/sticker-packs", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleStickerPacksAPI)))
+	mux.Handle("GET /api/sticker-packs/uploads/{upload_id}", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleStickerPackUploadAPI)))
+	mux.Handle("GET /api/sticker-packs/uploads/{upload_id}/files/{document_id}", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleStickerPackUploadFileAPI)))
+	mux.Handle("POST /api/actions/import-sticker-packs", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleImportStickerPacksAPI)))
+	mux.Handle("POST /api/actions/upload-sticker-pack", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleUploadStickerPackAPI)))
+	mux.Handle("POST /api/actions/install-sticker-pack", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleInstallStickerPackAPI)))
+	mux.Handle("POST /api/actions/remove-sticker-pack", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleRemoveStickerPackAPI)))
 	mux.Handle("POST /api/actions/storage-manual-purge", s.scopedRoute(permissionStorageManage, http.HandlerFunc(s.handleStorageManualPurgeAPI)))
+	mux.Handle("POST /api/actions/purge-storage-orphans", s.scopedRoute(permissionStorageManage, http.HandlerFunc(s.handlePurgeStorageOrphansAPI)))
 	mux.Handle("POST /api/actions/delete-gif-catalog-entry", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleDeleteGifCatalogEntryAPI)))
+	mux.Handle("GET /api/wallpapers", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleWallpaperGalleryAPI)))
+	mux.Handle("GET /api/wallpapers/{id}/thumb", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleWallpaperGalleryThumbAPI)))
+	mux.Handle("POST /api/actions/create-gallery-wallpaper", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleCreateGalleryWallpaperAPI)))
+	mux.Handle("POST /api/actions/set-gallery-wallpaper-hidden", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleSetGalleryWallpaperHiddenAPI)))
+	mux.Handle("POST /api/actions/edit-gallery-wallpaper", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleEditGalleryWallpaperAPI)))
+	mux.Handle("POST /api/actions/delete-gallery-wallpaper", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleDeleteGalleryWallpaperAPI)))
+	mux.Handle("POST /api/actions/reorder-gallery-wallpapers", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleReorderGalleryWallpapersAPI)))
+	mux.Handle("POST /api/actions/reset-wallpaper-gallery", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleResetWallpaperGalleryAPI)))
 	mux.Handle("POST /api/actions/mint-collectible-username", s.scopedRoute(permissionUsernamesManage, http.HandlerFunc(s.handleMintCollectibleUsernameAPI)))
 	mux.Handle("POST /api/actions/transfer-collectible-username", s.scopedRoute(permissionUsernamesManage, http.HandlerFunc(s.handleTransferCollectibleUsernameAPI)))
 	mux.Handle("POST /api/actions/revoke-collectible-username", s.scopedRoute(permissionUsernamesManage, http.HandlerFunc(s.handleRevokeCollectibleUsernameAPI)))
@@ -245,7 +320,10 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/actions/remove-server-icon", s.serverManage(s.handleRemoveServerIconAPI))
 	mux.Handle("POST /api/actions/complete-setup", s.serverManage(s.handleCompleteSetupAPI))
 	mux.Handle("GET /api/server/env", s.serverManage(s.handleServerEnvAPI))
+	mux.Handle("GET /api/server/sign-in", s.serverManage(s.handleSignInOverviewAPI))
 	mux.Handle("POST /api/actions/update-server-env", s.serverManage(s.handleUpdateServerEnvAPI))
+	mux.Handle("GET /api/server/config-issues", s.serverManage(s.handleConfigIssuesAPI))
+	mux.Handle("POST /api/server/env/validate", s.serverManage(s.handleValidateServerEnvAPI))
 	mux.Handle("GET /api/server/status", s.serverManage(s.handleServerStatusAPI))
 	mux.Handle("GET /api/server/startup-log", s.serverManage(s.handleServerStartupLogAPI))
 	mux.Handle("GET /api/server/storage", s.serverManage(s.handleServerStorageAPI))
@@ -257,7 +335,7 @@ func (s *server) routes() http.Handler {
 		writeAPIError(w, http.StatusNotFound, "api route not found")
 	})
 	mux.HandleFunc("/", s.handleApp)
-	return mux
+	return withBasePath(s.cfg.BasePath, mux)
 }
 
 type actorKey struct{}
@@ -275,15 +353,14 @@ func actorFromContext(ctx context.Context) string {
 
 func (s *server) handleApp(w http.ResponseWriter, r *http.Request) {
 	clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
-	if clean != "." && clean != "" {
+	if clean != "." && clean != "" && clean != "index.html" {
 		if info, err := fs.Stat(s.web, clean); err == nil && !info.IsDir() {
 			s.webServer.ServeHTTP(w, r)
 			return
 		}
 	}
-	r2 := r.Clone(r.Context())
-	r2.URL.Path = "/"
-	s.webServer.ServeHTTP(w, r2)
+	// Every other path is a client-side route: the SPA shell, with the base tag.
+	s.serveIndex(w)
 }
 
 type loginRequest struct {
@@ -406,6 +483,10 @@ func (s *server) handleSession(w http.ResponseWriter, r *http.Request) {
 		"actor":                         actorFromContext(r.Context()),
 		"permissions":                   permissionsFromContext(r.Context()).List(),
 		"hide_third_party_verification": s.cfg.HideThirdPartyVerification,
+		// account_identity is "email" on a server where accounts sign up and
+		// sign in with an email (their phone is a stand-in number, so the
+		// panel shows the email instead) and "phone" otherwise; see signin.go.
+		"account_identity": s.accountIdentity(),
 		// setup_completed gates the first-run wizard -- see
 		// identity.Store.SetupPending's doc comment for why this reads a
 		// sentinel file rather than anything in identity.json itself.
@@ -452,32 +533,20 @@ func (s *server) handleDashboardAPI(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
 		return
 	}
-	// The two halves hit different tables and neither feeds the other, so the
-	// page waited for their sum for no reason. Storage in particular is the
-	// expensive one; running it alongside the counts means the response costs
-	// whichever is slower rather than both.
-	var (
-		counts  DashboardCounts
-		storage StorageStatsRow
-	)
-	g, gctx := errgroup.WithContext(r.Context())
-	g.Go(func() error {
-		var err error
-		counts, err = s.stats.dashboard.Get(gctx)
-		return err
-	})
-	g.Go(func() error {
-		var err error
-		storage, err = s.stats.storage.Get(gctx)
-		return err
-	})
-	if err := g.Wait(); err != nil {
+	counts, err := s.stats.dashboard.Get(r.Context())
+	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	resp := map[string]any{
-		"counts":  counts,
-		"storage": storage,
+		"counts": counts,
+	}
+	// Storage is the expensive aggregate, and this endpoint is polled every 5
+	// seconds: it is only ever read from memory here. Until the first load
+	// lands the card shows a dash and fills in on a later poll.
+	if storage, at, ok := s.stats.storage.Peek(); ok {
+		resp["storage"] = storage
+		resp["storage_as_of"] = at.UTC().Format(time.RFC3339)
 	}
 	if s.hostStats != nil {
 		resp["host"] = s.hostStats.Snapshot()
@@ -816,7 +885,7 @@ func (s *server) handleAccountsStatsAPI(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
 		return
 	}
-	total, err := s.read.CountAccounts(r.Context())
+	totals, err := s.read.CountAccountTotals(r.Context())
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -832,7 +901,9 @@ func (s *server) handleAccountsStatsAPI(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"total":   total,
+		// total excludes deleted accounts; deleted is the tombstones beside it.
+		"total":   totals.Live,
+		"deleted": totals.Deleted,
 		"online":  online,
 		"filters": filters,
 	})
@@ -1156,6 +1227,32 @@ func (s *server) handleDeleteBotAPI(w http.ResponseWriter, r *http.Request) {
 	writeCommandResultAPI(w, result, err)
 }
 
+type setBotInfoAPIRequest struct {
+	CommandID   string  `json:"command_id"`
+	Reason      string  `json:"reason"`
+	Confirm     bool    `json:"confirm"`
+	BotUserID   int64   `json:"bot_user_id"`
+	Name        *string `json:"name"`
+	About       *string `json:"about"`
+	Description *string `json:"description"`
+}
+
+func (s *server) handleSetBotInfoAPI(w http.ResponseWriter, r *http.Request) {
+	var body setBotInfoAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.SetBotInfoRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-bot-info"),
+		BotUserID:   body.BotUserID,
+		Name:        body.Name,
+		About:       body.About,
+		Description: body.Description,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/bots/set-info", req)
+	writeCommandResultAPI(w, result, err)
+}
+
 type exportBotTokenAPIRequest struct {
 	CommandID string `json:"command_id"`
 	Reason    string `json:"reason"`
@@ -1405,6 +1502,80 @@ type grantStarsAPIRequest struct {
 	Amount    int64  `json:"amount"`
 }
 
+func (s *server) handleDebitStarsAPI(w http.ResponseWriter, r *http.Request) {
+	var body grantStarsAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.DebitStarsRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "debit-stars"),
+		UserID:      body.UserID,
+		Amount:      body.Amount,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/accounts/debit-stars", req)
+	writeCommandResultAPI(w, result, err)
+}
+
+type grantStarsAllAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	Amount    int64  `json:"amount"`
+}
+
+func (s *server) handleGrantStarsAllAPI(w http.ResponseWriter, r *http.Request) {
+	var body grantStarsAllAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.GrantStarsAllRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "grant-stars-all"),
+		Amount:      body.Amount,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/accounts/grant-stars-all", req)
+	writeCommandResultAPI(w, result, err)
+}
+
+type deleteAccountAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	UserID    int64  `json:"user_id"`
+}
+
+func (s *server) handleDeleteAccountAPI(w http.ResponseWriter, r *http.Request) {
+	var body deleteAccountAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.DeleteAccountRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "delete-account"),
+		UserID:      body.UserID,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/accounts/delete", req)
+	writeCommandResultAPI(w, result, err)
+}
+
+type autoSubscribeBackfillAPIRequest struct {
+	CommandID  string  `json:"command_id"`
+	Reason     string  `json:"reason"`
+	Confirm    bool    `json:"confirm"`
+	ChannelIDs []int64 `json:"channel_ids"`
+}
+
+func (s *server) handleAutoSubscribeBackfillAPI(w http.ResponseWriter, r *http.Request) {
+	var body autoSubscribeBackfillAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.AutoSubscribeBackfillRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "auto-subscribe-backfill"),
+		ChannelIDs:  body.ChannelIDs,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/channels/auto-subscribe-backfill", req)
+	writeCommandResultAPI(w, result, err)
+}
+
 func (s *server) handleGrantStarsAPI(w http.ResponseWriter, r *http.Request) {
 	var body grantStarsAPIRequest
 	if !decodeAction(w, r, &body) {
@@ -1472,6 +1643,28 @@ type setChannelFlagsAPIRequest struct {
 	ChannelID int64  `json:"channel_id"`
 	Scam      bool   `json:"scam"`
 	Fake      bool   `json:"fake"`
+}
+
+type setChannelFeedExcludedAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	ChannelID int64  `json:"channel_id"`
+	Excluded  bool   `json:"excluded"`
+}
+
+func (s *server) handleSetChannelFeedExcludedAPI(w http.ResponseWriter, r *http.Request) {
+	var body setChannelFeedExcludedAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.SetChannelFeedExcludedRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-channel-feed-excluded"),
+		ChannelID:   body.ChannelID,
+		Excluded:    body.Excluded,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/channels/set-feed-excluded", req)
+	writeCommandResultAPI(w, result, err)
 }
 
 func (s *server) handleSetChannelFlagsAPI(w http.ResponseWriter, r *http.Request) {
@@ -1570,6 +1763,9 @@ func (s *server) handleSetPhoneAPI(w http.ResponseWriter, r *http.Request) {
 	if !decodeAction(w, r, &body) {
 		return
 	}
+	if s.refuseEmailSignupAccount(w, r.Context(), body.UserID, "phone number") {
+		return
+	}
 	req := admin.SetPhoneRequest{
 		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-phone"),
 		UserID:      body.UserID,
@@ -1590,6 +1786,9 @@ type setLoginEmailAPIRequest struct {
 func (s *server) handleSetLoginEmailAPI(w http.ResponseWriter, r *http.Request) {
 	var body setLoginEmailAPIRequest
 	if !decodeAction(w, r, &body) {
+		return
+	}
+	if s.refuseEmailSignupAccount(w, r.Context(), body.UserID, "login email") {
 		return
 	}
 	req := admin.SetLoginEmailRequest{
@@ -2123,6 +2322,20 @@ func (s *server) handleGifCatalogAPI(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"rows": rows})
 }
 
+// handleGifPacksAPI lists the GIF packs this server has imported.
+func (s *server) handleGifPacksAPI(w http.ResponseWriter, r *http.Request) {
+	if s.read == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
+		return
+	}
+	packs, err := s.read.ListGifPacks(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"packs": packs})
+}
+
 type createGifCatalogEntryAPIRequest struct {
 	CommandID string `json:"command_id"`
 	Reason    string `json:"reason"`
@@ -2229,39 +2442,23 @@ func (s *server) handleSetGifCatalogCategoryAPI(w http.ResponseWriter, r *http.R
 	writeCommandResultAPI(w, result, err)
 }
 
-type autoCategorizeGifCatalogAPIRequest struct {
+type importGifPacksAPIRequest struct {
 	CommandID string `json:"command_id"`
 	Reason    string `json:"reason"`
 	Confirm   bool   `json:"confirm"`
 }
 
-func (s *server) handleAutoCategorizeGifCatalogAPI(w http.ResponseWriter, r *http.Request) {
-	var body autoCategorizeGifCatalogAPIRequest
+// handleImportGifPacksAPI imports the GIF packs in the server's packs folder
+// now (the same import every server start runs).
+func (s *server) handleImportGifPacksAPI(w http.ResponseWriter, r *http.Request) {
+	var body importGifPacksAPIRequest
 	if !decodeAction(w, r, &body) {
 		return
 	}
-	req := admin.AutoCategorizeGifCatalogRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "auto-categorize-gif-catalog"),
+	req := admin.ImportGifPacksRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "import-gif-packs"),
 	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/gif-catalog/auto-categorize", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type deleteUncategorizedGifsAPIRequest struct {
-	CommandID string `json:"command_id"`
-	Reason    string `json:"reason"`
-	Confirm   bool   `json:"confirm"`
-}
-
-func (s *server) handleDeleteUncategorizedGifsAPI(w http.ResponseWriter, r *http.Request) {
-	var body deleteUncategorizedGifsAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.DeleteUncategorizedGifsRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "delete-uncategorized-gifs"),
-	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/gif-catalog/delete-uncategorized", req)
+	result, err := s.callAdminAPI(r.Context(), "/v1/gif-packs/import", req)
 	writeCommandResultAPI(w, result, err)
 }
 
@@ -2731,12 +2928,22 @@ func (s *server) handleStorageStatsAPI(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
 		return
 	}
-	stats, err := s.stats.storage.Get(r.Context())
+	stats, at, err := s.stats.storage.GetAt(r.Context())
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, stats)
+	writeJSON(w, http.StatusOK, storageStatsResponse{
+		StorageStatsRow: stats,
+		AsOf:            at.UTC().Format(time.RFC3339),
+	})
+}
+
+// storageStatsResponse is the cached storage overview plus when it was
+// computed (the page shows "updated N min ago").
+type storageStatsResponse struct {
+	StorageStatsRow
+	AsOf string `json:"as_of"`
 }
 
 // handleStorageAccountsAPI pages the per-account storage breakdown,
@@ -2768,7 +2975,8 @@ func (s *server) handleStorageAccountsAPI(w http.ResponseWriter, r *http.Request
 		page, err = s.stats.storageList(query.Get("sort"), sortDesc).Get(r.Context())
 		rows, hasMore = page.rows, page.hasMore
 	} else {
-		rows, hasMore, err = s.read.ListAccountStorageUsage(
+		// Searches and later pages are live, but on the capped stats pool.
+		rows, hasMore, err = s.stats.read.ListAccountStorageUsage(
 			r.Context(),
 			query.Get("q"),
 			query.Get("sort"),
@@ -3053,4 +3261,14 @@ func errString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// newServerCtl returns the supervisor handle the admin panel edits .env
+// through; every save is checked with the server's own config validation
+// first, so the panel cannot write a .env the server would refuse to start
+// with.
+func newServerCtl(root string) *procctl.Manager {
+	m := procctl.NewManager(root)
+	m.ValidateEnv = config.ValidateEnvFile
+	return m
 }

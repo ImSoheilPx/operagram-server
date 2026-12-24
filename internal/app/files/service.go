@@ -8,9 +8,11 @@ import (
 	"hash"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/seed/freeze"
 	"telesrv/internal/store"
 
 	"go.uber.org/zap"
@@ -76,16 +78,24 @@ type Service struct {
 	stickerSetNegCache *stickerSetNegativeCache
 	uploadQuota        domain.UploadPartQuota
 	spaceGuard         SpaceGuard
-	// maxUploadFileBytes caps a single upload's total assembled size (sum of
-	// all parts). <=0 means unlimited (still bounded by the protocol's own
-	// MaxUploadPartBytes*MaxUploadParts ceiling). See WithMaxUploadFileBytes.
-	maxUploadFileBytes int64
-	mapTiles           *mapTileProxy
-	externalMedia      *externalMediaFetcher
-	webpage            *webpageFetcher
+	// uploadLimitDefault/uploadLimitPremium override the per-file upload size
+	// limits (sum of all parts) from domain.CurrentPremiumLimits(); 0 reads
+	// the current limits. See WithUploadFileLimits.
+	uploadLimitDefault int64
+	uploadLimitPremium int64
+	// premium decides which upload tier applies (SetPremiumChecker); nil
+	// treats every uploader as without Premium.
+	premium       atomic.Pointer[PremiumChecker]
+	mapTiles      *mapTileProxy
+	osmPreviews   *mapTileProxy
+	externalMedia *externalMediaFetcher
+	webpage       *webpageFetcher
 	// effects 是消息发送特效目录(messages.getAvailableEffects)。全局静态,启动 seedEffects
 	// 一次写入后只读,故无锁——与各 read-model 缓存一样在服务就绪前完成填充。
 	// effectsHash 在 seed 时算一次,handler 直接比对返回 NotModified,无需每次 RPC 重算。
+	// A sticker system pack (SetAvailableEffects) may replace it at runtime,
+	// hence effectsMu.
+	effectsMu   sync.RWMutex
 	effects     []domain.AvailableEffect
 	effectsHash int
 
@@ -96,14 +106,12 @@ type Service struct {
 	premiumPromo      domain.PremiumPromoCatalog
 	premiumPromoReady bool
 
+	// cloudFiles holds the posts of the cloud files channel
+	// (domain.CloudFilesChannelID), set once by SeedCloudFiles at startup.
+	cloudFilesMu sync.RWMutex
+	cloudFiles   []domain.CloudFilesPost
+
 	gifCatalog store.GifCatalogStore
-	// gifSeedDir is cfg.GifSeedDir, the same root SeedGifs scans at startup.
-	// AdminDeleteUncategorizedGifs needs it too: a seed-imported entry's
-	// underlying file still sits in this directory, and SeedGifs re-imports
-	// any file there without a matching gif_catalog row on the very next
-	// restart -- deleting only the DB row would make a "deleted" GIF come
-	// back on its own.
-	gifSeedDir string
 
 	// storageRetentionGlobalMaxAge/storageRetentionCategoryAges/
 	// storageRetentionAvatarMaxAge back categoryRetentionAge/avatarRetentionAge
@@ -184,13 +192,131 @@ func WithSpaceGuard(guard SpaceGuard) Option {
 	}
 }
 
-// WithMaxUploadFileBytes caps a single uploaded file's total assembled size
-// (sum of all parts, not any one part) -- TELESRV_STORAGE_MAX_UPLOAD_FILE_BYTES.
-// <=0 leaves it unlimited (still bounded by MaxUploadPartBytes*MaxUploadParts).
-func WithMaxUploadFileBytes(maxBytes int64) Option {
+// PremiumChecker reports whether a user currently has Premium.
+type PremiumChecker func(ctx context.Context, userID int64) bool
+
+// WithUploadFileLimits overrides the per-file upload size limits (sum of all
+// parts, not any one part) for uploaders without and with Premium. Without
+// it, or with non-positive values, the service reads
+// domain.CurrentPremiumLimits().UploadMaxFileBytes
+// (TELESRV_UPLOAD_MAX_FILE_BYTES_DEFAULT/_PREMIUM). The protocol ceiling
+// MaxUploadPartBytes*MaxUploadParts always applies on top.
+func WithUploadFileLimits(defaultBytes, premiumBytes int64) Option {
 	return func(s *Service) {
-		s.maxUploadFileBytes = maxBytes
+		s.uploadLimitDefault = defaultBytes
+		s.uploadLimitPremium = premiumBytes
 	}
+}
+
+// WithMaxUploadFileBytes sets one per-file upload size limit for every
+// uploader (both tiers). Kept for focused tests; production wires the
+// two-tier limits through domain.CurrentPremiumLimits.
+func WithMaxUploadFileBytes(maxBytes int64) Option {
+	return WithUploadFileLimits(maxBytes, maxBytes)
+}
+
+// SetPremiumChecker installs the Premium check that picks the upload tier.
+// Called at startup once the users service exists (it is built after the
+// files service).
+func (s *Service) SetPremiumChecker(fn PremiumChecker) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.premium.Store(nil)
+		return
+	}
+	s.premium.Store(&fn)
+}
+
+func (s *Service) premiumActive(ctx context.Context, userID int64) bool {
+	if s == nil || userID == 0 {
+		return false
+	}
+	fn := s.premium.Load()
+	return fn != nil && (*fn)(ctx, userID)
+}
+
+// uploadFileBytesLimit returns the per-file upload size limit for one tier.
+func (s *Service) uploadFileBytesLimit(premium bool) int64 {
+	if s.uploadLimitDefault > 0 {
+		if premium && s.uploadLimitPremium > s.uploadLimitDefault {
+			return s.uploadLimitPremium
+		}
+		return s.uploadLimitDefault
+	}
+	return domain.CurrentPremiumLimits().UploadFileBytes(premium)
+}
+
+// Telegram's part-count ceilings per file: clients pick the part size
+// themselves (tdesktop uses 32-512 KB parts so that a file fits in 4000
+// parts), so the count limit is protocol-wide, not derived from the byte
+// limit. The byte limit is enforced on the assembled size
+// (checkUploadFileSize).
+const (
+	uploadMaxPartsFree    = 4000
+	uploadMaxPartsPremium = MaxUploadParts
+)
+
+// uploadPartsLimit is the part-count ceiling for a tier: Telegram's count,
+// raised when the operator's byte limit needs more 512 KB parts.
+func (s *Service) uploadPartsLimit(premium bool) int {
+	limit := uploadMaxPartsFree
+	if premium {
+		limit = uploadMaxPartsPremium
+	}
+	if byBytes := domain.UploadFilePartsForBytes(s.uploadFileBytesLimit(premium)); byBytes > limit {
+		limit = byBytes
+	}
+	if limit > MaxUploadParts {
+		limit = MaxUploadParts
+	}
+	return limit
+}
+
+// checkUploadPartLimit rejects, before anything is written, a part that
+// cannot belong to a file the uploader may send: its index (or a big file's
+// declared part count) beyond the tier's part ceiling, or a file that must be
+// larger than the tier's byte limit. The Premium lookup only happens past
+// the free tier.
+//
+// The byte bound comes from the part's real size, not from 512 KB parts:
+// every part but the last has the same size, so a file holds at least
+// part*partSize+1 bytes, and with a declared count and a non-final part at
+// least (totalParts-1)*partSize+1. (The part's own size beyond one byte is
+// left to the assembled-size check, which answers FILE_TOO_BIG-style errors.) tdesktop sends a 72 MB video as 547 parts
+// of 128 KB; counting the 256 MB limit as 512 parts used to reject it with
+// FILE_PARTS_INVALID.
+func (s *Service) checkUploadPartLimit(ctx context.Context, ownerUserID int64, part, totalParts, partSize int) error {
+	needed := part + 1
+	if totalParts > needed {
+		needed = totalParts
+	}
+	minBytes := int64(part)*int64(partSize) + 1
+	if totalParts > 0 && part < totalParts-1 {
+		if declared := int64(totalParts-1)*int64(partSize) + 1; declared > minBytes {
+			minBytes = declared
+		}
+	}
+	if needed <= s.uploadPartsLimit(false) && minBytes <= s.uploadFileBytesLimit(false) {
+		return nil
+	}
+	if needed <= s.uploadPartsLimit(true) && minBytes <= s.uploadFileBytesLimit(true) && s.premiumActive(ctx, ownerUserID) {
+		return nil
+	}
+	return domain.ErrFilePartsInvalid
+}
+
+// checkUploadFileSize rejects an assembled upload larger than the uploader's
+// per-file limit with domain.ErrFileTooLarge (FILE_TOO_BIG).
+func (s *Service) checkUploadFileSize(ctx context.Context, ownerUserID int64, total int64) error {
+	if total <= s.uploadFileBytesLimit(false) {
+		return nil
+	}
+	if total <= s.uploadFileBytesLimit(true) && s.premiumActive(ctx, ownerUserID) {
+		return nil
+	}
+	return domain.ErrFileTooLarge
 }
 
 // WithAdditionalBlobBackend registers a non-active blob backend purely for
@@ -270,16 +396,6 @@ func WithSecretChatDeleteFileAfterDownload(enabled bool) Option {
 	}
 }
 
-// WithGifSeedDir records the gif seed directory (cfg.GifSeedDir) so
-// AdminDeleteUncategorizedGifs can remove a seed-imported entry's source
-// file alongside its DB row -- see the field's doc comment for why that
-// matters.
-func WithGifSeedDir(dir string) Option {
-	return func(s *Service) {
-		s.gifSeedDir = dir
-	}
-}
-
 // NewService 创建 files 服务。dc 是本 server 的 DC id，写入新建 document/photo 的 dc_id。
 func NewService(media store.MediaStore, blobs BlobBackend, dc int, opts ...Option) *Service {
 	s := &Service{
@@ -310,6 +426,9 @@ func NewService(media store.MediaStore, blobs BlobBackend, dc int, opts ...Optio
 	if s.mapTiles != nil {
 		// 选项应用顺序无关：logger 在全部 Option 跑完后统一注入。
 		s.mapTiles.log = s.log
+	}
+	if s.osmPreviews != nil {
+		s.osmPreviews.log = s.log
 	}
 	if !s.thumbsSet {
 		thumbnailer, err := NewFFmpegVideoThumbnailer()
@@ -351,6 +470,9 @@ func (s *Service) SaveFilePart(ctx context.Context, ownerUserID, fileID int64, p
 	if err := validatePart(part, len(bytes)); err != nil {
 		return false, err
 	}
+	if err := s.checkUploadPartLimit(ctx, ownerUserID, part, 0, len(bytes)); err != nil {
+		return false, err
+	}
 	if err := s.saveFilePart(ctx, domain.UploadPart{
 		OwnerUserID: ownerUserID,
 		FileID:      fileID,
@@ -367,8 +489,11 @@ func (s *Service) SaveBigFilePart(ctx context.Context, ownerUserID, fileID int64
 	if err := validatePart(part, len(bytes)); err != nil {
 		return false, err
 	}
-	if totalParts <= 0 || totalParts > MaxUploadParts {
+	if !ValidBigFileTotalParts(totalParts) {
 		return false, domain.ErrFilePartsInvalid
+	}
+	if err := s.checkUploadPartLimit(ctx, ownerUserID, part, totalParts, len(bytes)); err != nil {
+		return false, err
 	}
 	if err := s.saveFilePart(ctx, domain.UploadPart{
 		OwnerUserID: ownerUserID,
@@ -485,6 +610,9 @@ type blobMetaResult struct {
 	found       bool
 	cacheHit    bool
 	cacheFilled bool
+	// sizeFallback is the stored size letter served in place of a missing
+	// message photo size (see messagePhotoSizeFallback); empty otherwise.
+	sizeFallback string
 }
 
 type blobBytesResult struct {
@@ -506,6 +634,7 @@ type getFileCacheLog struct {
 	byteSingleflight  bool
 	backendRead       bool
 	source            string
+	sizeFallback      string
 }
 
 func (s *Service) GetFile(ctx context.Context, req domain.FileDownloadRequest) (chunk domain.FileChunk, found bool, err error) {
@@ -530,8 +659,13 @@ func (s *Service) GetFile(ctx context.Context, req domain.FileDownloadRequest) (
 			}
 			if found {
 				s.blobCache.put(req.LocationKey, b)
+				return blobMetaResult{blob: b, found: true, cacheFilled: true}, nil
 			}
-			return blobMetaResult{blob: b, found: found, cacheFilled: found}, nil
+			b, alias, found, err := s.messagePhotoSizeFallback(ctx, req.LocationKey)
+			if err != nil {
+				return blobMetaResult{}, err
+			}
+			return blobMetaResult{blob: b, found: found, sizeFallback: alias}, nil
 		})
 		cacheLog.metaSingleflight = shared
 		if err != nil {
@@ -544,6 +678,7 @@ func (s *Service) GetFile(ctx context.Context, req domain.FileDownloadRequest) (
 			cacheLog.source = "metadata_miss"
 			return domain.FileChunk{}, false, nil
 		}
+		cacheLog.sizeFallback = res.sizeFallback
 		blob = res.blob
 	}
 	blob = s.maybeBackfillPhotoThumb(ctx, req.LocationKey, blob)
@@ -641,6 +776,9 @@ func (s *Service) logGetFileCache(req domain.FileDownloadRequest, blob domain.Fi
 			zap.String("mime_type", blob.MimeType),
 		)
 	}
+	if cacheLog.sizeFallback != "" {
+		fields = append(fields, zap.String("photo_size_fallback", cacheLog.sizeFallback))
+	}
 	if err != nil {
 		fields = append(fields, zap.Error(err))
 	}
@@ -675,8 +813,22 @@ func (s *Service) GetDocuments(ctx context.Context, ids []int64) ([]domain.Docum
 }
 
 // ListStickerSets 列出某类贴纸集（用于 getAllStickers 等）。
+// The catalog never includes the bundled "freeze" set: it only backs the
+// frozen-account mark (accountFrozenMarkIcon) and must not be offered to
+// users in trending, emoji groups or default emoji lists.
 func (s *Service) ListStickerSets(ctx context.Context, kind domain.StickerSetKind) ([]domain.StickerSet, error) {
-	return s.media.ListStickerSets(ctx, kind)
+	sets, err := s.media.ListStickerSets(ctx, kind)
+	if err != nil {
+		return nil, err
+	}
+	out := sets[:0:0]
+	for _, set := range sets {
+		if set.ID == freeze.SetID {
+			continue
+		}
+		out = append(out, set)
+	}
+	return out, nil
 }
 
 // ResolveStickerSet 按 ref 解析贴纸集，并按 DocumentIDs 顺序加载其文档。
@@ -814,6 +966,16 @@ func (s *Service) assembleUploadBlob(ctx context.Context, ownerUserID, fileID in
 	}, nil
 }
 
+// UploadedFileSize is the summed stored size of a completed upload, so a
+// caller can reject an oversized file before persisting a document from it.
+func (s *Service) UploadedFileSize(ctx context.Context, file domain.UploadedFileRef) (int64, error) {
+	if s == nil || file.OwnerUserID == 0 || file.FileID == 0 || file.Parts <= 0 {
+		return 0, domain.ErrFilePartsInvalid
+	}
+	_, total, err := s.loadAndValidateUploadParts(ctx, file.OwnerUserID, file.FileID, file.Parts)
+	return total, err
+}
+
 func (s *Service) loadAndValidateUploadParts(ctx context.Context, ownerUserID, fileID int64, expectedParts int) ([]domain.UploadPart, int64, error) {
 	parts, err := s.media.LoadFileParts(ctx, ownerUserID, fileID)
 	if err != nil {
@@ -840,8 +1002,8 @@ func (s *Service) loadAndValidateUploadParts(ctx context.Context, ownerUserID, f
 	}
 	// Checked against the total assembled size, not any single part --
 	// MaxUploadPartBytes above already bounds each part individually.
-	if s.maxUploadFileBytes > 0 && total > s.maxUploadFileBytes {
-		return nil, 0, domain.ErrFileTooLarge
+	if err := s.checkUploadFileSize(ctx, ownerUserID, total); err != nil {
+		return nil, 0, err
 	}
 	return parts, total, nil
 }
@@ -980,6 +1142,20 @@ func (s *Service) deleteUploadPartObjects(ctx context.Context, keys []string) er
 		}
 	}
 	return nil
+}
+
+// UnknownBigFileTotalParts is the file_total_parts value official clients
+// send while the final size is still unknown -- Android uploads a video
+// while it is still being compressed (FileUploadOperation, estimatedSize).
+// The real part count arrives later in inputFileBig.parts, which is what
+// assembly validates against, so the per-part value is informational only.
+const UnknownBigFileTotalParts = -1
+
+// ValidBigFileTotalParts reports whether an upload.saveBigFilePart
+// file_total_parts value is acceptable: a positive count within the part
+// limit, or UnknownBigFileTotalParts.
+func ValidBigFileTotalParts(totalParts int) bool {
+	return totalParts == UnknownBigFileTotalParts || (totalParts > 0 && totalParts <= MaxUploadParts)
 }
 
 func validatePart(part, size int) error {

@@ -431,7 +431,7 @@ func (s *ChannelStore) channelForViewerLocked(userID, channelID int64) (domain.C
 	}
 	channel, ok := s.channels[channelID]
 	if !ok || channel.Deleted {
-		return domain.Channel{}, domain.ChannelMember{}, false, domain.ErrChannelInvalid
+		return domain.Channel{}, domain.ChannelMember{}, false, missingChannelErr(channel, ok)
 	}
 	existing, found := s.members[channelID][userID]
 	if found && (existing.Status == domain.ChannelMemberBanned || existing.Status == domain.ChannelMemberKicked || existing.BannedRights.ViewMessages) {
@@ -544,8 +544,8 @@ func (s *ChannelStore) resolveChannelReplyLocked(req domain.SendChannelMessageRe
 		if !ok || topic.Hidden {
 			return nil, domain.ErrReplyMessageIDInvalid
 		}
-		if topic.Closed && !canManageForumTopic(channel, member, topic, req.UserID, selfBoostsApplied) {
-			return nil, domain.ErrChannelWriteForbidden
+		if topic.Closed && !canPostIntoClosedForumTopic(channel, member, topic, req.UserID, selfBoostsApplied) { // wave4-misc
+			return nil, domain.ErrForumTopicClosed
 		}
 		reply := cloneMessageReply(req.ReplyTo)
 		reply.MessageID = 0
@@ -573,8 +573,8 @@ func (s *ChannelStore) resolveChannelReplyLocked(req domain.SendChannelMessageRe
 	}
 	if channel.Forum && reply.TopMessageID > 0 {
 		if topic, ok := s.topics[req.ChannelID][reply.TopMessageID]; ok && !topic.Hidden {
-			if topic.Closed && !canManageForumTopic(channel, member, topic, req.UserID, selfBoostsApplied) {
-				return nil, domain.ErrChannelWriteForbidden
+			if topic.Closed && !canPostIntoClosedForumTopic(channel, member, topic, req.UserID, selfBoostsApplied) { // wave4-misc
+				return nil, domain.ErrForumTopicClosed
 			}
 			reply.ForumTopic = true
 		}

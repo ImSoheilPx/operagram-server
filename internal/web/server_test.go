@@ -234,8 +234,8 @@ func TestHandlerServesStickerSetLandingPage(t *testing.T) {
 	for _, want := range []string{
 		"Fresh Pack",
 		"https://operagram.nightwolf.shop/addstickers/fresh_pack",
-		"oprag://operagram.nightwolf.shop/addstickers/fresh_pack",
-		"Files are still fetched by the app through MTProto.",
+		"oprag://operagram.org/addstickers/fresh_pack",
+		"Open in OperaGram to add this set.",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("body missing %q:\n%s", want, body)
@@ -270,7 +270,7 @@ func TestHandlerServesEmojiLandingPage(t *testing.T) {
 	}
 	body := rr.Body.String()
 	for _, want := range []string{
-		"custom emoji set",
+		"emoji set",
 		"https://example.test/base/addemoji/emoji_pack",
 		"oprag://example.test/addemoji/emoji_pack",
 	} {

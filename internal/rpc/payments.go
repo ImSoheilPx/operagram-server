@@ -24,6 +24,9 @@ func (r *Router) registerPayments(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.PaymentsCanPurchaseStoreRequest](d, tlprofile.SemanticMethodPaymentsCanPurchaseStore, func(ctx context.Context, req *tg.PaymentsCanPurchaseStoreRequest) (any, error) {
 		return r.onPaymentsCanPurchaseStore(ctx, req)
 	})
+	registerRPC[*tg.PaymentsGetBankCardDataRequest](d, tlprofile.SemanticMethodPaymentsGetBankCardData, func(ctx context.Context, req *tg.PaymentsGetBankCardDataRequest) (any, error) {
+		return bankCardData(req.Number)
+	})
 	registerRPC[*tg.PaymentsAssignPlayMarketTransactionRequest](d, tlprofile.SemanticMethodPaymentsAssignPlayMarketTransaction, func(ctx context.Context, req *tg.PaymentsAssignPlayMarketTransactionRequest) (any, error) {
 		return r.onPaymentsAssignPlayMarketTransaction(ctx, req)
 	})
@@ -33,8 +36,26 @@ func (r *Router) registerPayments(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.PaymentsGetPaymentFormRequest](d, tlprofile.SemanticMethodPaymentsGetPaymentForm, func(ctx context.Context, req *tg.PaymentsGetPaymentFormRequest) (any, error) {
 		return r.onPaymentsGetPaymentForm(ctx, req)
 	})
+	// tdesktop's checkout panel calls validateRequestedInfo before it shows
+	// any payment form; unregistered, the crypto Top Up checkout hung on a
+	// spinner (NOT_IMPLEMENTED).
+	registerRPC[*tg.PaymentsValidateRequestedInfoRequest](d, tlprofile.SemanticMethodPaymentsValidateRequestedInfo, func(ctx context.Context, req *tg.PaymentsValidateRequestedInfoRequest) (any, error) {
+		return r.onPaymentsValidateRequestedInfo(ctx, req)
+	})
 	registerRPC[*tg.PaymentsSendStarsFormRequest](d, tlprofile.SemanticMethodPaymentsSendStarsForm, func(ctx context.Context, req *tg.PaymentsSendStarsFormRequest) (any, error) {
 		return r.onPaymentsSendStarsForm(ctx, req)
+	})
+	// payments.sendPaymentForm settles a bot's XTR invoice and the crypto
+	// Top Up / gift checkout (payments_crypto_topup.go); the dev Stars
+	// provider (onPaymentsSendPaymentForm) stays unregistered.
+	registerRPC[*tg.PaymentsSendPaymentFormRequest](d, tlprofile.SemanticMethodPaymentsSendPaymentForm, func(ctx context.Context, req *tg.PaymentsSendPaymentFormRequest) (any, error) {
+		return r.onPaymentsSendPaymentFormDispatch(ctx, req)
+	})
+	registerRPC[*tg.PaymentsGetStarsTopupOptionsRequest](d, tlprofile.SemanticMethodPaymentsGetStarsTopupOptions, func(ctx context.Context, req *tg.PaymentsGetStarsTopupOptionsRequest) (any, error) {
+		return r.onPaymentsGetStarsTopupOptions(ctx)
+	})
+	registerRPC[*tg.PaymentsGetStarsGiftOptionsRequest](d, tlprofile.SemanticMethodPaymentsGetStarsGiftOptions, func(ctx context.Context, req *tg.PaymentsGetStarsGiftOptionsRequest) (any, error) {
+		return r.onPaymentsGetStarsGiftOptions(ctx, req)
 	})
 	registerRPC[*tg.PaymentsGetStarsStatusRequest](d, tlprofile.SemanticMethodPaymentsGetStarsStatus, func(ctx context.Context, layerRequest *tg.PaymentsGetStarsStatusRequest) (any, error) {
 		return r.onPaymentsGetStarsStatus(ctx, layerRequest)
@@ -81,6 +102,8 @@ func (r *Router) registerPayments(d *tlprofile.Dispatcher) {
 		return r.onPaymentsGetStarGiftCollections(ctx, layerRequest)
 	})
 	r.registerStarGiftLifecycle(d)
+	r.registerStarsMoney(d) // wave3-money
+	r.registerStarRef(d)    // wave3-affiliate
 }
 
 // registerStarGiftLifecycle wires everything past the plain buy/save/convert
@@ -125,6 +148,9 @@ func (r *Router) registerStarGiftLifecycle(d *tlprofile.Dispatcher) {
 	})
 	registerRPC[*tg.PaymentsGetStarGiftWithdrawalURLLegacyRequest](d, tlprofile.SemanticMethodPaymentsGetStarGiftWithdrawalURLLegacy, func(ctx context.Context, req *tg.PaymentsGetStarGiftWithdrawalURLLegacyRequest) (any, error) {
 		return r.onPaymentsGetStarGiftWithdrawalURLLegacy(ctx, req)
+	})
+	registerRPC[*tg.PaymentsDeleteStarGiftRequest](d, tlprofile.SemanticMethodPaymentsDeleteStarGift, func(ctx context.Context, req *tg.PaymentsDeleteStarGiftRequest) (any, error) {
+		return r.onPaymentsDeleteStarGift(ctx, req)
 	})
 	registerRPC[*tg.PaymentsSendStarGiftOfferRequest](d, tlprofile.SemanticMethodPaymentsSendStarGiftOffer, func(ctx context.Context, req *tg.PaymentsSendStarGiftOfferRequest) (any, error) {
 		return r.onPaymentsSendStarGiftOffer(ctx, req)
@@ -183,8 +209,9 @@ func (r *Router) onPaymentsAssignPlayMarketTransaction(ctx context.Context, _ *t
 }
 
 // onPaymentsGetStarsRevenueStats: telesrv has no channel Star Gift economy, so
-// every peer gets the same zero-balance compatibility response (no channel
-// ledger branch left to read from).
+// a channel or personal peer gets the zero-balance compatibility response. A
+// bot peer owned by the viewer reports the bot Stars wallet (XTR invoice
+// proceeds).
 func (r *Router) onPaymentsGetStarsRevenueStats(ctx context.Context, req *tg.PaymentsGetStarsRevenueStatsRequest) (*tg.PaymentsStarsRevenueStats, error) {
 	userID, _, err := r.currentUserID(ctx)
 	if err != nil {
@@ -193,21 +220,53 @@ func (r *Router) onPaymentsGetStarsRevenueStats(ctx context.Context, req *tg.Pay
 	if req == nil {
 		return nil, peerIDInvalidErr()
 	}
-	if _, err := r.checkedDomainPeerFromInputPeer(ctx, userID, req.Peer); err != nil {
+	owner, err := r.checkedDomainPeerFromInputPeer(ctx, userID, req.Peer)
+	if err != nil {
 		return nil, err
 	}
-	return tdesktop.StarsRevenueStats(req.GetTon()), nil
+	ton := req.GetTon()
+	// The bot wallet is XTR-only: there is no TON variant of bot invoice
+	// proceeds, so a ton=true request keeps the bounded stub.
+	if !ton && owner.Type == domain.PeerTypeUser {
+		botID, createdAt, ok, err := r.botStarsWalletOwner(ctx, userID, req.Peer)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return r.botStarsRevenueStats(ctx, userID, botID, createdAt, ton)
+		}
+	}
+	// wave3-money: the channel wallet, for the people who manage its Stars.
+	if !ton && owner.Type == domain.PeerTypeChannel {
+		if view, ok := r.channelStarsWalletOwner(ctx, userID, req.Peer); ok {
+			return r.channelStarsRevenueStats(ctx, view)
+		}
+	}
+	return tdesktop.StarsRevenueStats(ton), nil
 }
 
 // onPaymentsGetStarsStatus resolves the caller's own Stars balance from the
 // real ledger. A channel-owned or TON peer falls back to the fixed
 // zero-balance response -- neither ledger exists yet.
 func (r *Router) onPaymentsGetStarsStatus(ctx context.Context, req *tg.PaymentsGetStarsStatusRequest) (*tg.PaymentsStarsStatus, error) {
+	// A bot wallet is addressed by the bot peer, which the personal ledger
+	// owner check rejects. TDesktop reaches the bot earn screen through this
+	// method and hides the balance section while it reads zero.
+	if req != nil {
+		if status, handled, err := r.botStarsWalletStatus(ctx, req); handled {
+			return status, err
+		}
+	}
 	userID, owner, err := r.starsLedgerOwnerForPeer(ctx, req.GetPeer())
 	if err != nil {
 		return nil, err
 	}
 	ton := req != nil && req.GetTon()
+	if !ton && owner.Type == domain.PeerTypeChannel { // wave3-money
+		if view, ok := r.channelStarsWalletOwner(ctx, userID, req.GetPeer()); ok {
+			return r.channelStarsWalletStatus(ctx, userID, view)
+		}
+	}
 	if ton || owner.Type != domain.PeerTypeUser || r.deps.Stars == nil {
 		if ton {
 			return emptyStarsStatus(&tg.StarsTonAmount{}), nil
@@ -222,9 +281,8 @@ func (r *Router) onPaymentsGetStarsStatus(ctx context.Context, req *tg.PaymentsG
 }
 
 // onPaymentsGetStarsSubscriptions returns the authoritative current balance
-// with an empty subscription page. telesrv does not create recurring Stars
-// subscriptions yet; returning a well-shaped terminal page lets both official
-// clients finish loading the Stars screen without inventing subscription state.
+// with the caller's Stars subscriptions to bots and channels (wave3-money,
+// stars_money_subscriptions.go).
 func (r *Router) onPaymentsGetStarsSubscriptions(ctx context.Context, req *tg.PaymentsGetStarsSubscriptionsRequest) (*tg.PaymentsStarsStatus, error) {
 	if req == nil || len(req.Offset) > domain.MaxStarsTransactionsOffsetBytes {
 		return nil, inputRequestInvalidErr()
@@ -243,7 +301,7 @@ func (r *Router) onPaymentsGetStarsSubscriptions(ctx context.Context, req *tg.Pa
 	if err != nil {
 		return nil, starsErr(err)
 	}
-	return emptyStarsStatus(&tg.StarsAmount{Amount: balance.Balance}), nil
+	return r.starsSubscriptionsStatus(ctx, userID, req, balance.Balance) // wave3-money
 }
 
 // onPaymentsGetStarsTransactions returns keyset-paginated Stars history for
@@ -251,6 +309,13 @@ func (r *Router) onPaymentsGetStarsSubscriptions(ctx context.Context, req *tg.Pa
 // omit next_offset (flag unset), or DrKLO paginates forever. A channel-owned
 // or TON peer falls back to the fixed zero-balance, empty-history response.
 func (r *Router) onPaymentsGetStarsTransactions(ctx context.Context, req *tg.PaymentsGetStarsTransactionsRequest) (*tg.PaymentsStarsStatus, error) {
+	// Bot wallet history is addressed by the bot peer itself; resolve it
+	// before the personal ledger owner check, which rejects foreign users.
+	if req != nil {
+		if status, handled, err := r.botStarsWalletTransactions(ctx, req); handled {
+			return status, err
+		}
+	}
 	var peer tg.InputPeerClass
 	if req != nil {
 		peer = req.Peer
@@ -259,11 +324,23 @@ func (r *Router) onPaymentsGetStarsTransactions(ctx context.Context, req *tg.Pay
 	if err != nil {
 		return nil, err
 	}
+	if subID, ok := req.GetSubscriptionID(); ok && owner.Type == domain.PeerTypeUser && r.deps.Stars != nil { // wave3-money
+		balance, err := r.deps.Stars.GetBalance(ctx, userID)
+		if err != nil {
+			return nil, starsErr(err)
+		}
+		return r.starsSubscriptionHistory(ctx, userID, subID, balance.Balance)
+	}
 	query, err := starsTransactionQuery(req)
 	if err != nil {
 		return nil, err
 	}
 	ton := req != nil && req.GetTon()
+	if !ton && owner.Type == domain.PeerTypeChannel { // wave3-money
+		if view, ok := r.channelStarsWalletOwner(ctx, userID, peer); ok {
+			return r.channelStarsWalletTransactions(ctx, userID, view, req)
+		}
+	}
 	if ton || owner.Type != domain.PeerTypeUser || r.deps.Stars == nil {
 		if ton {
 			return emptyStarsStatus(&tg.StarsTonAmount{}), nil
@@ -274,6 +351,7 @@ func (r *Router) onPaymentsGetStarsTransactions(ctx context.Context, req *tg.Pay
 	if err != nil {
 		return nil, starsErr(err)
 	}
+	r.decorateStarRefTransactions(ctx, starRefLedgerPersonal, page.Transactions) // wave3-affiliate
 	out := emptyStarsStatus(&tg.StarsAmount{Amount: page.Balance})
 	if txns := tgStarsTransactions(page.Transactions); len(txns) > 0 {
 		out.SetHistory(txns)
@@ -298,8 +376,9 @@ func starsTransactionQuery(req *tg.PaymentsGetStarsTransactionsRequest) (domain.
 		return domain.StarsTransactionQuery{}, inputRequestInvalidErr()
 	}
 	if _, ok := req.GetSubscriptionID(); ok {
-		// Stars subscriptions are not part of the current business model. Do not
-		// silently return the unfiltered ledger for a requested subscription.
+		// A personal subscription history is answered before this
+		// (starsSubscriptionHistory). Do not silently return the unfiltered
+		// ledger for a requested subscription anywhere else.
 		return domain.StarsTransactionQuery{}, subscriptionIDInvalidErr()
 	}
 	direction := domain.StarsTransactionDirectionAll
@@ -359,8 +438,8 @@ func tgStarsTransactions(in []domain.StarsTransaction) []tg.StarsTransaction {
 			Date:   t.Date,
 			Peer:   tgStarsTransactionPeer(t),
 		}
-		if t.Title != "" {
-			item.SetTitle(t.Title)
+		if title := domain.StarsTransactionDisplayTitle(t.Reason, t.Title); title != "" {
+			item.SetTitle(title)
 		}
 		if t.Description != "" {
 			item.SetDescription(t.Description)
@@ -394,21 +473,36 @@ func tgStarsTransactions(in []domain.StarsTransaction) []tg.StarsTransaction {
 			if t.PremiumMonths > 0 {
 				item.SetPremiumGiftMonths(t.PremiumMonths)
 			}
+		case domain.StarsReasonSubscription: // wave3-money: the only period Telegram sells
+			item.SetSubscriptionPeriod(domain.StarsSubscriptionPeriod)
+		case domain.StarsReasonSuggestedPost: // suggested-money: the escrow coming back
+			item.Refund = domain.IsSuggestedPostRefundLedgerKey(t.LedgerKey)
 		}
+		applyStarRefTransactionFields(&item, t) // wave3-affiliate
 		out = append(out, item)
 	}
 	return out
 }
 
-// tgStarsTransactionPeer picks the counterparty constructor: grant/topup go
-// through Fragment (the off-platform top-up rail), Premium through the
-// Premium bot, a real peer through tgPeer, and anything else falls back to
-// Unsupported (the Peer field is required, never nil).
+// tgStarsTransactionPeer picks the counterparty constructor: server-issued
+// Stars (grant, top-up, monthly claim, donation deposit) come from the
+// server's own service account (777000), Premium and crypto purchases from
+// the Premium bot, a real peer through tgPeer, and anything else falls back to
+// Unsupported (the Peer field is required, never nil). Fragment is never used:
+// it exists only on Telegram's own servers, so "Fragment" rows would be false
+// here.
+//
+// A crypto purchase (our own checkout: server wallet or NOWPayments) is
+// mapped at read time, so rows already stored render the same way. Every
+// client shows the Premium bot peer as a neutral top-up: Android "Stars
+// Top-Up Bot", Desktop "Stars Top-Up" / "Premium Bot", iOS "Stars Top-Up"
+// via Premium Bot, Web "Stars Bot"; Fragment would claim "Purchase from
+// Fragment" (and the store peers claim Google Play / App Store).
 func tgStarsTransactionPeer(t domain.StarsTransaction) tg.StarsTransactionPeerClass {
 	switch t.Reason {
 	case domain.StarsReasonGrant, domain.StarsReasonTopup, domain.StarsReasonMonthlyClaim, domain.StarsReasonDonationDeposit:
-		return &tg.StarsTransactionPeerFragment{}
-	case domain.StarsReasonPremium:
+		return &tg.StarsTransactionPeer{Peer: &tg.PeerUser{UserID: domain.OfficialSystemUserID}}
+	case domain.StarsReasonPremium, domain.StarsReasonCryptoPurchase:
 		return &tg.StarsTransactionPeerPremiumBot{}
 	}
 	if t.Peer.Type != "" && t.Peer.ID != 0 {
@@ -424,23 +518,51 @@ func tgStarsTransactionPeer(t domain.StarsTransaction) tg.StarsTransactionPeerCl
 func starsTransactionUserIDs(in []domain.StarsTransaction) []int64 {
 	seen := make(map[int64]struct{}, len(in))
 	ids := make([]int64, 0, len(in))
+	add := func(id int64) {
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
 	for _, t := range in {
+		if t.StarRefPeer.Type == domain.PeerTypeUser && t.StarRefPeer.ID > 0 { // wave3-affiliate
+			add(t.StarRefPeer.ID)
+		}
+		if starsTransactionFromSystemUser(t.Reason) {
+			add(domain.OfficialSystemUserID)
+			continue
+		}
 		if t.Peer.Type != domain.PeerTypeUser || t.Peer.ID == 0 {
 			continue
 		}
-		if _, ok := seen[t.Peer.ID]; ok {
-			continue
-		}
-		seen[t.Peer.ID] = struct{}{}
-		ids = append(ids, t.Peer.ID)
+		add(t.Peer.ID)
 	}
 	return ids
 }
 
+// starsTransactionFromSystemUser reports whether tgStarsTransactionPeer shows
+// the row as coming from the service account, whose user object must then be
+// sent along with the history.
+func starsTransactionFromSystemUser(reason domain.StarsTransactionReason) bool {
+	switch reason {
+	case domain.StarsReasonGrant, domain.StarsReasonTopup, domain.StarsReasonMonthlyClaim, domain.StarsReasonDonationDeposit:
+		return true
+	}
+	return false
+}
+
 // starsErr maps a Stars ledger domain error to a client-recognizable tgerr.
 func starsErr(err error) error {
+	var paidOnly *domain.StarsPaidOnlyError
 	switch {
-	case errors.Is(err, domain.ErrStarsInsufficient):
+	case errors.As(err, &paidOnly) && paidOnly.Covered():
+		// The whole balance covers the price; only bought Stars are short.
+		// BALANCE_TOO_LOW here makes Android retry in a loop (its own check
+		// sees enough Stars), so this gets its own error; the explanation
+		// comes as the stars_paid_only popup.
+		return starsPaidOnlyErr()
+	case errors.Is(err, domain.ErrStarsInsufficient), errors.Is(err, domain.ErrStarsPaidOnly):
 		return balanceTooLowErr()
 	case errors.Is(err, domain.ErrStarsInvalidAmount):
 		return starsAmountInvalidErr()

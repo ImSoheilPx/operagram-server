@@ -8,8 +8,8 @@
 
 The protocol stack is built on the published
 [`github.com/owpengram/owpengram-td`](https://github.com/owpengram/owpengram-td) module
-(`v1.8.0`), using a canonical Layer 233 schema with sparse `tlprofile`
-exact Layer 225-233 compatibility profiles.
+(`v1.9.0`), using a canonical Layer 237 schema with sparse `tlprofile`
+exact Layer 225-237 compatibility profiles.
 
 If you are looking for a **Telegram server**, **MTProto server**,
 **Telegram backend**, **Telegram clone server**, or **self-hosted
@@ -21,7 +21,7 @@ in Go. Run it on your own network for a private, closed setup, or on a VPS to
 be reachable anywhere in the world. Your data, your keys, your rules — no
 cloud, no lock-in, no censorship.
 
-> 🔗 Implements **MTProto API layers 225-233** — a client is admitted on the
+> 🔗 Implements **MTProto API layers 225-237** — a client is admitted on the
 > exact layer it announces, so older builds keep working after the server moves
 > forward. The running server reports its version, the layers it accepts, and
 > its build in the admin panel sidebar.
@@ -77,7 +77,7 @@ or sponsored by Telegram or the official Telegram team.
 
 | Status | Feature | What works today |
 |---|---|---|
-| ✅ | MTProto server edge | TCP transport, RSA key exchange, auth keys, encrypted sessions, salts, ack/resend, bad messages, RPC dispatch, canonical Layer 233, sparse exact Layer 225-233 compatibility profiles, and a same-port HTTP side that serves WebSocket transport plus the `/operagram/server-info` and `/operagram/server-icon` self-configuration endpoints. |
+| ✅ | MTProto server edge | TCP transport, RSA key exchange, auth keys, encrypted sessions, salts, ack/resend, bad messages, RPC dispatch, canonical Layer 237, sparse exact Layer 225-237 compatibility profiles, and a same-port HTTP side that serves WebSocket transport plus the `/operagram/server-info` and `/operagram/server-icon` self-configuration endpoints. |
 | ✅ | Login and accounts | Development login code, configurable external code delivery (SMS webhook or SMTP), login email as a second factor, email-as-identity sign-up (no phone number needed), sign-in, sign-up, log-out, authorizations, account settings, SRP/password state, WebAuthn passkey sign-in, and a self-hosted Telegram Login (OpenID Connect) provider for third-party sites. |
 | ✅ | Users and contacts | User profiles, usernames, profile photos, contact import/search, blocked/privacy state, presence, and last-seen style status. |
 | ✅ | Dialogs and sync | Dialog list, pinned dialogs, manual unread, folders/filters, drafts, read boundaries, durable updates, online fan-out, and offline difference recovery. |
@@ -102,7 +102,7 @@ server code, not hidden product-only features.
 ## 🚀 Want to see it first?
 
 You do not have to run a server to try OperaGram. We keep a **public server
-live**, and it ships inside both clients as a ready-made entry — install a
+live**, and it ships inside every client as a ready-made entry — install a
 client, pick **OperaGram** on the server-selection screen, sign in. Nothing to
 configure.
 
@@ -213,6 +213,13 @@ migrations, seeds bundled language packs, prepares optional media resources,
 starts MTProto on `0.0.0.0:2398`, and brings up the update/media/background
 workers in the same process.
 
+A fresh server has no sticker or custom emoji sets, only the system pack it
+ships in `data/system-pack` (animated emoji, dice, status and topic emoji,
+reactions, message effects; imported at every start). Install the sets you want in the admin
+panel, *Stickers / Emoji → Upload pack*, from the `operagram-stickerpacks` and
+`operagram-emojipacks` repositories (or drop the `.zip` files into
+`data/sticker-packs`); see [docs/sticker-packs.md](docs/sticker-packs.md).
+
 > **Default local login code:** `12345` — change it before any real use!
 
 Without the web wizard you also have to fill in `.env` yourself; see
@@ -225,12 +232,12 @@ Without the web wizard you also have to fill in `.env` yourself; see
 The admin panel's sidebar footer identifies exactly what is running:
 
 ```text
-Version: v0.1.0
-API layers: 225-233
+Version: O11
+API layers: 225-237
 Build: 7ad68c3
 ```
 
-- **Version** — the OperaGram server release line (`v0.1.0`).
+- **Version** — the OperaGram server release line (`O11`).
 - **API layers** — every MTProto TL schema layer this binary can talk, read
   straight from the compatibility profiles rather than hardcoded.
 - **Build** — the short commit the binary was built from, stamped
@@ -329,13 +336,16 @@ that number back to the email and delivers the code over the same channel as
 login email above (`TELESRV_EMAIL_CODE_DELIVERY_PROVIDER`). The account's
 real, visible phone number is a random-looking short number from
 `TELESRV_EMAIL_SIGNUP_PHONE_PREFIXES` — cosmetic only, never used to route the
-code — so admins can make freshly signed-up accounts look locally flavored
-(e.g. `888,380,373`) without any client update.
+code. The default `0` gives anonymous numbers like `+0 1234 5678`: no country
+code starts with 0, so they can never be someone's real phone, and no client
+mistakes them for Fragment `+888` collectibles. Other prefixes work without any
+client update, but a real country code (e.g. `380`) makes numbers that look
+like, and may equal, real people's phones.
 
 | Variable | Default | Meaning |
 |---|---:|---|
 | `TELESRV_EMAIL_SIGNUP_ENABLE` | `false` | turn the feature on (requires the email delivery channel above to be configured) |
-| `TELESRV_EMAIL_SIGNUP_PHONE_PREFIXES` | `888` | comma-separated prefixes for the account's cosmetic display number |
+| `TELESRV_EMAIL_SIGNUP_PHONE_PREFIXES` | `0` | comma-separated prefixes (1-7 digits, a leading `+` is ignored) for the account's cosmetic display number; `0` is the anonymous `+0` range (`0` + 8 digits), any other prefix starting with 0 is rejected |
 
 ### 💾 Media storage: local disk or S3/MinIO
 
@@ -364,15 +374,27 @@ guard that rejects new uploads once storage nears full, and automatic
 cleanup of media no longer referenced by any message.
 
 **Storage management in the panel.** The admin panel's Storage page puts the
-rest of this behind a UI: a usage breakdown per media type, an upload size cap
-(`TELESRV_STORAGE_MAX_UPLOAD_FILE_BYTES`, validated against the protocol's own
-upload ceiling), retention rules that can expire media globally or per type
+rest of this behind a UI: a usage breakdown per media type, the largest upload
+per file for regular and Premium accounts
+(`TELESRV_UPLOAD_MAX_FILE_BYTES_DEFAULT`/`_PREMIUM`, validated against the
+protocol's own upload ceiling), retention rules that can expire media globally or per type
 (`TELESRV_STORAGE_RETENTION_MODE` and the `TELESRV_STORAGE_RETENTION_MAX_AGE*`
 family), and a "danger zone" for manual purges by media category and age.
 
 Destructive panel actions — purge, update, restart — all go through the same
 three-step flow: type a reason, run a **dry run** that reports exactly what
 would happen, then confirm. Nothing irreversible fires on a single click.
+
+### 🗄️ Backup and restore
+
+`operagram-ctl backup` writes a backup folder with the database, local media,
+the rest of `data/`, `.env` and the server keys, plus a manifest and
+`SHA256SUMS`. `operagram-ctl verify BUNDLE` re-checks it, and
+`operagram-ctl restore BUNDLE [--force]` puts it back (with `--force`,
+whatever it replaces is renamed aside, never deleted). With the built-in
+PostgreSQL the server is offline only while the database folder is copied;
+media in S3 is not included. The bundle holds secrets: keep it private.
+Details: [docs/backup-restore.md](docs/backup-restore.md).
 
 ## 🔌 Ports to open
 
@@ -437,17 +459,18 @@ Use the OperaGram clients, which have a built-in **Add Server** option on the
 server-selection screen at login — no source patching or custom build needed.
 They also ship with our public server already in that list, so a client is
 useful the moment it is installed, with or without a server of your own.
-Both are forks of the official apps, kept on the same TL layer as the server and
-rebased on the upstream release that introduced it:
+All three are forks of the official apps, each rebased on an upstream release
+on the server's TL layer or one just below it:
 
 | Client | Upstream base | Upstream commit | TL layer |
 |---|---|---|---|
-| 💻 [Desktop](https://github.com/ImSoheilPx/operagram-desktop-client) | Telegram Desktop `v7.4.1` | `157f5cfc85e2dd1fa67f129a5e31a81db5ddeb19` | 233 |
-| 🤖 [Android](https://github.com/ImSoheilPx/operagram-android-client) | Telegram for Android `v13.2.1` | `7be672ead283d022812d75c729d3a04dd4c2a2c6` | 233 |
+| 💻 [Desktop](https://github.com/ImSoheilPx/operagram-desktop-client) | Telegram Desktop `v7.5.2` | `1044202c31df95c49a2773fddca6ddb8797b0048` | 237 |
+| 🤖 [Android](https://github.com/ImSoheilPx/operagram-android-client) | Telegram for Android `v13.4.6` | `4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7` | 237 |
+| 📱 [iPhone](https://github.com/owpengram/owpengram-ios) | Telegram-iOS `13.5` | `4334a025cfdfcbf10ed5d98d5f07914797e7c19f` | 236 |
 
 A stock Telegram client will not connect, since it only trusts Telegram's own
-DC list and RSA keys. The server's canonical layer is 233, with exact
-compatibility profiles for layers 225-233 — so an older fork build keeps
+DC list and RSA keys. The server's canonical layer is 237, with exact
+compatibility profiles for layers 225-237 — so an older fork build keeps
 working after the server moves forward. Locally that server is
 `127.0.0.1:2398`, DC id `2`.
 
@@ -562,6 +585,10 @@ of new `NOT_IMPLEMENTED`, `Unhandled RPC`, `bad_msg`, panic, or internal errors.
 
 - 📢 Channel: [@operagram](https://t.me/operagram)
 - 💬 Chat: [Join the discussion](https://t.me/+sVB6Ymv70jEwNTAy)
+- 𝕏 X: [@operagram](https://x.com/owpengram)
+- ▶️ YouTube: [@operagram](https://www.youtube.com/@owpengram)
+- 🎵 TikTok: [@operagram](https://www.tiktok.com/@owpengram)
+- 🌍 Website: [operagram.org](https://operagram.nightwolf.shop)
 
 OperaGram Server is an independent project with its own codebase and its own
 MTProto library, [operagram-td](https://github.com/owpengram/owpengram-td)
@@ -572,6 +599,13 @@ thank for the foundation.
 ## 📄 License
 
 [Apache License 2.0](LICENSE)
+
+Bundled third-party assets keep their own licences. The server ships no
+sticker or emoji sets of its own: Classic Emoji, Classic Stickers, Animals and
+the other OperaGram sets are optional packs in the `operagram-stickerpacks` /
+`operagram-emojipacks` repositories, made from
+[Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji-animated)
+(MIT License, Copyright (c) Microsoft Corporation; full text in each pack).
 
 ---
 

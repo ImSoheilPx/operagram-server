@@ -220,30 +220,41 @@ WHERE media_kind = sqlc.arg(media_kind)::text
   AND ref_key = sqlc.arg(ref_key)::text;
 
 -- name: OrphanDocumentIfUnreferenced :exec
+-- Not orphaned while anything holds it outside messages either (sticker sets,
+-- emoji statuses, wallpapers, gifts... see media_holder_exists).
 UPDATE documents SET orphaned_at = now()
 WHERE id = sqlc.arg(media_id)::bigint
   AND orphaned_at IS NULL
   AND NOT EXISTS (
     SELECT 1 FROM media_references WHERE media_kind = 'document' AND media_id = sqlc.arg(media_id)::bigint
-  );
+  )
+  AND NOT public.media_holder_exists('document', sqlc.arg(media_id)::bigint);
 
 -- name: OrphanPhotoIfUnreferenced :exec
+-- Not orphaned while anything holds it outside messages either (a channel's
+-- current photo, a contact photo, an active avatar... see media_holder_exists).
 UPDATE photos SET orphaned_at = now()
 WHERE id = sqlc.arg(media_id)::bigint
   AND orphaned_at IS NULL
   AND NOT EXISTS (
     SELECT 1 FROM media_references WHERE media_kind = 'photo' AND media_id = sqlc.arg(media_id)::bigint
-  );
+  )
+  AND NOT public.media_holder_exists('photo', sqlc.arg(media_id)::bigint);
 
 -- name: ListOrphanedDocumentIDsOlderThan :many
 -- category selects one documents.category bucket per sweep tick (per-category
 -- retention age, see internal/app/files/retention.go) -- 0 (MediaCategoryNone)
 -- covers unclassified documents (e.g. stickers), which always use the shared
 -- global age since there is no per-category override for that bucket.
-SELECT id FROM documents
-WHERE orphaned_at IS NOT NULL AND orphaned_at < sqlc.arg(cutoff)::timestamptz
-  AND category = sqlc.arg(category)::smallint
-ORDER BY orphaned_at ASC
+-- A row that is referenced or held again is never a candidate, even if its
+-- orphaned_at was not cleared (belt and braces; DeleteDocumentAndBlobs checks
+-- once more under a row lock).
+SELECT d.id FROM documents d
+WHERE d.orphaned_at IS NOT NULL AND d.orphaned_at < sqlc.arg(cutoff)::timestamptz
+  AND d.category = sqlc.arg(category)::smallint
+  AND NOT EXISTS (SELECT 1 FROM media_references r WHERE r.media_kind = 'document' AND r.media_id = d.id)
+  AND NOT public.media_holder_exists('document', d.id)
+ORDER BY d.orphaned_at ASC
 LIMIT sqlc.arg(batch_limit)::int;
 
 -- name: ListOrphanedPhotoIDsOlderThan :many
@@ -252,6 +263,8 @@ LIMIT sqlc.arg(batch_limit)::int;
 SELECT p.id FROM photos p
 WHERE p.orphaned_at IS NOT NULL AND p.orphaned_at < sqlc.arg(cutoff)::timestamptz
   AND NOT EXISTS (SELECT 1 FROM profile_photos pp WHERE pp.photo_id = p.id AND pp.active)
+  AND NOT EXISTS (SELECT 1 FROM media_references r WHERE r.media_kind = 'photo' AND r.media_id = p.id)
+  AND NOT public.media_holder_exists('photo', p.id)
 ORDER BY p.orphaned_at ASC
 LIMIT sqlc.arg(batch_limit)::int;
 
@@ -262,9 +275,13 @@ LIMIT sqlc.arg(batch_limit)::int;
 -- active profile_photos row is itself a media_references entry), so this
 -- bucket is expected to stay empty under "orphan" mode; kept for symmetry
 -- with the "hard" mode avatar split, which is the one that actually matters.
+-- With media_holder_exists counting an active avatar as held, this stays
+-- empty: a live avatar is never deleted by the orphan sweep.
 SELECT p.id FROM photos p
 WHERE p.orphaned_at IS NOT NULL AND p.orphaned_at < sqlc.arg(cutoff)::timestamptz
   AND EXISTS (SELECT 1 FROM profile_photos pp WHERE pp.photo_id = p.id AND pp.active)
+  AND NOT EXISTS (SELECT 1 FROM media_references r WHERE r.media_kind = 'photo' AND r.media_id = p.id)
+  AND NOT public.media_holder_exists('photo', p.id)
 ORDER BY p.orphaned_at ASC
 LIMIT sqlc.arg(batch_limit)::int;
 
@@ -283,13 +300,21 @@ LIMIT sqlc.arg(batch_limit)::int;
 -- action, which unlike the automatic sweep can target "everything" with no
 -- age cutoff. The automatic sweep (files.Service.DeleteBlobBytesForMediaOlderThan)
 -- always passes a real, non-null cutoff.
+--
+-- "Has a variant key doc:<id>:..." is written as the byte-order range
+-- [doc:<id>: , doc:<id>;) with the ~>=~/~<~ operators (';' follows ':'),
+-- not LIKE 'doc:' || id || ':%': a LIKE whose pattern is built per row can
+-- never use an index, so every document scanned all of file_blobs (~30 s per
+-- count on prod, 2026-12-20). The range is answered by
+-- file_blobs_location_key_pattern_idx (text_pattern_ops), ~0.1 s. Same in
+-- every query below.
 SELECT d.id FROM documents d
 WHERE (sqlc.narg(cutoff)::timestamptz IS NULL OR d.created_at < sqlc.narg(cutoff)::timestamptz)
   AND d.category = sqlc.arg(category)::smallint
   AND EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'doc:' || d.id::text
-       OR fb.location_key LIKE 'doc:' || d.id::text || ':%'
+       OR (fb.location_key ~>=~ ('doc:' || d.id::text || ':') AND fb.location_key ~<~ ('doc:' || d.id::text || ';'))
   )
 ORDER BY d.created_at ASC
 LIMIT sqlc.arg(batch_limit)::int;
@@ -304,7 +329,7 @@ WHERE (sqlc.narg(cutoff)::timestamptz IS NULL OR d.created_at < sqlc.narg(cutoff
   AND EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'doc:' || d.id::text
-       OR fb.location_key LIKE 'doc:' || d.id::text || ':%'
+       OR (fb.location_key ~>=~ ('doc:' || d.id::text || ':') AND fb.location_key ~<~ ('doc:' || d.id::text || ';'))
   );
 
 -- name: ListPhotoIDsForHardRetentionOlderThan :many
@@ -318,7 +343,7 @@ WHERE (sqlc.narg(cutoff)::timestamptz IS NULL OR p.created_at < sqlc.narg(cutoff
   AND EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'photo:' || p.id::text
-       OR fb.location_key LIKE 'photo:' || p.id::text || ':%'
+       OR (fb.location_key ~>=~ ('photo:' || p.id::text || ':') AND fb.location_key ~<~ ('photo:' || p.id::text || ';'))
   )
 ORDER BY p.created_at ASC
 LIMIT sqlc.arg(batch_limit)::int;
@@ -332,7 +357,7 @@ WHERE (sqlc.narg(cutoff)::timestamptz IS NULL OR p.created_at < sqlc.narg(cutoff
   AND EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'photo:' || p.id::text
-       OR fb.location_key LIKE 'photo:' || p.id::text || ':%'
+       OR (fb.location_key ~>=~ ('photo:' || p.id::text || ':') AND fb.location_key ~<~ ('photo:' || p.id::text || ';'))
   );
 
 -- name: ListAvatarPhotoIDsForHardRetentionOlderThan :many
@@ -346,7 +371,7 @@ WHERE (sqlc.narg(cutoff)::timestamptz IS NULL OR p.created_at < sqlc.narg(cutoff
   AND EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'photo:' || p.id::text
-       OR fb.location_key LIKE 'photo:' || p.id::text || ':%'
+       OR (fb.location_key ~>=~ ('photo:' || p.id::text || ':') AND fb.location_key ~<~ ('photo:' || p.id::text || ';'))
   )
 ORDER BY p.created_at ASC
 LIMIT sqlc.arg(batch_limit)::int;
@@ -359,7 +384,7 @@ WHERE (sqlc.narg(cutoff)::timestamptz IS NULL OR p.created_at < sqlc.narg(cutoff
   AND EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'photo:' || p.id::text
-       OR fb.location_key LIKE 'photo:' || p.id::text || ':%'
+       OR (fb.location_key ~>=~ ('photo:' || p.id::text || ':') AND fb.location_key ~<~ ('photo:' || p.id::text || ';'))
   );
 
 -- name: ListOldestDocumentsForEviction :many
@@ -374,7 +399,7 @@ SELECT d.id, d.created_at FROM documents d
 WHERE EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'doc:' || d.id::text
-       OR fb.location_key LIKE 'doc:' || d.id::text || ':%'
+       OR (fb.location_key ~>=~ ('doc:' || d.id::text || ':') AND fb.location_key ~<~ ('doc:' || d.id::text || ';'))
   )
 ORDER BY d.created_at ASC
 LIMIT sqlc.arg(batch_limit)::int;
@@ -387,7 +412,7 @@ SELECT p.id, p.created_at FROM photos p
 WHERE EXISTS (
     SELECT 1 FROM file_blobs fb
     WHERE fb.location_key = 'photo:' || p.id::text
-       OR fb.location_key LIKE 'photo:' || p.id::text || ':%'
+       OR (fb.location_key ~>=~ ('photo:' || p.id::text || ':') AND fb.location_key ~<~ ('photo:' || p.id::text || ';'))
   )
 ORDER BY p.created_at ASC
 LIMIT sqlc.arg(batch_limit)::int;

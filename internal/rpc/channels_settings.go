@@ -86,6 +86,12 @@ func (r *Router) onChannelsSetStickers(ctx context.Context, req *tg.ChannelsSetS
 	if !view.Channel.Megagroup || view.Channel.Broadcast {
 		return false, channelInvalidErr(domain.ErrChannelInvalid)
 	}
+	if r.deps.ChannelStickerSets != nil { // wave4-misc
+		if err := r.setChannelStickerSet(ctx, view.Channel.ID, req.Stickerset); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	if err := validateEmptyChannelStickerSet(req.Stickerset); err != nil {
 		return false, err
 	}
@@ -284,15 +290,21 @@ func (r *Router) onChannelsGetChannelRecommendations(ctx context.Context, req *t
 			sourceChannelID = source
 		}
 	}
+	// As in Telegram, Premium users get the whole list; others see the first
+	// ones and the count of the rest, which the clients show as a Premium lock.
+	limit := domain.DefaultChannelRecommendationsLimit
+	if r.viewerPremium(ctx, userID) {
+		limit = domain.MaxChannelRecommendationsLimit
+	}
 	res, err := r.deps.Channels.ChannelRecommendations(ctx, userID, domain.ChannelRecommendationsRequest{
 		UserID:          userID,
 		SourceChannelID: sourceChannelID,
-		Limit:           domain.DefaultChannelRecommendationsLimit,
+		Limit:           limit,
 	})
 	if err != nil {
 		return nil, channelInvalidErr(err)
 	}
-	chats := tgChannels(userID, res.Channels)
+	chats := r.recommendedChannelChats(ctx, userID, res.Channels)
 	r.applyUsernamesToPeerObjects(ctx, nil, chats)
 	if res.Count > len(chats) {
 		return &tg.MessagesChatsSlice{Count: res.Count, Chats: chats}, nil
@@ -432,13 +444,23 @@ func (r *Router) onChannelsEditPhoto(ctx context.Context, req *tg.ChannelsEditPh
 	if err != nil {
 		return nil, internalErr()
 	}
-	photo, err := r.resolveInputChatPhoto(ctx, userID, req.Photo)
+	photo, existing, err := r.resolveInputChatPhoto(ctx, userID, req.Photo)
 	if err != nil {
 		return nil, err
 	}
+	// The store checks the change-info right again in its transaction; checking it
+	// here first keeps a rejected call from deriving an avatar for an existing photo.
 	if community, ok, err := r.maybeCommunityFromInput(ctx, userID, req.Channel); ok {
 		if err != nil {
 			return nil, err
+		}
+		if existing {
+			if !community.Self.CanChangeInfo() {
+				return nil, communityErr(domain.ErrCommunityAdminRequired)
+			}
+			if photo, err = r.chatAvatarPhoto(ctx, userID, photo); err != nil {
+				return nil, err
+			}
 		}
 		view, changed, err := r.deps.Communities.SetPhoto(ctx, userID, community.Community.ID, photo, int(r.clock.Now().Unix()))
 		if err != nil {
@@ -452,6 +474,14 @@ func (r *Router) onChannelsEditPhoto(ctx context.Context, req *tg.ChannelsEditPh
 	channelID, err := r.channelIDFromInput(ctx, userID, req.Channel)
 	if err != nil {
 		return nil, err
+	}
+	if existing {
+		if _, err := r.deps.Channels.GetChannelForChangeInfo(ctx, userID, channelID); err != nil {
+			return nil, channelAdminErr(err)
+		}
+		if photo, err = r.chatAvatarPhoto(ctx, userID, photo); err != nil {
+			return nil, err
+		}
 	}
 	res, err := r.deps.Channels.SetPhoto(ctx, userID, channelID, photo, int(r.clock.Now().Unix()))
 	if err != nil {
@@ -580,4 +610,36 @@ func channelUsernameErr(err error) error {
 	default:
 		return channelAdminErr(err)
 	}
+}
+
+// recommendedChannelChats renders recommended channels as full objects
+// projected for the viewer, as Telegram does: a channel the viewer has not
+// joined carries left. A min object has no left flag, so Telegram Desktop took
+// the viewer for a subscriber, opened the channel as joined, then found out
+// otherwise and closed it; only the second open showed the Join button.
+func (r *Router) recommendedChannelChats(ctx context.Context, userID int64, channels []domain.Channel) []tg.ChatClass {
+	if len(channels) == 0 {
+		return []tg.ChatClass{}
+	}
+	ids := make([]int64, 0, len(channels))
+	for _, ch := range channels {
+		ids = append(ids, ch.ID)
+	}
+	views, err := r.deps.Channels.GetChannels(ctx, userID, ids)
+	if err != nil {
+		return tgChannels(userID, channels)
+	}
+	byID := make(map[int64]domain.ChannelView, len(views))
+	for _, view := range views {
+		byID[view.Channel.ID] = view
+	}
+	out := make([]tg.ChatClass, 0, len(channels))
+	for _, ch := range channels {
+		if view, ok := byID[ch.ID]; ok {
+			out = append(out, tgChannelChatForView(userID, view))
+			continue
+		}
+		out = append(out, tgChannelChatMin(userID, ch))
+	}
+	return out
 }

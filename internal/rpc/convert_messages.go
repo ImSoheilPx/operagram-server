@@ -79,6 +79,9 @@ func tgMessage(m domain.Message) tg.MessageClass {
 	if m.NoForwards {
 		msg.SetNoforwards(true)
 	}
+	if m.PaidStars > 0 {
+		msg.SetPaidMessageStars(m.PaidStars)
+	}
 	if m.Pinned {
 		msg.SetPinned(true)
 	}
@@ -98,7 +101,9 @@ func tgMessage(m domain.Message) tg.MessageClass {
 	if from := tgPeer(m.From); from != nil {
 		msg.FromID = from
 	}
-	if m.ViaBotID != 0 {
+	if caller := m.GuestBotCaller(); caller != 0 { // wave5-guest
+		applyGuestChatViaFrom(msg, caller)
+	} else if m.ViaBotID != 0 {
 		msg.SetViaBotID(m.ViaBotID)
 	}
 	if m.GroupedID != 0 {
@@ -137,6 +142,16 @@ func tgMessageServiceAction(msg domain.Message) tg.MessageActionClass {
 		return nil
 	}
 	switch m.ServiceAction.Kind {
+	case domain.MessageServiceActionManagedBotCreated: // wave5-managed
+		if m.ServiceAction.ManagedBotID == 0 {
+			return &tg.MessageActionEmpty{}
+		}
+		return &tg.MessageActionManagedBotCreated{BotID: m.ServiceAction.ManagedBotID}
+	case domain.MessageServiceActionGameScore: // wave3-games
+		if m.ServiceAction.GameScore == nil {
+			return &tg.MessageActionEmpty{}
+		}
+		return &tg.MessageActionGameScore{GameID: m.ServiceAction.GameScore.GameID, Score: m.ServiceAction.GameScore.Score}
 	case domain.MessageServiceActionHistoryClear:
 		return &tg.MessageActionHistoryClear{}
 	case domain.MessageServiceActionCustomText:
@@ -148,6 +163,37 @@ func tgMessageServiceAction(msg domain.Message) tg.MessageActionClass {
 		return &tg.MessageActionSuggestProfilePhoto{Photo: tgPhoto(*m.ServiceAction.Photo)}
 	case domain.MessageServiceActionPinMessage:
 		return &tg.MessageActionPinMessage{}
+	case domain.MessageServiceActionSetMessagesTTL: // wave3-small
+		return &tg.MessageActionSetMessagesTTL{Period: m.ServiceAction.TTLPeriod}
+	case domain.MessageServiceActionPayment:
+		payment := m.ServiceAction.Payment
+		if payment == nil || payment.ChargeID == "" {
+			return &tg.MessageActionEmpty{}
+		}
+		if msg.Out {
+			// The payer's own copy (sent by the payer into the bot's
+			// chat) is messageActionPaymentSent, as on Telegram: "You
+			// transferred <amount> to <bot>". Android's payment form also
+			// closes its verification page with "Stars acquired" when this
+			// arrives from the form's bot (PaymentFormActivity
+			// newMessageCallback).
+			sent := &tg.MessageActionPaymentSent{Currency: payment.Currency, TotalAmount: payment.TotalAmount}
+			applyPaymentSentExtras(sent, payment) // wave3-money
+			return sent
+		}
+		// messageActionPaymentSentMe is the bot's copy of a settled invoice;
+		// Charge.ID is the Bot API telegram_payment_charge_id.
+		sentMe := &tg.MessageActionPaymentSentMe{
+			Currency:    payment.Currency,
+			TotalAmount: payment.TotalAmount,
+			Payload:     []byte(payment.Payload),
+			Charge: tg.PaymentCharge{
+				ID:               payment.ChargeID,
+				ProviderChargeID: payment.ProviderChargeID,
+			},
+		}
+		applyPaymentSentMeExtras(sentMe, payment) // wave3-money
+		return sentMe
 	case domain.MessageServiceActionStarGift:
 		return tgMessageActionStarGift(m.ServiceAction.StarGift)
 	case domain.MessageServiceActionStarGiftUnique:
@@ -170,6 +216,8 @@ func tgMessageServiceAction(msg domain.Message) tg.MessageActionClass {
 		return &tg.MessageActionSetChatTheme{
 			Theme: &tg.ChatTheme{Emoticon: m.ServiceAction.ChatThemeEmoticon},
 		}
+	case domain.MessageServiceActionSetChatWallpaper:
+		return tgMessageActionSetChatWallPaper(m.ServiceAction.ChatWallpaper)
 	case domain.MessageServiceActionNoForwardsToggle:
 		action := m.ServiceAction.NoForwards
 		if action == nil {
@@ -477,13 +525,19 @@ func tgMessageReplyHeader(m domain.Message) tg.MessageReplyHeaderClass {
 		}
 		if m.ReplyTo.QuoteText == "" && external.Text != "" {
 			header.SetQuoteText(external.Text)
-			header.SetQuoteEntities(tgMessageEntities(external.Entities))
+			// A set flag with a nil vector is rejected by the canonical
+			// encoder and fails the whole response (history, difference).
+			if entities := tgMessageEntities(external.Entities); len(entities) > 0 {
+				header.SetQuoteEntities(entities)
+			}
 		}
 	}
 	if m.ReplyTo.QuoteText != "" {
 		header.SetQuote(true)
 		header.SetQuoteText(m.ReplyTo.QuoteText)
-		header.SetQuoteEntities(tgMessageEntities(m.ReplyTo.QuoteEntities))
+		if entities := tgMessageEntities(m.ReplyTo.QuoteEntities); len(entities) > 0 {
+			header.SetQuoteEntities(entities)
+		}
 		header.SetQuoteOffset(m.ReplyTo.QuoteOffset)
 	}
 	return header
@@ -550,6 +604,11 @@ func tgMessageReactions(viewerUserID int64, in *domain.ChannelMessageReactions) 
 			out.SetRecentReactions(recent)
 		}
 	}
+	// Paid reaction: ReactionPaid count first + top reactors. My/chosen come
+	// from the viewer-specific in.Paid (see messages_paid_reaction.go).
+	if in.Paid != nil {
+		injectPaidReaction(out, *in.Paid)
+	}
 	if out.Results == nil {
 		out.Results = []tg.ReactionCount{}
 	}
@@ -598,6 +657,12 @@ func tgMessageReaction(in domain.MessageReaction) tg.ReactionClass {
 func tgMessageEntities(entities []domain.MessageEntity) []tg.MessageEntityClass {
 	if len(entities) == 0 {
 		return nil
+	}
+	if !domain.MessageEntitiesSorted(entities) {
+		// Messages stored before auto-detected entities were sorted (e.g. a
+		// bot's /commands after its <i>): clients would skip the ones behind.
+		entities = append([]domain.MessageEntity(nil), entities...)
+		domain.SortMessageEntities(entities)
 	}
 	out := make([]tg.MessageEntityClass, 0, len(entities))
 	for _, entity := range entities {

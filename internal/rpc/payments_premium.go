@@ -2,11 +2,16 @@ package rpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/owpengram/owpengram-td/tg"
 	"github.com/owpengram/owpengram-td/tgerr"
 
+	"telesrv/internal/branding"
 	"telesrv/internal/domain"
 )
 
@@ -112,7 +117,9 @@ func (r *Router) premiumPaymentForm(ctx context.Context, userID int64, input tg.
 		hasBot = hasBot || u.ID == botID
 	}
 	if !hasBot {
-		users = append(users, domain.PremiumBotUser())
+		if bot, ok := domain.SystemUserByID(domain.PremiumBotUserID); ok {
+			users = append(users, bot)
+		}
 	}
 	wireInvoice := tg.Invoice{
 		Currency: domain.PremiumCurrencyStars,
@@ -120,13 +127,25 @@ func (r *Router) premiumPaymentForm(ctx context.Context, userID int64, input tg.
 			Label:  invoice.Title,
 			Amount: invoice.AmountStars,
 		}},
+		TermsURL: r.cfg.PremiumTermsURL,
 	}
 	if invoice.Kind == domain.PremiumPurchaseSelf {
 		wireInvoice.SetSubscriptionPeriod(invoice.DurationDays * 24 * 60 * 60)
 	}
+	description := invoice.Description
+	if src, ok := r.deps.ServiceBotCallbacks.(premiumPaidStarsNotices); ok {
+		if paid, on := src.PaidStarsForPremium(ctx, userID); on {
+			stars := branding.StarsName()
+			note := fmt.Sprintf("Paid only with %s you bought: you have %d.", stars, paid)
+			if paid < invoice.AmountStars {
+				note = fmt.Sprintf("⚠️ Premium is paid only with %s you bought. You have %d of %d: top up first.", stars, paid, invoice.AmountStars)
+			}
+			description = strings.TrimSpace(description + "\n\n" + note)
+		}
+	}
 	return &tg.PaymentsPaymentFormStars{
 		FormID: form.ID, BotID: botID, Title: invoice.Title,
-		Description: invoice.Description, Invoice: wireInvoice,
+		Description: description, Invoice: wireInvoice,
 		Users: tgUsersForViewer(userID, users),
 	}, nil
 }
@@ -158,10 +177,24 @@ func (r *Router) sendPremiumStarsForm(ctx context.Context, userID, formID int64,
 		Date: int(r.clock.Now().Unix()),
 	})
 	if err != nil {
+		if errors.Is(err, domain.ErrStarsPaidOnly) {
+			if src, ok := r.deps.ServiceBotCallbacks.(premiumPaidStarsNotices); ok {
+				price := invoice.AmountStars
+				go src.NotifyPaidStarsRequired(context.WithoutCancel(ctx), userID, price)
+			}
+		}
 		return nil, premiumPaymentErr(err)
 	}
 	r.pushPremiumStatusUpdate(ctx, result.User)
 	return &tg.PaymentsPaymentResult{Updates: &tg.Updates{Date: int(r.clock.Now().Unix())}}, nil
+}
+
+// premiumPaidStarsNotices is the @PremiumBot side of the paid-only rule
+// (bots.Service): the bought-Stars budget for the checkout form and the chat
+// message after a refused payment.
+type premiumPaidStarsNotices interface {
+	PaidStarsForPremium(ctx context.Context, userID int64) (int64, bool)
+	NotifyPaidStarsRequired(ctx context.Context, userID, price int64)
 }
 
 // resolvePremiumInvoice prices and validates a checkout request; the amount,
@@ -225,6 +258,37 @@ func (r *Router) resolvePremiumInvoice(
 			return domain.PremiumInvoice{}, premiumPaymentErr(domain.ErrPremiumPlanUnavailable)
 		}
 		return premiumInvoiceFromPlan(domain.PremiumPurchaseSelf, 0, plan, domain.PremiumGiftMessage{}), nil
+
+	case *tg.InputInvoiceMessage:
+		// An invoice the built-in Premium bot posted in its chat. Only the
+		// plan length is taken from the message; the price and version come
+		// from the current catalog.
+		if invoice == nil || invoice.MsgID <= 0 || r.deps.Messages == nil {
+			return domain.PremiumInvoice{}, messageIDInvalidErr()
+		}
+		peer, err := r.checkedDomainPeerFromInputPeer(ctx, userID, invoice.Peer)
+		if err != nil {
+			return domain.PremiumInvoice{}, err
+		}
+		if peer.Type != domain.PeerTypeUser || peer.ID != r.deps.Premium.BotUserID() {
+			return domain.PremiumInvoice{}, tgerr.New(400, "INVOICE_INVALID")
+		}
+		list, err := r.deps.Messages.GetMessages(ctx, userID, []int{invoice.MsgID})
+		if err != nil || len(list.Messages) != 1 {
+			return domain.PremiumInvoice{}, messageIDInvalidErr()
+		}
+		message := list.Messages[0]
+		if message.Peer != peer || message.Out || message.Media == nil ||
+			message.Media.Kind != domain.MessageMediaKindInvoice ||
+			message.Media.PremiumInvoice == nil ||
+			message.Media.PremiumInvoice.Kind != domain.PremiumPurchaseSelf {
+			return domain.PremiumInvoice{}, tgerr.New(400, "INVOICE_INVALID")
+		}
+		plan, err := r.deps.Premium.Plan(ctx, message.Media.PremiumInvoice.Months)
+		if err != nil {
+			return domain.PremiumInvoice{}, premiumPaymentErr(err)
+		}
+		return premiumInvoiceFromPlan(domain.PremiumPurchaseSelf, 0, plan, domain.PremiumGiftMessage{}), nil
 	default:
 		return domain.PremiumInvoice{}, notImplementedErr()
 	}
@@ -252,9 +316,121 @@ func premiumInvoiceFromPlan(kind domain.PremiumPurchaseKind, recipientID int64, 
 		Kind: kind, RecipientUserID: recipientID,
 		Months: plan.Months, DurationDays: plan.DurationDays, AmountStars: plan.AmountStars,
 		PlanVersion: plan.Version, Message: message,
-		Title:       fmt.Sprintf("Telegram Premium (%d months)", plan.Months),
+		Title:       fmt.Sprintf("%s (%d months)", branding.PremiumName(), plan.Months),
 		Description: domain.PremiumPurchaseDescription(kind, plan.Months, recipientID),
 	}
+}
+
+// tdesktopPremiumPromoCurrency is the currency code of the Premium page
+// options. TDesktop only ever sees fiat there from Telegram; for any price
+// text starting with U+2B50 (what it prints for "XTR") it swaps the star for
+// a drawn icon by replacing it with a NUL char, which paints as a
+// missing-glyph box. An unknown code is printed verbatim before the amount
+// (two decimals, like cents), so a WORD JOINER (U+2060, invisible) before the
+// star keeps that path off and amount*100 reads ⭐250.00. The page only shows
+// prices: Subscribe opens the premium bot either way.
+const tdesktopPremiumPromoCurrency = "\u2060⭐"
+
+// premiumStarsPeriodOptions lists the enabled plans as subscription options,
+// shortest first, for TDesktop's Premium page. bot_url stays empty so the
+// Subscribe button falls back to the premium_bot_username flow.
+func (r *Router) premiumStarsPeriodOptions(ctx context.Context) []tg.PremiumSubscriptionOption {
+	out := []tg.PremiumSubscriptionOption{}
+	for _, plan := range r.premiumPeriodPlans(ctx) {
+		out = append(out, tg.PremiumSubscriptionOption{
+			Months: plan.Months, Currency: tdesktopPremiumPromoCurrency, Amount: plan.AmountStars * 100,
+		})
+	}
+	return out
+}
+
+// premiumMobileStarsPeriodOptions lists the enabled plans, shortest first, for
+// the OperaGram Android and iOS Premium pages: currency "XTR" with the amount
+// in whole Stars (Telegram's own XTR exponent is 0), and a bot_url per plan:
+// a link on this server's own link host to the Premium bot with
+// start=buy_<months>. Both clients open bot_url on Subscribe when there is no
+// store product (DrKLO's invoice billing; Telegram-iOS without StoreKit, in
+// the OperaGram fork), and both resolve the server's link host as a link of
+// this account's own server; the bot answers buy_<months> with that plan's
+// Stars invoice. bot_url is never empty: DrKLO parses it and dereferences its
+// host.
+func (r *Router) premiumMobileStarsPeriodOptions(ctx context.Context, botUsername string) []tg.PremiumSubscriptionOption {
+	out := []tg.PremiumSubscriptionOption{}
+	if botUsername == "" {
+		return out
+	}
+	for _, plan := range r.premiumPeriodPlans(ctx) {
+		out = append(out, tg.PremiumSubscriptionOption{
+			Months: plan.Months, Currency: domain.PremiumCurrencyStars, Amount: plan.AmountStars,
+			BotURL: r.publicLinkParam(botUsername, "start", fmt.Sprintf("buy_%d", plan.Months)),
+		})
+	}
+	return out
+}
+
+// premiumPeriodPlans returns the newest enabled plan of each length, shortest
+// first.
+func (r *Router) premiumPeriodPlans(ctx context.Context) []domain.PremiumPlan {
+	plans, err := r.deps.Premium.Plans(ctx)
+	if err != nil {
+		return nil
+	}
+	byMonths := map[int]domain.PremiumPlan{}
+	for _, plan := range plans {
+		if !plan.Enabled || !plan.Valid() {
+			continue
+		}
+		if prev, ok := byMonths[plan.Months]; !ok || plan.Version > prev.Version {
+			byMonths[plan.Months] = plan
+		}
+	}
+	out := make([]domain.PremiumPlan, 0, len(byMonths))
+	for _, plan := range byMonths {
+		out = append(out, plan)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Months < out[j].Months })
+	return out
+}
+
+// mobilePremiumStarsOptionsSupported reports whether this mobile client shows
+// the Stars period options sensibly. Every OperaGram Android build is a
+// standalone (invoice billing) build: it prints "XTR <n>" and opens bot_url.
+// iOS builds before Telegram-iOS 13.5 (OperaGram O10.1 is 13.2, the only
+// public iOS release so far) format an unknown currency as US dollars
+// ("$2.50") and leave the button dead without StoreKit, so they keep getting
+// no options.
+func mobilePremiumStarsOptionsSupported(ctx context.Context) bool {
+	switch ClientTypeFrom(ctx) {
+	case ClientTypeAndroid:
+		return true
+	case ClientTypeIOS:
+		info, _ := ClientInfoFrom(ctx)
+		return appVersionAtLeast(info.AppVersion, 13, 5)
+	default:
+		return false
+	}
+}
+
+// appVersionAtLeast compares the leading "major.minor" of an app version
+// such as "13.5" or "13.5.1 (31234)".
+func appVersionAtLeast(version string, major, minor int) bool {
+	version = strings.TrimSpace(version)
+	if end := strings.IndexFunc(version, func(c rune) bool { return (c < '0' || c > '9') && c != '.' }); end >= 0 {
+		version = version[:end]
+	}
+	parts := strings.Split(version, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	gotMajor, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return false
+	}
+	gotMinor, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return false
+	}
+	return gotMajor > major || (gotMajor == major && gotMinor >= minor)
 }
 
 func premiumPaymentErr(err error) error {
@@ -279,7 +455,7 @@ func premiumPaymentErr(err error) error {
 		return starsFormAmountMismatchErr()
 	case err == domain.ErrPremiumInvoiceAlreadyPaid:
 		return tgerr.New(400, "INVOICE_ALREADY_PAID")
-	case err == domain.ErrStarsInsufficient:
+	case err == domain.ErrStarsInsufficient, errors.Is(err, domain.ErrStarsPaidOnly):
 		return balanceTooLowErr()
 	default:
 		if until, ok := err.(domain.PremiumSubscriptionActiveError); ok {

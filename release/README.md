@@ -70,7 +70,9 @@ operagram-ctl(.exe)        process control CLI -- start.sh/.bat just wraps it
 start.sh / start.bat       the launcher you actually run
 .env.example               config template (operagram-ctl copies from this)
 data/langpack/              language pack strings shipped with every install
-data/sticker-seed/          default sticker packs seeded on first start
+data/system-pack/           system pack: animated emoji, dice, reactions,
+                            message effects (imported at every start)
+data/premium-promo/         the Premium screen's promo videos
 data/pgcache/                pre-bundled built-in PostgreSQL binaries (its first
                             start needs no network access)
 deploy/docker-compose.yml  optional: PostgreSQL + MinIO in Docker, for anyone
@@ -79,25 +81,21 @@ deploy/docker-compose.yml  optional: PostgreSQL + MinIO in Docker, for anyone
 
 ## Updating
 
-This archive has no git history, so `operagram-ctl update` doesn't apply
-here -- download the next release archive instead, and copy your `.env` and
-`data/` (except `data/pgcache`) into it. Stop the old one first.
-
-## Updating
-
-The admin panel shows **Update available: O9** in the sidebar when a newer
+The admin panel shows **Update available** in the sidebar when a newer
 release is published (it asks GitHub once a day; set `TELESRV_UPDATE_CHECK=false`
-in `.env` to switch that off). It only tells you -- an archive install has no
-git checkout, so the panel's Update button and `operagram-ctl update` have
-nothing to pull. To update:
+in `.env` to switch that off). Press **Update** there, or run
+`operagram-ctl update`: the server downloads the release archive for your
+platform from GitHub, checks it against the SHA-256 digest GitHub publishes
+for it, and replaces only what a release ships -- `bin/`, `operagram-ctl`,
+`.env.example`, `README.md`, the start scripts, `deploy/docker-compose.yml`,
+`data/langpack`, `data/system-pack`, `data/premium-promo` and `data/pgcache`. Your `.env`, the
+database and uploaded media are never touched. The server and the admin
+panel then restart on the new version; database migrations run on their own
+at start. The new `operagram-ctl` itself is used the next time you start it.
 
-1. Stop the server (`Ctrl+C`, or `./start.sh stop` from another terminal).
-2. Download the archive for your platform from the release page and unpack it
-   over a *copy* of the install, or next to it.
-3. Copy your `.env` and the `data/` folder (the built-in PostgreSQL, uploaded
-   media and keys live there) into the new folder -- or, simpler, replace only
-   `operagram-ctl` and the `bin/` folder in your existing install.
-4. Start it again. Database migrations run on their own at start.
+To update by hand instead: stop the server, download the archive for your
+platform from the release page, and replace `operagram-ctl` and the `bin/`
+folder in your existing install.
 
 Keep a copy of `data/` before updating.
 

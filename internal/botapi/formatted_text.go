@@ -207,18 +207,18 @@ func parseBotAPIHTML(input string) (string, []domain.MessageEntity, error) {
 				return "", nil, err
 			}
 			if !closing {
-				frame, frameErr := botAPIHTMLFrame(tag, attrs, booleans, out.utf16, out.byteLen())
+				frame, frameErr := botAPIHTMLFrame(tag, attrs, booleans, out.utf16, out.byteLen(), i)
 				if frameErr != nil {
 					return "", nil, frameErr
 				}
 				stack = append(stack, frame)
 			} else {
 				if len(stack) == 0 {
-					return "", nil, parseEntityError("unexpected end tag at byte offset %d", i)
+					return "", nil, parseEntityError("Unexpected end tag at byte offset %d", i)
 				}
 				frame := stack[len(stack)-1]
 				if tag != "" && tag != frame.tag {
-					return "", nil, parseEntityError("unmatched end tag at byte offset %d, expected </%s>, found </%s>", i, frame.tag, tag)
+					return "", nil, parseEntityError("Unmatched end tag at byte offset %d, expected \"</%s>\", found \"</%s>\"", i, frame.tag, tag)
 				}
 				stack = stack[:len(stack)-1]
 				length := out.utf16 - frame.offset
@@ -243,6 +243,15 @@ func parseBotAPIHTML(input string) (string, []domain.MessageEntity, error) {
 						if ok {
 							entities = append(entities, resolved)
 						}
+					case "code":
+						if len(entities) > 0 && frame.language != "" {
+							last := &entities[len(entities)-1]
+							if last.Type == domain.MessageEntityPre && last.Offset == frame.offset && last.Length == length {
+								last.Language = frame.language
+								break
+							}
+						}
+						entities = append(entities, entity)
 					case "pre":
 						if len(entities) > 0 {
 							last := &entities[len(entities)-1]
@@ -268,7 +277,7 @@ func parseBotAPIHTML(input string) (string, []domain.MessageEntity, error) {
 		}
 	}
 	if len(stack) > 0 {
-		return "", nil, parseEntityError("can't find end tag corresponding to start tag <%s>", stack[len(stack)-1].tag)
+		return "", nil, parseEntityError("Can't find end tag corresponding to start tag \"%s\"", stack[len(stack)-1].tag)
 	}
 	for i := range entities {
 		if entities[i].Type == domain.MessageEntityCode {
@@ -284,7 +293,7 @@ func parseBotAPIHTML(input string) (string, []domain.MessageEntity, error) {
 // tags must fail before a message state transition.
 func scanBotAPIHTMLTag(input string, start int) (closing bool, tag string, attrs map[string]string, booleans map[string]bool, next int, err error) {
 	if start < 0 || start >= len(input) || input[start] != '<' {
-		return false, "", nil, nil, start, parseEntityError("invalid tag at byte offset %d", start)
+		return false, "", nil, nil, start, parseEntityError("Unclosed start tag at byte offset %d", start)
 	}
 	i := start + 1
 	if i < len(input) && input[i] == '/' {
@@ -296,14 +305,18 @@ func scanBotAPIHTMLTag(input string, start int) (closing bool, tag string, attrs
 		i++
 	}
 	if i >= len(input) {
-		return false, "", nil, nil, start, parseEntityError("unclosed tag at byte offset %d", start)
+		if closing {
+			return false, "", nil, nil, start, parseEntityError("Unclosed end tag at byte offset %d", start)
+		}
+		return false, "", nil, nil, start, parseEntityError("Unclosed start tag at byte offset %d", start)
 	}
 	if i == nameStart && !closing {
-		return false, "", nil, nil, start, parseEntityError("empty tag at byte offset %d", start)
+		return false, "", nil, nil, start, parseEntityError("Unsupported start tag \"\" at byte offset %d", start)
 	}
 	tag = strings.ToLower(input[nameStart:i])
-	if tag != "" && !supportedBotAPIHTMLTag(tag) {
-		return false, "", nil, nil, start, parseEntityError("unsupported tag %q at byte offset %d", tag, start)
+	// An unknown end tag is reported as unexpected/unmatched by the caller.
+	if !closing && tag != "" && !supportedBotAPIHTMLTag(tag) {
+		return false, "", nil, nil, start, parseEntityError("Unsupported start tag \"%s\" at byte offset %d", tag, start)
 	}
 	attrs = make(map[string]string)
 	booleans = make(map[string]bool)
@@ -312,7 +325,7 @@ func scanBotAPIHTMLTag(input string, start int) (closing bool, tag string, attrs
 			i++
 		}
 		if i >= len(input) || input[i] != '>' {
-			return false, "", nil, nil, start, parseEntityError("unclosed end tag at byte offset %d", start)
+			return false, "", nil, nil, start, parseEntityError("Unclosed end tag at byte offset %d", start)
 		}
 		return true, tag, attrs, booleans, i + 1, nil
 	}
@@ -321,27 +334,27 @@ func scanBotAPIHTMLTag(input string, start int) (closing bool, tag string, attrs
 			i++
 		}
 		if i >= len(input) {
-			return false, "", nil, nil, start, parseEntityError("unclosed start tag <%s>", tag)
+			return false, "", nil, nil, start, parseEntityError("Unclosed start tag \"%s\" at byte offset %d", tag, start)
 		}
 		if input[i] == '>' {
 			return false, tag, attrs, booleans, i + 1, nil
 		}
 		if input[i] == '/' {
-			return false, "", nil, nil, start, parseEntityError("self-closing tag <%s/> is unsupported", tag)
+			return false, "", nil, nil, start, parseEntityError("Empty attribute name in the tag \"%s\" at byte offset %d", tag, start)
 		}
 		attributeStart := i
 		for i < len(input) && !isHTMLSpace(input[i]) && !strings.ContainsRune("=>/\"'", rune(input[i])) {
 			i++
 		}
 		if i == attributeStart {
-			return false, "", nil, nil, start, parseEntityError("empty attribute name in tag <%s>", tag)
+			return false, "", nil, nil, start, parseEntityError("Empty attribute name in the tag \"%s\" at byte offset %d", tag, start)
 		}
 		name := strings.ToLower(input[attributeStart:i])
 		for i < len(input) && isHTMLSpace(input[i]) {
 			i++
 		}
 		if i >= len(input) {
-			return false, "", nil, nil, start, parseEntityError("unclosed start tag <%s>", tag)
+			return false, "", nil, nil, start, parseEntityError("Unclosed start tag \"%s\" at byte offset %d", tag, start)
 		}
 		if input[i] != '=' {
 			booleans[name] = true
@@ -352,7 +365,7 @@ func scanBotAPIHTMLTag(input string, start int) (closing bool, tag string, attrs
 			i++
 		}
 		if i >= len(input) {
-			return false, "", nil, nil, start, parseEntityError("unclosed attribute %q", name)
+			return false, "", nil, nil, start, parseEntityError("Unclosed start tag \"%s\" at byte offset %d", tag, start)
 		}
 		var raw string
 		if input[i] == '\'' || input[i] == '"' {
@@ -363,7 +376,7 @@ func scanBotAPIHTMLTag(input string, start int) (closing bool, tag string, attrs
 				i++
 			}
 			if i >= len(input) {
-				return false, "", nil, nil, start, parseEntityError("unclosed attribute %q", name)
+				return false, "", nil, nil, start, parseEntityError("Unclosed start tag \"%s\" at byte offset %d", tag, start)
 			}
 			raw = input[valueStart:i]
 			i++
@@ -373,7 +386,7 @@ func scanBotAPIHTMLTag(input string, start int) (closing bool, tag string, attrs
 				i++
 			}
 			if i == valueStart || (i < len(input) && !isHTMLSpace(input[i]) && input[i] != '>') {
-				return false, "", nil, nil, start, parseEntityError("invalid unquoted attribute %q", name)
+				return false, "", nil, nil, start, parseEntityError("Unexpected end of name token at byte offset %d", valueStart)
 			}
 			raw = strings.ToLower(input[valueStart:i])
 		}
@@ -385,7 +398,7 @@ func scanBotAPIHTMLTag(input string, start int) (closing bool, tag string, attrs
 	}
 }
 
-func botAPIHTMLFrame(tag string, attrs map[string]string, booleans map[string]bool, offset, outputByte int) (htmlEntityFrame, error) {
+func botAPIHTMLFrame(tag string, attrs map[string]string, booleans map[string]bool, offset, outputByte, start int) (htmlEntityFrame, error) {
 	frame := htmlEntityFrame{tag: tag, offset: offset, outputByte: outputByte}
 	switch tag {
 	case "b", "strong":
@@ -400,7 +413,7 @@ func botAPIHTMLFrame(tag string, attrs map[string]string, booleans map[string]bo
 		frame.typ = domain.MessageEntitySpoiler
 	case "span":
 		if attrs["class"] != "tg-spoiler" {
-			return htmlEntityFrame{}, parseEntityError("tag <span> must have class \"tg-spoiler\"")
+			return htmlEntityFrame{}, parseEntityError("Tag \"span\" must have class \"tg-spoiler\" at byte offset %d", start)
 		}
 		frame.typ = domain.MessageEntitySpoiler
 	case "a":
@@ -420,7 +433,7 @@ func botAPIHTMLFrame(tag string, attrs map[string]string, booleans map[string]bo
 		frame.typ = domain.MessageEntityCustomEmoji
 		id, err := strconv.ParseInt(attrs["emoji-id"], 10, 64)
 		if err != nil || id <= 0 {
-			return htmlEntityFrame{}, parseEntityError("invalid custom emoji identifier")
+			return htmlEntityFrame{}, parseEntityError("Invalid custom emoji identifier specified")
 		}
 		frame.documentID = id
 	case "tg-time":
@@ -441,7 +454,7 @@ func botAPIHTMLFrame(tag string, attrs map[string]string, booleans map[string]bo
 		frame.longDate = formatted.LongDate
 		frame.dayOfWeek = formatted.DayOfWeek
 	default:
-		return htmlEntityFrame{}, parseEntityError("unsupported tag <%s>", tag)
+		return htmlEntityFrame{}, parseEntityError("Unsupported start tag \"%s\" at byte offset %d", tag, start)
 	}
 	return frame, nil
 }
@@ -488,34 +501,52 @@ func decodeBotAPIHTMLString(input string) (string, error) {
 }
 
 func decodeBotAPIHTMLEntity(input string, start int) (string, int, error) {
-	endRelative := strings.IndexByte(input[start:], ';')
-	if endRelative < 0 {
-		return "&", start + 1, nil
+	// TDLib scans the reference's name or digits first; a trailing semicolon
+	// is optional. Do not consume the next text character or HTML tag.
+	end := start + 1
+	var decoded string
+	if end < len(input) && input[end] == '#' {
+		end++
+		base := 10
+		if end < len(input) && (input[end] == 'x' || input[end] == 'X') {
+			base = 16
+			end++
+		}
+		digitsStart := end
+		for end < len(input) {
+			c := input[end]
+			if c >= '0' && c <= '9' || base == 16 && (c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				end++
+				continue
+			}
+			break
+		}
+		value, err := strconv.ParseInt(input[digitsStart:end], base, 32)
+		if err != nil || value <= 0 || value > utf8.MaxRune || value >= 0xd800 && value <= 0xdfff {
+			return "&", start + 1, nil
+		}
+		decoded = string(rune(value))
+	} else {
+		for end < len(input) && (input[end] >= 'a' && input[end] <= 'z' || input[end] >= 'A' && input[end] <= 'Z') {
+			end++
+		}
+		switch input[start+1 : end] {
+		case "lt":
+			decoded = "<"
+		case "gt":
+			decoded = ">"
+		case "amp":
+			decoded = "&"
+		case "quot":
+			decoded = "\""
+		default:
+			return "&", start + 1, nil
+		}
 	}
-	end := start + endRelative
-	name := input[start+1 : end]
-	switch name {
-	case "lt":
-		return "<", end + 1, nil
-	case "gt":
-		return ">", end + 1, nil
-	case "amp":
-		return "&", end + 1, nil
-	case "quot":
-		return "\"", end + 1, nil
+	if end < len(input) && input[end] == ';' {
+		end++
 	}
-	if !strings.HasPrefix(name, "#") {
-		return "&", start + 1, nil
-	}
-	base, digits := 10, name[1:]
-	if strings.HasPrefix(digits, "x") || strings.HasPrefix(digits, "X") {
-		base, digits = 16, digits[1:]
-	}
-	value, err := strconv.ParseInt(digits, base, 32)
-	if err != nil || value <= 0 || value > utf8.MaxRune || value >= 0xd800 && value <= 0xdfff {
-		return "&", start + 1, nil
-	}
-	return string(rune(value)), end + 1, nil
+	return decoded, end, nil
 }
 
 func parseBotAPIMarkdown(input string) (string, []domain.MessageEntity, error) {

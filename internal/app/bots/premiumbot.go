@@ -3,6 +3,7 @@ package bots
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,18 +13,40 @@ import (
 
 const premiumBotHistoryLimit = 10
 
+// premiumBotInvoicePause spaces out the invoice burst. Desktop clients that
+// receive several bot messages within a few milliseconds can leave one of them
+// out of the open chat until restart (the message is stored and delivered, but
+// tdesktop skips it as "already in blocks"). A short pause avoids that race.
+var premiumBotInvoicePause = 400 * time.Millisecond
+
+// pausePremiumBotReply waits premiumBotInvoicePause unless ctx ends first.
+func pausePremiumBotReply(ctx context.Context) bool {
+	if premiumBotInvoicePause <= 0 {
+		return true
+	}
+	t := time.NewTimer(premiumBotInvoicePause)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 func premiumBotHelpText() string {
 	return "Buy " + branding.ProductName() + " Premium for yourself or as a gift. All prices are in " + branding.StarsName() + ".\n\n" +
-		"/premium - see available plans\n" +
+		"/menu - open the menu\n" +
+		"/premium - buy Premium for yourself\n" +
 		"/status - check your current Premium status\n" +
 		"/history - your last Premium purchases\n" +
 		"/gift - how to gift Premium to someone\n" +
 		"/claim - claim your free monthly " + branding.StarsName() + "\n" +
-		"/help - show this message"
+		"/help - about this bot"
 }
 
 func premiumBotGiftText() string {
-	return "To gift " + branding.ProductName() + " Premium, open the recipient's profile and choose \"Gift Premium\", or use Settings → Premium → Gift Premium in the app. Delivery and payment happen there -- this chat is for information only."
+	return "To gift " + branding.ProductName() + " Premium, open the recipient's profile and choose \"Gift Premium\", or use Settings → Premium → Gift Premium in the app. Delivery and payment happen there."
 }
 
 // NotifyStarsGrantWithheld satisfies stars.AntiAbuseNotifier: it's called
@@ -48,11 +71,10 @@ func (s *Service) NotifyStarsGrantWithheld(ctx context.Context, userID int64) {
 }
 
 // respondAsPremium answers a private message to the built-in @premiumbot.
-// Unlike @Stickers/@BotFather, this bot has no stateful multi-step flow: the
-// server has no invoice-message media type to send a buyable card into a
-// chat (that infrastructure doesn't exist here), so every command answers
-// with plain text and points at the app's own working Settings -> Premium
-// purchase/gift UI rather than pretending to replicate it in chat.
+// The bot is an inline-button menu (premiumbot_menu.go): /start, /menu and any
+// unrecognised text open the main menu, and the slash commands open the
+// matching menu page as a new message. /premium keeps posting the invoices
+// directly.
 func (s *Service) respondAsPremium(userID int64, msg domain.Message) {
 	mu := s.serviceBotReplyLock(domain.PremiumBotUserID, userID)
 	mu.Lock()
@@ -61,27 +83,142 @@ func (s *Service) respondAsPremium(userID int64, msg domain.Message) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	reply := func(r botReply) { s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, r) }
 	cmd, ok := parseBotCommand(strings.TrimSpace(msg.Body))
 	if !ok {
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: premiumBotHelpText()})
+		// After "Find a username" the next plain message is the name.
+		if s.usernameFindArmed(ctx, userID) {
+			if s.usernameSalesOpen() {
+				reply(s.premiumUsernameQuery(ctx, userID, msg.Body))
+				return
+			}
+			s.clearPremiumState(ctx, userID)
+		}
+		reply(s.premiumMainMenu(ctx, userID))
 		return
 	}
+	// Any command leaves the "send me a username" step.
+	leftFind := s.clearPremiumState(ctx, userID)
 	switch cmd {
-	case "start", "help":
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: premiumBotHelpText()})
-	case "premium":
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: s.premiumBotPlansText(ctx)})
+	case "cancel":
+		if leftFind && s.usernameSalesOpen() {
+			reply(s.premiumUsernamesPage())
+			return
+		}
+		reply(s.premiumMainMenu(ctx, userID))
+	case "start":
+		// Settings → Premium → Subscribe opens this chat with /start <ref>
+		// (appconfig premium_bot_username): answer that deep link with the
+		// plans, one tap from paying. A bare /start opens the main menu.
+		// The mobile Premium page's options carry /start buy_<months> (see
+		// rpc premiumMobileStarsPeriodOptions): post that plan's invoice.
+		if arg := premiumBotCommandArgument(msg.Body); arg != "" {
+			if months, ok := premiumBotStartPlanMonths(arg); ok {
+				s.sendPremiumBotInvoices(ctx, userID, months)
+				return
+			}
+			reply(s.premiumBuyPage(ctx))
+			return
+		}
+		reply(s.premiumMainMenu(ctx, userID))
+	case "menu":
+		reply(s.premiumMainMenu(ctx, userID))
+	case "help", "about":
+		reply(s.premiumAboutPage())
+	case "premium", "buy":
+		months, _ := strconv.Atoi(premiumBotCommandArgument(msg.Body))
+		s.sendPremiumBotInvoices(ctx, userID, months)
 	case "status":
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: s.premiumBotStatusText(ctx, userID)})
+		reply(s.premiumStatusPage(ctx, userID))
 	case "history":
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: s.premiumBotHistoryText(ctx, userID)})
+		reply(s.premiumHistoryPage(ctx, userID))
 	case "gift":
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: premiumBotGiftText()})
+		reply(s.premiumGiftPage())
 	case "claim":
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: s.premiumBotClaimText(ctx, userID)})
+		reply(s.premiumClaimPage(ctx, userID))
 	default:
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: "Unrecognized command. Send /help for a list of commands."})
+		reply(s.premiumMainMenu(ctx, userID))
 	}
+}
+
+// sendPremiumBotInvoices posts one payable invoice per enabled plan (or only
+// the plan of the given length). Paying it is the Premium checkout keyed by
+// inputInvoiceMessage, which re-prices it from the current catalog.
+func (s *Service) sendPremiumBotInvoices(ctx context.Context, userID int64, months int) {
+	if s.premium == nil {
+		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: s.premiumBotPlansText(ctx)})
+		return
+	}
+	plans, err := s.premium.Plans(ctx)
+	if err != nil {
+		plans = nil
+	}
+	sent := 0
+	for _, plan := range plans {
+		if !plan.Enabled || !plan.Valid() || (months > 0 && plan.Months != months) {
+			continue
+		}
+		if !pausePremiumBotReply(ctx) {
+			return
+		}
+		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, premiumBotInvoice(plan))
+		sent++
+	}
+	if sent == 0 {
+		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: s.premiumBotPlansText(ctx)})
+	}
+}
+
+func premiumBotInvoice(plan domain.PremiumPlan) botReply {
+	label := strings.TrimSpace(plan.Label)
+	if label == "" {
+		label = fmt.Sprintf("%d months", plan.Months)
+	}
+	invoice := &domain.PremiumInvoice{
+		Kind:         domain.PremiumPurchaseSelf,
+		Months:       plan.Months,
+		DurationDays: plan.DurationDays,
+		AmountStars:  plan.AmountStars,
+		PlanVersion:  plan.Version,
+		Title:        branding.ProductName() + " Premium — " + label,
+		Description: fmt.Sprintf("%d days of %s Premium for %d %s.",
+			plan.DurationDays, branding.ProductName(), plan.AmountStars, branding.StarsName()),
+		StartParam: fmt.Sprintf("buy_%d", plan.Months),
+	}
+	return botReply{
+		Media: &domain.MessageMedia{Kind: domain.MessageMediaKindInvoice, PremiumInvoice: invoice},
+		ReplyMarkup: &domain.MessageReplyMarkup{
+			Type: domain.MessageReplyMarkupInline,
+			Inline: [][]domain.MarkupButton{{{
+				Type:  domain.MarkupButtonBuy,
+				Text:  fmt.Sprintf("Pay %d %s", plan.AmountStars, branding.StarsName()),
+				Style: domain.MarkupButtonStyleSuccess,
+			}}},
+		},
+	}
+}
+
+// premiumBotStartPlanMonths reads the plan length of a "buy_<months>" start
+// parameter.
+func premiumBotStartPlanMonths(arg string) (int, bool) {
+	rest, ok := strings.CutPrefix(arg, "buy_")
+	if !ok {
+		return 0, false
+	}
+	months, err := strconv.Atoi(rest)
+	if err != nil || months <= 0 {
+		return 0, false
+	}
+	return months, true
+}
+
+// premiumBotCommandArgument returns the text after the command word.
+func premiumBotCommandArgument(body string) string {
+	body = strings.TrimSpace(body)
+	if i := strings.IndexAny(body, " \t\n"); i >= 0 {
+		return strings.TrimSpace(body[i+1:])
+	}
+	return ""
 }
 
 func (s *Service) premiumBotPlansText(ctx context.Context) string {
@@ -101,23 +238,8 @@ func (s *Service) premiumBotPlansText(ctx context.Context) string {
 		}
 		fmt.Fprintf(&b, "• %s — %d %s\n", label, plan.AmountStars, branding.StarsName())
 	}
-	b.WriteString("\nOpen Settings → Premium in the app to subscribe or gift one of these plans.")
+	b.WriteString("\nSend /premium to buy one of these plans, or gift one from the recipient's profile.")
 	return b.String()
-}
-
-func (s *Service) premiumBotStatusText(ctx context.Context, userID int64) string {
-	if s.users == nil {
-		return "Could not check your Premium status right now."
-	}
-	user, found, err := s.users.ByID(ctx, userID)
-	if err != nil || !found {
-		return "Could not check your Premium status right now."
-	}
-	if user.PremiumUntil > 0 && int64(user.PremiumUntil) > s.now().Unix() {
-		until := time.Unix(int64(user.PremiumUntil), 0).UTC().Format("2006-01-02")
-		return fmt.Sprintf("You have Premium until %s (UTC).", until)
-	}
-	return "You do not have an active Premium subscription. Send /premium to see available plans."
 }
 
 func (s *Service) premiumBotClaimText(ctx context.Context, userID int64) string {
@@ -150,7 +272,7 @@ func (s *Service) premiumBotHistoryText(ctx context.Context, userID int64) strin
 		return "Could not load your purchase history right now."
 	}
 	if len(entitlements) == 0 {
-		return "You have no Premium purchases yet. Send /premium to see available plans."
+		return "You have no Premium purchases yet. Tap 💎 Buy Premium in the /menu to see the plans."
 	}
 	var b strings.Builder
 	b.WriteString("Your last Premium entitlements:\n\n")

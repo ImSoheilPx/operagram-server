@@ -9,6 +9,7 @@ import (
 	"github.com/owpengram/owpengram-td/tlprofile"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/geoip"
 	"telesrv/internal/sfu"
 	"telesrv/internal/store"
 	"telesrv/internal/turnsrv"
@@ -382,6 +383,13 @@ type BotsService interface {
 	DeleteRequestedWebViewButton(ctx context.Context, botUserID, userID int64, reqID string) error
 	SetBotEmojiStatusPermission(ctx context.Context, botUserID, userID int64, allowed bool) error
 	BotEmojiStatusPermission(ctx context.Context, botUserID, userID int64) (bool, error)
+
+	// Bot XTR invoices. The stored row is the settlement authority: in this
+	// layer payments.sendPaymentForm carries no purpose, so the price is
+	// resolved from the invoice instead of the request.
+	CreateBotInvoice(ctx context.Context, invoice domain.BotInvoice) (domain.BotInvoice, error)
+	BotInvoiceByMessage(ctx context.Context, botUserID, chatID int64, messageID int) (domain.BotInvoice, bool, error)
+	BotInvoiceByCharge(ctx context.Context, chargeID string) (domain.BotInvoice, bool, error)
 	PutWebViewCustomMethodQuery(ctx context.Context, botUserID, userID int64, method, paramsJSON string) (domain.BotWebViewCustomMethodQuery, error)
 }
 
@@ -407,7 +415,7 @@ type ServiceBotCallbacks interface {
 }
 
 // ServiceBotInlineResults answers messages.getInlineBotResults for built-in
-// bots that run inside this process (@gif); app/bots implements it.
+// bots that run inside this process (@gif, @geo); app/bots implements it.
 //
 // Same rationale as ServiceBotCallbacks above: an internal bot has no MTProto
 // session to receive updateBotInlineQuery and no Bot API consumer to drain the
@@ -426,7 +434,9 @@ type ServiceBotCallbacks interface {
 // for.
 type ServiceBotInlineResults interface {
 	HandlesInlineBot(botUserID int64) bool
-	OnInlineQuery(ctx context.Context, botUserID, userID int64, query, offset string) (domain.BotInlineResults, bool, error)
+	// geo is the location the client attached to the query (nil when none):
+	// the @geo venue search lists places around it.
+	OnInlineQuery(ctx context.Context, botUserID, userID int64, query, offset string, geo *domain.MessageGeoPoint) (domain.BotInlineResults, bool, error)
 }
 
 // UserIdentityService 是 UsersService 的资料扩展能力，用于 username/phone 解析。
@@ -717,6 +727,45 @@ type PrivateNoForwardsService interface {
 	TogglePrivateNoForwards(ctx context.Context, userID int64, req domain.TogglePrivateNoForwardsRequest) (domain.TogglePrivateNoForwardsResult, error)
 }
 
+// PrivateChatWallpaperService is the optional MessagesService capability
+// behind messages.setChatWallPaper on a user peer and the userFull.wallpaper
+// projection.
+type PrivateChatWallpaperService interface {
+	GetPrivateChatWallpaper(ctx context.Context, userID, peerUserID int64) (domain.PrivateChatWallpaperState, error)
+	SetPrivateChatWallpaper(ctx context.Context, userID int64, req domain.SetPrivateChatWallpaperRequest) (domain.SetPrivateChatWallpaperResult, error)
+}
+
+// WallpaperFilesService is the optional FilesService capability behind
+// account.uploadWallPaper: it stores the uploaded JPEG/PNG as the wallpaper's
+// image document with its thumbnail (see internal/app/files).
+type WallpaperFilesService interface {
+	CreateWallpaperDocumentFromUpload(ctx context.Context, file domain.UploadedFileRef, mimeType string) (domain.Document, error)
+}
+
+// UserWallpaperService keeps user-uploaded wallpapers and each user's saved
+// list (internal/app/wallpapers). Catalog wallpapers never reach it.
+type UserWallpaperService interface {
+	Create(ctx context.Context, ownerUserID int64, doc domain.Document, settings domain.WallpaperSettings, forChat bool) (domain.UserWallpaper, error)
+	Resolve(ctx context.Context, ref domain.UserWallpaperRef) (domain.UserWallpaper, bool, error)
+	Save(ctx context.Context, userID, wallpaperID int64, settings domain.WallpaperSettings) error
+	Unsave(ctx context.Context, userID, wallpaperID int64) error
+	ListSaved(ctx context.Context, userID int64) ([]domain.SavedUserWallpaper, error)
+	Reset(ctx context.Context, userID int64) error
+}
+
+// WallpaperGalleryService is the server's operator-edited wallpaper gallery
+// (internal/app/wallpapers.Gallery): the catalog part of
+// account.getWallPapers and the archive that keeps every catalog wallpaper
+// ever shipped, and every hidden or deleted one, resolvable.
+type WallpaperGalleryService interface {
+	// Listed returns the gallery's listed wallpapers in order;
+	// customized=false means "the embedded default catalog".
+	Listed(ctx context.Context) (customized bool, list []domain.GalleryWallpaper, err error)
+	// Resolve finds a stored wallpaper in any state by (ID, AccessHash) or
+	// slug/alias.
+	Resolve(ctx context.Context, ref domain.UserWallpaperRef) (wp domain.GalleryWallpaper, found, customized bool, err error)
+}
+
 // TranslationService owns read-only translation and the durable per-account
 // peer preference. It only exposes domain values to the RPC edge.
 type TranslationService interface {
@@ -781,6 +830,10 @@ type ChannelsService interface {
 	JoinChannel(ctx context.Context, userID, channelID int64, date int) (domain.CreateChannelResult, error)
 	LeaveChannel(ctx context.Context, userID, channelID int64, date int) (domain.CreateChannelResult, error)
 	EditTitle(ctx context.Context, userID int64, req domain.EditChannelTitleRequest) (domain.EditChannelTitleResult, error)
+	// EditFactCheck 写入/删除消息的 Layer 231 事实核查标签；空文本表示删除。
+	EditFactCheck(ctx context.Context, userID int64, req domain.EditFactCheckRequest) (domain.EditFactCheckResult, error)
+	// GetFactChecks 批量读取消息的事实核查标签。
+	GetFactChecks(ctx context.Context, userID, channelID int64, messageIDs []int) (domain.FactCheckList, error)
 	SetWallpaper(ctx context.Context, userID int64, req domain.SetChannelWallpaperRequest) (domain.SetChannelWallpaperResult, error)
 	EditAbout(ctx context.Context, userID int64, req domain.EditChannelAboutRequest) (domain.Channel, error)
 	EditAdmin(ctx context.Context, userID int64, req domain.EditChannelAdminRequest) (domain.EditChannelAdminResult, error)
@@ -994,10 +1047,15 @@ type FilesService interface {
 	// getWebPagePreview 已解析过，则 echo 直接带 done 卡片（与官方一致），不依赖异步换卡。
 	LookupWebPage(ctx context.Context, rawURL string) (domain.MessageWebPage, bool)
 	CreateAvatarFromUpload(ctx context.Context, file domain.UploadedFileRef) (domain.Photo, error)
+	// EnsureAvatarPhoto returns photo unchanged when it already has 'a'/'c'
+	// sizes, otherwise a new avatar photo rendered from it (owned by ownerUserID).
+	EnsureAvatarPhoto(ctx context.Context, photo domain.Photo, ownerUserID int64) (domain.Photo, error)
 	CreateAvatarVideoFromUpload(ctx context.Context, file domain.UploadedFileRef, videoStartTs float64) (domain.Photo, error)
 	CreateAvatarVideoMarkupFromUpload(ctx context.Context, file domain.UploadedFileRef, videoStartTs float64, markup domain.PhotoSize) (domain.Photo, error)
 	CreateAvatarMarkup(ctx context.Context, size domain.PhotoSize) (domain.Photo, error)
 	CreateDocumentFromUpload(ctx context.Context, file domain.UploadedFileRef, spec domain.DocumentSpec) (domain.Document, error)
+	// UploadedFileSize sums the stored parts of a completed upload.
+	UploadedFileSize(ctx context.Context, file domain.UploadedFileRef) (int64, error)
 	CreateDocumentFromBytes(ctx context.Context, data []byte, spec domain.DocumentSpec) (domain.Document, error)
 	GetPhoto(ctx context.Context, id int64) (domain.Photo, bool, error)
 	GetDocument(ctx context.Context, id int64) (domain.Document, bool, error)
@@ -1032,6 +1090,17 @@ type AIComposeService interface {
 	DeleteTone(ctx context.Context, userID int64, ref domain.AIComposeToneRef) error
 	GetToneExample(ctx context.Context, userID int64, ref domain.AIComposeToneRef, num int) (domain.AIComposeToneExample, error)
 	Compose(ctx context.Context, req domain.AIComposeRequest) (domain.AIComposeResult, error)
+}
+
+// AIComposeRichService is the optional layer-237 part of AIComposeService:
+// rich compose and per-chat styles. Test doubles of AIComposeService need
+// not implement it; handlers type-assert it.
+type AIComposeRichService interface {
+	ComposeRich(ctx context.Context, req domain.AIComposeRichRequest) ([]string, error)
+	RequirePremium(ctx context.Context, userID int64) error
+	SetChatStyle(ctx context.Context, userID int64, peer domain.Peer, style *domain.AIComposeStyle) error
+	ChatStyles(ctx context.Context, userID int64) (map[domain.Peer]domain.AIComposeStyle, error)
+	ChatStyle(ctx context.Context, userID int64, peer domain.Peer) (domain.AIComposeStyle, bool, error)
 }
 
 // EphemeralService owns Layer 228 short-lived bot/member state. It must never
@@ -1084,6 +1153,14 @@ type ModerationService interface {
 // ordinary Files service.
 type PremiumPromoService interface {
 	PremiumPromo(ctx context.Context) (domain.PremiumPromoCatalog, bool, error)
+}
+
+// CloudFilesService exposes the posts of the cloud files channel
+// (domain.CloudFilesChannelID, @tdhbcfiles) Telegram Desktop downloads its
+// emoji sets and spellchecker dictionaries from. File bytes remain served by
+// upload.getFile through the ordinary Files service.
+type CloudFilesService interface {
+	CloudFilesPosts(ctx context.Context) ([]domain.CloudFilesPost, bool)
 }
 
 // UsernameRegistryService is the collectible (Fragment-style) username registry
@@ -1176,6 +1253,8 @@ type Deps struct {
 	Ephemeral                    EphemeralService
 	EphemeralPush                store.EphemeralPushBroker
 	WelcomeMessages              WelcomeMessageService
+	ChannelStickerSets           ChannelStickerSetService // wave4-misc
+	JoinRequestQueries           JoinRequestQueryService  // wave5-joinq
 	Moderation                   ModerationService
 	Users                        UsersService
 	Usernames                    UsernameRegistryService
@@ -1184,6 +1263,7 @@ type Deps struct {
 	Updates                      UpdatesService
 	BootstrapUpdates             store.BootstrapUpdateJobStore
 	BotAPIUpdates                store.BotAPIUpdateStore
+	BotGuestQueries              store.BotGuestQueryStore // wave5-guest; nil turns guest mode off
 	BotCallbacks                 store.BotCallbackRegistryStore
 	Contacts                     ContactsService
 	Dialogs                      DialogsService
@@ -1195,6 +1275,7 @@ type Deps struct {
 	Communities                  CommunitiesService
 	Files                        FilesService
 	PremiumPromo                 PremiumPromoService
+	CloudFiles                   CloudFilesService
 	Bots                         BotsService
 	ServiceBotCallbacks          ServiceBotCallbacks
 	ServiceBotInlineResults      ServiceBotInlineResults
@@ -1207,11 +1288,37 @@ type Deps struct {
 	LangPack                     LangPackService
 	Sessions                     SessionBinder
 	Inline                       store.InlineRegistryStore
-	Limiter                      RateLimiter
-	Metrics                      Metrics
-	SecretChats                  SecretChatService
-	Passkey                      PasskeyService
-	Themes                       ThemeService
+	// Widgets persists shared bot web-widget definitions (Layer 233). When nil,
+	// widget authoring and editWidgetData return NOT_IMPLEMENTED, while
+	// getWidgetPublicData and query routing fall back to per-message data.
+	// Widget queries use the process-local registry (single node, no Redis).
+	Widgets store.WidgetStore
+	// Feed persists the news feed (Layer 235-237): news-only channel
+	// subscriptions (channel.in_news), feed settings, read mark and hidden
+	// channels. When nil the feed methods answer with empty/default results.
+	Feed        store.FeedStore
+	Limiter     RateLimiter
+	Metrics     Metrics
+	SecretChats SecretChatService
+	// MainTabs stores account/channel setMainProfileTab; nil keeps the default tab.
+	MainTabs MainTabStore
+	// Transcriptions runs voice-message speech-to-text (app/transcription);
+	// nil keeps messages.transcribeAudio failing with TRANSCRIPTION_FAILED.
+	Transcriptions TranscriptionService
+	// TranscribeTrials counts the weekly voice-to-text trial of accounts
+	// without Premium; nil leaves non-premium accounts without a trial.
+	TranscribeTrials store.TranscribeTrialStore
+	Passkey          PasskeyService
+	Themes           ThemeService
+	// UserWallpapers keeps account.uploadWallPaper wallpapers and the saved
+	// list; nil leaves only the catalog (uploadWallPaper NOT_IMPLEMENTED).
+	UserWallpapers UserWallpaperService
+	// WallpaperGallery is the operator-edited gallery; nil serves the
+	// embedded default catalog only.
+	WallpaperGallery WallpaperGalleryService
+	// GeoIP resolves a session IP into the country/region text of
+	// account.getAuthorizations; nil keeps the "Unknown" placeholder.
+	GeoIP geoip.Resolver
 	// Stars is the local Stars ledger (grant/credit/debit/history). Nil is
 	// valid -- payments.go falls back to the zero-balance compatibility
 	// response when it is unset, same as before this ledger existed.
@@ -1224,9 +1331,17 @@ type Deps struct {
 	// Gifts is the Star Gift catalog/purchase/save/convert flow, also settled
 	// against Stars. Nil is valid, same shape as Premium above.
 	Gifts GiftsService
+	// CryptoPay sells the Top Up / gift Stars packages for crypto through
+	// the server's checkout page (payments_crypto_topup.go). Nil keeps the
+	// dev Stars options (tests).
+	CryptoPay CryptoTopupService
 	// AccountRatings exposes the stored composite account rating projected
 	// into userFull's rating fields. Nil leaves every rating flag unset.
 	AccountRatings AccountRatingService
+	// TranslationChatPremiumOnly keeps whole-chat translation (translateText
+	// with several message ids) for Premium accounts, except in channels
+	// with autotranslation. Single-message translation is always free.
+	TranslationChatPremiumOnly bool
 }
 
 // AccountRatingService exposes the stored composite rating used by the
@@ -1311,10 +1426,16 @@ type GiftsService interface {
 	DropOriginalDetails(ctx context.Context, req domain.StarGiftDropOriginalDetailsRequest) (domain.StarGiftDropOriginalDetailsResult, error)
 	SetNotifications(ctx context.Context, userID, channelID int64, enabled bool) error
 	Withdraw(ctx context.Context, req domain.StarGiftWithdrawalRequest) (domain.StarGiftWithdrawal, error)
+	// DeleteStarGift removes a received gift from the owner's profile
+	// (payments.deleteStarGift, Layer 232).
+	DeleteStarGift(ctx context.Context, req domain.StarGiftDeleteRequest) (domain.StarGiftDeleteResult, error)
 	TonBalance(ctx context.Context, userID int64) (int64, error)
 	TonTransactions(ctx context.Context, userID int64, query domain.StarsTransactionQuery) (domain.TonTransactionPage, error)
 	IssuePurchaseForm(ctx context.Context, form domain.StarGiftPurchaseForm) (domain.StarGiftPurchaseForm, error)
 	ValidatePurchaseForm(ctx context.Context, req domain.StarGiftPurchaseRequest) error
+	// SettledStarGiftPurchase reports a purchase already committed for
+	// req.CommandKey, so a bot-initiated sendGift retry does not charge twice.
+	SettledStarGiftPurchase(ctx context.Context, req domain.StarGiftPurchaseRequest) (domain.StarGiftPurchaseResult, bool, error)
 	Purchase(ctx context.Context, req domain.StarGiftPurchaseRequest) (domain.StarGiftPurchaseResult, error)
 }
 
@@ -1436,4 +1557,14 @@ type PollsService interface {
 	CreatePoll(ctx context.Context, def domain.PollDefinition) error
 	GetPollDefinition(ctx context.Context, pollID int64) (domain.PollDefinition, bool, error)
 	ListPollVotes(ctx context.Context, req domain.PollVotesListRequest) (domain.PollVotesList, error)
+}
+
+// TranscriptionService hands a voice document to the ASR backend: a cached
+// result returns its text, otherwise a pending job is started and its
+// completion is pushed as updateTranscribedAudio(File).
+type TranscriptionService interface {
+	Transcribe(ctx context.Context, userID int64, peer domain.Peer, msgID int, document domain.Document) (domain.TranscriptionResult, error)
+	TranscribeFile(ctx context.Context, userID int64, document domain.Document) (domain.TranscriptionResult, error)
+	SetCompletionHandler(handler func(ctx context.Context, userID int64, peer domain.Peer, msgID int, transcriptionID int64, text string))
+	SetFileCompletionHandler(handler func(ctx context.Context, userID int64, transcriptionID int64, text string))
 }

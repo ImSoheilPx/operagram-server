@@ -15,6 +15,9 @@ func (r *Router) onMessagesExportChatInvite(ctx context.Context, req *tg.Message
 	if r.deps.Channels == nil {
 		return nil, notImplementedErr()
 	}
+	if pricing, ok := req.GetSubscriptionPricing(); ok { // wave3-money
+		return r.exportSubscriptionChatInvite(ctx, req, pricing)
+	}
 	userID, _, err := r.currentUserID(ctx)
 	if err != nil {
 		return nil, internalErr()
@@ -83,6 +86,7 @@ func (r *Router) onMessagesCheckChatInvite(ctx context.Context, hash string) (tg
 	// scam/fake warning) appears only after joining, which is exactly backwards.
 	// Set*, not raw field assignment, so Flags stays consistent before Encode.
 	applyChatInviteModerationFlags(invite, res.Channel)
+	r.applyChatInviteSubscription(ctx, userID, hash, res.Channel, invite) // wave3-money
 	// bot_verification:flags.13 extends the same reasoning one field further: the
 	// third-party mark is part of what identifies the peer, so the preview a
 	// non-member sees has to carry it as well.
@@ -117,6 +121,9 @@ func (r *Router) onMessagesImportChatInvite(ctx context.Context, hash string) (t
 	if err != nil {
 		return nil, internalErr()
 	}
+	if err := r.checkSubscriptionInviteImport(ctx, userID, hash); err != nil { // wave3-money
+		return nil, err
+	}
 	res, err := r.deps.Channels.ImportInvite(ctx, userID, domain.ImportChannelInviteRequest{
 		UserID: userID,
 		Hash:   hash,
@@ -124,7 +131,11 @@ func (r *Router) onMessagesImportChatInvite(ctx context.Context, hash string) (t
 	})
 	if err != nil {
 		if errors.Is(err, domain.ErrInviteRequestSent) && res.Channel.ID != 0 {
+			if out, handled, guardErr := r.guardChatJoinRequest(ctx, userID, res.Channel, hash); handled { // wave5-joinq
+				return out, guardErr
+			}
 			r.pushPendingJoinRequestsToAdmins(ctx, res.Channel)
+			r.botAPIChannelJoinRequested(ctx, userID, res.Channel, hash) // wave2-updates
 		}
 		return nil, channelInviteErr(err)
 	}
@@ -133,6 +144,7 @@ func (r *Router) onMessagesImportChatInvite(ctx context.Context, hash string) (t
 	r.pushChannelUpdates(ctx, userID, res.Channel.ID, res.Recipients, func(viewerUserID int64) *tg.Updates {
 		return r.channelOperationUpdates(ctx, viewerUserID, res)
 	})
+	r.botAPIChannelMembersJoined(ctx, userID, res, false) // wave2-updates
 	// Layer 227：messages.importChatInvite 返回 messages.ChatInviteJoinResult；
 	// 正常加入即 chatInviteJoinResultOk 包裹本次操作的 updates。
 	return &tg.MessagesChatInviteJoinResultOk{Updates: updates}, nil
@@ -222,6 +234,9 @@ func (r *Router) onMessagesEditExportedChatInvite(ctx context.Context, req *tg.M
 	}
 	if req.ExpireDate < 0 || req.UsageLimit < 0 || len(req.Title) > domain.MaxChannelInviteTitleLength {
 		return nil, limitInvalidErr()
+	}
+	if err := r.checkSubscriptionInviteEdit(ctx, hash, req); err != nil { // wave3-money
+		return nil, err
 	}
 	expireDate, hasExpireDate := req.GetExpireDate()
 	usageLimit, hasUsageLimit := req.GetUsageLimit()
@@ -391,7 +406,9 @@ func createChatInviteMemberIDs(ids []int64, selfUserID int64) []int64 {
 }
 
 func (r *Router) tgExportedChannelInvite(invite domain.ChannelInvite) tg.ExportedChatInviteClass {
-	return tgExportedChannelInvite(invite, r.cfg.PublicBaseURL)
+	out := tgExportedChannelInvite(invite, r.cfg.PublicBaseURL)
+	r.applyInviteSubscriptionPricing(out, invite) // wave3-money
+	return out
 }
 
 func tgExportedChannelInvite(invite domain.ChannelInvite, publicBaseURL string) tg.ExportedChatInviteClass {
@@ -459,6 +476,9 @@ func channelInviteHashFromLink(link string) (string, error) {
 }
 
 func channelInviteErr(err error) error {
+	if limitErr := premiumLimitErr(err); limitErr != nil {
+		return limitErr
+	}
 	switch {
 	case errors.Is(err, domain.ErrInviteHashEmpty):
 		return tgerr400("INVITE_HASH_EMPTY")

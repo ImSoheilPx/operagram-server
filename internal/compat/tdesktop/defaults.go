@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	appConfigHash     = 19 // app config 内容变更时必须递增，否则缓存端只会收到 notModified。
+	appConfigHash     = 20 // app config 内容变更时必须递增，否则缓存端只会收到 notModified。
 	countriesListHash = 1
 	timezonesListHash = 1
 )
@@ -31,7 +31,11 @@ func readMarkAppConfig(mapboxToken string) *tg.JSONObject {
 		{Key: "chat_read_mark_expire_period", Value: &tg.JSONNumber{Value: 604800}},
 		{Key: "pm_read_date_expire_period", Value: &tg.JSONNumber{Value: 604800}},
 		{Key: "quote_length_max", Value: &tg.JSONNumber{Value: 1024}},
-		{Key: "telegram_antispam_group_size_min", Value: &tg.JSONNumber{Value: 200}},
+		// No anti-spam engine runs here (channels.toggleAntiSpam only stores
+		// the flag), so the "Aggressive Anti-Spam" switch is hidden: web and
+		// iOS hide it below this size; OperaGram desktop/Android treat
+		// >= 1e9 as "not offered" (see release/CLIENT_CUSTOMIZATIONS.md).
+		{Key: "telegram_antispam_group_size_min", Value: &tg.JSONNumber{Value: 1000000000}},
 		{Key: "telegram_antispam_user_id", Value: &tg.JSONString{Value: "5434988373"}},
 		{Key: "fragment_prefixes", Value: &tg.JSONArray{Value: []tg.JSONValueClass{
 			&tg.JSONString{Value: "888"},
@@ -57,6 +61,40 @@ func readMarkAppConfig(mapboxToken string) *tg.JSONObject {
 		{Key: "ephemeral_welcome_messages_max", Value: &tg.JSONNumber{Value: float64(domain.MaxWelcomeMessagesPerPeer)}},
 		// dialog_filters_enabled=true：TDesktop 据此(或已有文件夹)才显示 Settings→Folders 入口。
 		{Key: "dialog_filters_enabled", Value: &tg.JSONBool{Value: true}},
+		// settings_display_passkeys=true: per core.telegram.org/api/passkeys the
+		// client only shows Settings→Privacy→Passkeys when this key is true; with
+		// it absent nobody can register a passkey (gramsrv defaults.go).
+		{Key: "settings_display_passkeys", Value: &tg.JSONBool{Value: true}},
+		// gift_text_length_max: limit of the text attached to a Premium gift.
+		{Key: "gift_text_length_max", Value: &tg.JSONNumber{Value: 128}},
+		// stars_paid_reaction_amount_max: per-request cap of messages.sendPaidReaction
+		// (domain.MaxPaidReactionStarsPerRequest).
+		{Key: "stars_paid_reaction_amount_max", Value: &tg.JSONNumber{Value: 10000}},
+		// stars_paid_post_amount_max: highest price of a paid media post. // wave3-paidmedia
+		{Key: "stars_paid_post_amount_max", Value: &tg.JSONNumber{Value: float64(domain.PaidMediaMaxStars)}},
+		// stars_subscription_amount_max: highest monthly price of a paid channel
+		// invite link (domain.StarsSubscriptionMaxAmount). // money-screens
+		{Key: "stars_subscription_amount_max", Value: &tg.JSONNumber{Value: float64(domain.StarsSubscriptionMaxAmount)}},
+		// Affiliate programs: the bot and affiliate screens are hidden unless
+		// allowed; limits and the referral start prefix as Telegram. // wave3-affiliate
+		{Key: "starref_program_allowed", Value: &tg.JSONBool{Value: true}},
+		{Key: "starref_connect_allowed", Value: &tg.JSONBool{Value: true}},
+		{Key: "starref_min_commission_permille", Value: &tg.JSONNumber{Value: domain.StarRefMinCommissionPermille}},
+		{Key: "starref_max_commission_permille", Value: &tg.JSONNumber{Value: domain.StarRefMaxCommissionPermille}},
+		{Key: "starref_start_param_prefixes", Value: tgStringArray([]string{domain.StarRefStartPrefix})},
+		// can_edit_factcheck: without it tdesktop/WebK never show "Add Fact-Check".
+		{Key: "can_edit_factcheck", Value: &tg.JSONBool{Value: true}},
+		{Key: "factcheck_length_limit", Value: &tg.JSONNumber{Value: float64(domain.MaxFactCheckTextLength)}},
+		// wallet_available=false: tdesktop shows the "Money" TON wallet unless this
+		// is false (Android only in debug builds). The server runs no wallet; the
+		// wallet.* stubs only answer the probes.
+		{Key: "wallet_available", Value: &tg.JSONBool{Value: false}},
+		// news_feed: layer 235+ clients treat a missing key as enabled. This
+		// static fallback has no server config, so News stays off.
+		{Key: "news_feed", Value: &tg.JSONString{Value: "disabled"}},
+		// premium_bot_username: with no fiat period_options, Settings → Premium
+		// → Subscribe opens this bot with /start <ref>; it posts Stars invoices.
+		{Key: "premium_bot_username", Value: &tg.JSONString{Value: domain.PremiumBotUser().Username}},
 		{Key: "chatlist_update_period", Value: &tg.JSONNumber{Value: 3600}},
 		{Key: "chatlist_invites_limit_default", Value: &tg.JSONNumber{Value: 3}},
 		{Key: "chatlist_invites_limit_premium", Value: &tg.JSONNumber{Value: 20}},
@@ -65,6 +103,10 @@ func readMarkAppConfig(mapboxToken string) *tg.JSONObject {
 		{Key: "stories_stealth_future_period", Value: &tg.JSONNumber{Value: 1500}},
 		{Key: "stories_stealth_past_period", Value: &tg.JSONNumber{Value: 300}},
 		{Key: "stories_stealth_cooldown_period", Value: &tg.JSONNumber{Value: 10800}},
+		{Key: "story_viewers_expire_period", Value: &tg.JSONNumber{Value: 86400}},
+		// Archive-and-mute of new non-contact chats is a Premium setting here
+		// (clients show it for Premium users or when this is true).
+		{Key: "autoarchive_setting_available", Value: &tg.JSONBool{Value: false}},
 		{Key: "aicompose_tone_examples_num", Value: &tg.JSONNumber{Value: 3}},
 		{Key: "aicompose_tone_title_length_max", Value: &tg.JSONNumber{Value: 12}},
 		{Key: "aicompose_tone_prompt_length_max", Value: &tg.JSONNumber{Value: 1024}},

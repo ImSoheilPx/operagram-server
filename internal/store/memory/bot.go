@@ -29,6 +29,12 @@ type BotStore struct {
 	requestButtons map[requestedButtonKey]domain.BotRequestedWebViewButton
 	emojiPerms     map[[2]int64]bool
 	customMethod   map[string]domain.BotWebViewCustomMethodQuery
+	invoices       *botInvoiceLedger
+	// Scoped command lists and per-user menu buttons (bot_scoped.go), created lazily.
+	scopedCommands  map[int64]map[domain.BotCommandBucket][]domain.BotCommand
+	userMenuButtons map[[2]int64]domain.BotMenuButton
+	// games and game scores (bot_games.go, wave3-games); the zero value works.
+	games botGameRegistry
 }
 
 type botAppShortKey struct {
@@ -58,6 +64,7 @@ func NewBotStore(users *UserStore) *BotStore {
 		requestButtons: make(map[requestedButtonKey]domain.BotRequestedWebViewButton),
 		emojiPerms:     make(map[[2]int64]bool),
 		customMethod:   make(map[string]domain.BotWebViewCustomMethodQuery),
+		invoices:       newBotInvoiceLedger(),
 	}
 	s.byID[domain.BotFatherUserID] = botFatherSeedProfile()
 	s.byID[domain.StickersBotUserID] = stickersSeedProfile()
@@ -65,6 +72,11 @@ func NewBotStore(users *UserStore) *BotStore {
 	s.byID[domain.GifBotUserID] = domain.BotProfile{
 		BotUserID: domain.GifBotUserID, OwnerUserID: domain.GifBotUserID,
 		Description: "Search the server-curated GIF catalog.", InlinePlaceholder: "Search GIFs",
+	}
+	s.byID[domain.VenueBotUserID] = domain.BotProfile{
+		BotUserID: domain.VenueBotUserID, OwnerUserID: domain.VenueBotUserID,
+		Description: "Find places nearby. Data © OpenStreetMap contributors.", InlinePlaceholder: "Search places",
+		InlineGeo: true, Nochats: true,
 	}
 	return s
 }
@@ -76,9 +88,10 @@ func botFatherSeedProfile() domain.BotProfile {
 		Description: "BotFather is the one bot to rule them all. Use it to create new bot accounts and manage your existing bots.",
 		Commands: []domain.BotCommand{
 			{Command: "newbot", Description: "create a new bot"},
-			{Command: "mybots", Description: "list your bots"},
-			{Command: "token", Description: "show a bot's token"},
-			{Command: "revoke", Description: "revoke a bot's token"},
+			{Command: "mybots", Description: "edit your bots"},
+			{Command: "token", Description: "get authorization token"},
+			{Command: "revoke", Description: "revoke bot access token"},
+			{Command: "deletebot", Description: "delete a bot"},
 			{Command: "setlogin", Description: "configure Telegram Login"},
 			{Command: "logininfo", Description: "show Telegram Login configuration"},
 			{Command: "resetloginsecret", Description: "rotate an OIDC Client Secret"},
@@ -549,15 +562,27 @@ func (s *BotStore) UpsertAttachMenuBot(_ context.Context, bot domain.BotAttachMe
 	if bot.BotUserID == 0 || bot.ShortName == "" {
 		return 0, domain.ErrBotAttachMenuInvalid
 	}
-	bot.ShortName = strings.ToLower(strings.TrimSpace(bot.ShortName))
+	bot.ShortName = strings.TrimSpace(bot.ShortName)
+	if bot.ReviewStatus == "" {
+		bot.ReviewStatus = domain.AttachMenuReviewPending
+	}
+	if !domain.ValidAttachMenuReviewStatus(bot.ReviewStatus) {
+		return 0, domain.ErrBotAttachMenuInvalid
+	}
 	s.mu.Lock()
 	if _, ok := s.byID[bot.BotUserID]; !ok {
 		s.mu.Unlock()
 		return 0, domain.ErrBotNotFound
 	}
+	if prev, ok := s.attachMenu[bot.BotUserID]; ok {
+		// The review is the operator's: a re-registration keeps it.
+		bot.ReviewStatus, bot.Promoted, bot.ReviewedBy, bot.ReviewedAt, bot.CreatedAt = prev.ReviewStatus, prev.Promoted, prev.ReviewedBy, prev.ReviewedAt, prev.CreatedAt
+	} else {
+		bot.CreatedAt = time.Now()
+	}
 	s.attachMenu[bot.BotUserID] = cloneAttachMenuBot(bot)
 	p := s.byID[bot.BotUserID]
-	p.HasAttachMenu = true
+	p.HasAttachMenu = bot.Approved()
 	s.byID[bot.BotUserID] = p
 	s.mu.Unlock()
 	ver, ok := s.users.bumpBotInfoVersion(bot.BotUserID)
@@ -565,6 +590,42 @@ func (s *BotStore) UpsertAttachMenuBot(_ context.Context, bot domain.BotAttachMe
 		return 0, domain.ErrBotNotFound
 	}
 	return ver, nil
+}
+
+func (s *BotStore) SetAttachMenuBotReview(_ context.Context, botUserID int64, status string, promoted bool, reviewer string) (bool, error) {
+	if botUserID == 0 || !domain.ValidAttachMenuReviewStatus(status) {
+		return false, domain.ErrBotAttachMenuInvalid
+	}
+	s.mu.Lock()
+	bot, ok := s.attachMenu[botUserID]
+	if !ok {
+		s.mu.Unlock()
+		return false, nil
+	}
+	bot.ReviewStatus, bot.Promoted, bot.ReviewedBy, bot.ReviewedAt = status, promoted, reviewer, time.Now()
+	s.attachMenu[botUserID] = bot
+	if p, ok := s.byID[botUserID]; ok {
+		p.HasAttachMenu = bot.Approved()
+		s.byID[botUserID] = p
+	}
+	s.mu.Unlock()
+	if _, ok := s.users.bumpBotInfoVersion(botUserID); !ok {
+		return false, domain.ErrBotNotFound
+	}
+	return true, nil
+}
+
+// CountAttachMenuEnabledUsers counts users who added the bot to their menu.
+func (s *BotStore) CountAttachMenuEnabledUsers(_ context.Context, botUserID int64) (int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for _, state := range s.attachStates {
+		if state.BotUserID == botUserID && state.Enabled {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (s *BotStore) GetAttachMenuBot(_ context.Context, botUserID int64) (domain.BotAttachMenuBot, bool, error) {
@@ -713,6 +774,7 @@ func (s *BotStore) DeleteBotChatState(_ context.Context, botUserID, userID int64
 
 func cloneBotProfile(p domain.BotProfile) domain.BotProfile {
 	out := p
+	out.Managed = p.Managed.Clone() // wave5-managed
 	out.Commands = append([]domain.BotCommand(nil), p.Commands...)
 	if p.AppSettings != nil {
 		settings := cloneBotAppSettings(*p.AppSettings)
@@ -732,7 +794,7 @@ func (s *BotStore) enrichBotProfileLocked(p domain.BotProfile) domain.BotProfile
 			break
 		}
 	}
-	if _, ok := s.attachMenu[p.BotUserID]; ok {
+	if bot, ok := s.attachMenu[p.BotUserID]; ok && bot.Approved() {
 		p.HasAttachMenu = true
 	}
 	for _, items := range s.previewMedia {

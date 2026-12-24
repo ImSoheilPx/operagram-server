@@ -1,18 +1,21 @@
-import { ArrowLeft, BadgeCheck, Copy, ImagePlus, ScrollText, Settings2, Trash2, UserRound } from "../components/icons";
+import { ArrowLeft, BadgeCheck, Copy, ImagePlus, ScrollText, Settings2, Star, Trash2, UserRound } from "../components/icons";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, errorMessage } from "../api";
 import { ActionButton } from "../components/ActionButton";
 import { Avatar } from "../components/Avatar";
 import { AvatarModal } from "../components/AvatarModal";
+import { BotAPIStats } from "../components/BotAPIStats";
 import { CopyBotTokenModal } from "../components/CopyBotTokenModal";
+import { StarsWalletPanel } from "../components/StarsWalletPanel";
+import { permissionStarsRead, useCan } from "../permissions";
 import { Alert, AuditTable, Badge, LoadingSurface, PageFrame, SectionHead, Summary } from "../components/ui";
 import { ScamFakeActions, ScamFakeBadges } from "../components/flags";
-import { ColorAction, EmojiStatusAction, UsernameAction } from "../components/attributes";
+import { BotInfoAction, ColorAction, EmojiStatusAction, UsernameAction } from "../components/attributes";
 import { displayUsername, formatDate } from "../lib/format";
 import type { Navigate } from "../routing";
 import type { BotDetail } from "../types";
 
-type Tab = "profile" | "actions";
+type Tab = "profile" | "actions" | "stars";
 
 export function BotDetailPage({ id, navigate }: { id: number; navigate: Navigate }) {
   const [detail, setDetail] = useState<BotDetail | null>(null);
@@ -22,6 +25,7 @@ export function BotDetailPage({ id, navigate }: { id: number; navigate: Navigate
   const [avatarModalOpen, setAvatarModalOpen] = useState(false);
   const [avatarVersion, setAvatarVersion] = useState(0);
   const [copyTokenModalOpen, setCopyTokenModalOpen] = useState(false);
+  const canStars = useCan(permissionStarsRead);
 
   async function load() {
     setBusy(true);
@@ -51,7 +55,8 @@ export function BotDetailPage({ id, navigate }: { id: number; navigate: Navigate
   const bot = detail.Bot;
   const tabs: Array<{ key: Tab; label: string; icon: ReactNode }> = [
     { key: "profile", label: "Profile & Status", icon: <UserRound size={15} /> },
-    { key: "actions", label: "Actions & Management", icon: <Settings2 size={15} /> }
+    { key: "actions", label: "Actions & Management", icon: <Settings2 size={15} /> },
+    ...(canStars ? [{ key: "stars" as Tab, label: "Stars", icon: <Star size={15} /> }] : [])
   ];
 
   return (
@@ -111,6 +116,7 @@ export function BotDetailPage({ id, navigate }: { id: number; navigate: Navigate
           </div>
           {detail.About && <p className="about-text">{detail.About}</p>}
           {detail.Description && detail.Description.trim() !== detail.About.trim() && <p className="about-text">{detail.Description}</p>}
+          <BotAPIStats botID={bot.ID} />
         </div>
       )}
 
@@ -131,6 +137,13 @@ export function BotDetailPage({ id, navigate }: { id: number; navigate: Navigate
                   />
                   <ScamFakeActions idKey="user_id" id={bot.ID} path="/api/actions/set-account-flags" scam={bot.Scam} fake={bot.Fake} onDone={load} />
                 </div>
+              </div>
+            </section>
+
+            <section className="section-block">
+              <SectionHead title={"Name & Description"} />
+              <div className="card-body">
+                <BotInfoAction id={bot.ID} name={bot.FirstName} about={detail.About} description={detail.Description} onDone={load} />
               </div>
             </section>
 
@@ -197,6 +210,8 @@ export function BotDetailPage({ id, navigate }: { id: number; navigate: Navigate
           </section>
         </div>
       )}
+
+      {tab === "stars" && canStars && <StarsWalletPanel kind="bots" id={bot.ID} navigate={navigate} />}
 
       {avatarModalOpen && (
         <AvatarModal

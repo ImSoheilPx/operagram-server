@@ -16,6 +16,7 @@ import (
 	"github.com/owpengram/owpengram-td/tg"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/safehttp"
 )
 
 func (r *Router) resolveBotUserForViewer(ctx context.Context, viewerID int64, bot tg.InputUserClass) (domain.User, error) {
@@ -63,18 +64,39 @@ func (r *Router) onBotsAnswerWebhookJSONQuery(ctx context.Context, req *tg.BotsA
 	return false, queryIDInvalidErr()
 }
 
-func (r *Router) onBotsSetBotBroadcastDefaultAdminRights(ctx context.Context, _ tg.ChatAdminRights) (bool, error) {
-	if _, err := r.callerBotID(ctx); err != nil {
-		return false, err
-	}
-	return false, rightsNotModifiedErr()
+func (r *Router) onBotsSetBotBroadcastDefaultAdminRights(ctx context.Context, rights tg.ChatAdminRights) (bool, error) {
+	return r.setBotDefaultAdminRightsMTProto(ctx, true, rights)
 }
 
-func (r *Router) onBotsSetBotGroupDefaultAdminRights(ctx context.Context, _ tg.ChatAdminRights) (bool, error) {
-	if _, err := r.callerBotID(ctx); err != nil {
+func (r *Router) onBotsSetBotGroupDefaultAdminRights(ctx context.Context, rights tg.ChatAdminRights) (bool, error) {
+	return r.setBotDefaultAdminRightsMTProto(ctx, false, rights)
+}
+
+// setBotDefaultAdminRightsMTProto stores the rights the calling bot asks for
+// (the same storage as Bot API setMyDefaultAdministratorRights); without the
+// storage the old RIGHTS_NOT_MODIFIED answer is kept.
+func (r *Router) setBotDefaultAdminRightsMTProto(ctx context.Context, forChannels bool, rights tg.ChatAdminRights) (bool, error) {
+	botID, err := r.callerBotID(ctx)
+	if err != nil {
 		return false, err
 	}
-	return false, rightsNotModifiedErr()
+	svc, ok := r.botProfileLocalized()
+	if !ok {
+		return false, rightsNotModifiedErr()
+	}
+	want := domainChannelAdminRights(rights)
+	if !forChannels {
+		want.PostMessages, want.EditMessages, want.ManageDirectMessages = false, false, false
+	}
+	// Setting the rights already stored is RIGHTS_NOT_MODIFIED, as in Telegram.
+	if current, _, err := svc.GetBotDefaultAdminRights(ctx, botID, forChannels); err == nil && current == want {
+		return false, rightsNotModifiedErr()
+	}
+	if err := svc.SetBotDefaultAdminRights(ctx, botID, forChannels, want); err != nil {
+		return false, setBotInfoErr(err)
+	}
+	r.invalidateRPCProjectionForUser(botID)
+	return true, nil
 }
 
 // onBotsReorderUsernames reorders a bot's collectible usernames. A bot is a user
@@ -499,16 +521,7 @@ func (r *Router) onBotsCheckDownloadFileParams(ctx context.Context, req *tg.Bots
 	return checkBotDownloadFileParams(ctx, req.FileName, req.URL), nil
 }
 
-func (r *Router) onBotsUpdateStarRefProgram(ctx context.Context, req *tg.BotsUpdateStarRefProgramRequest) (*tg.StarRefProgram, error) {
-	userID, _, err := r.currentUserID(ctx)
-	if err != nil {
-		return nil, internalErr()
-	}
-	if _, err := r.resolveOwnedBotUser(ctx, userID, req.Bot); err != nil {
-		return nil, err
-	}
-	return nil, botInvalidErr()
-}
+// onBotsUpdateStarRefProgram lives in star_ref.go. // wave3-affiliate
 
 // onBotsSetCustomVerification answers bots.setCustomVerification#8b89dfbd: a
 // verifier bot adding or removing its own third-party mark on a peer
@@ -799,6 +812,8 @@ func requestPeerTypeName(peerType tg.RequestPeerTypeClass) string {
 		return "chat"
 	case *tg.RequestPeerTypeBroadcast:
 		return "broadcast"
+	case *tg.RequestPeerTypeCreateBot: // wave5-managed
+		return domain.RequestPeerTypeCreateBot
 	default:
 		return ""
 	}
@@ -812,6 +827,8 @@ func tgKeyboardButtonRequestPeer(button domain.BotRequestedWebViewButton) *tg.Ke
 
 func tgRequestPeerType(kind string) tg.RequestPeerTypeClass {
 	switch kind {
+	case domain.RequestPeerTypeCreateBot: // wave5-managed
+		return &tg.RequestPeerTypeCreateBot{}
 	case "chat":
 		return &tg.RequestPeerTypeChat{}
 	case "broadcast":
@@ -843,6 +860,9 @@ func checkBotDownloadFileParams(ctx context.Context, fileName, rawURL string) bo
 	}
 	client := &http.Client{
 		Timeout: 3 * time.Second,
+		// The host check above resolves once; safehttp re-checks the address
+		// actually dialled, so DNS rebinding and proxies cannot reach inside.
+		Transport: &http.Transport{Proxy: nil, DialContext: safehttp.DialContext, DisableKeepAlives: true},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 3 || req.URL == nil || req.URL.Scheme != "https" || !downloadURLHostAllowed(req.Context(), req.URL) {
 				return http.ErrUseLastResponse
@@ -890,10 +910,7 @@ func downloadURLHostAllowed(ctx context.Context, u *url.URL) bool {
 }
 
 func publicDownloadIP(ip net.IP) bool {
-	if ip == nil {
-		return false
-	}
-	return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalMulticast() || ip.IsLinkLocalUnicast())
+	return safehttp.PublicIP(ip)
 }
 
 func downloadExtensionAllowed(fileName, urlPath string) bool {
@@ -922,23 +939,9 @@ func downloadMIMEAllowed(mime string) bool {
 }
 
 func (r *Router) onBotsGetAccessSettings(ctx context.Context, bot tg.InputUserClass) (*tg.BotsAccessSettings, error) {
-	userID, _, err := r.currentUserID(ctx)
-	if err != nil {
-		return nil, internalErr()
-	}
-	if _, err := r.resolveBotUserForViewer(ctx, userID, bot); err != nil {
-		return nil, err
-	}
-	return &tg.BotsAccessSettings{}, nil
+	return r.onManagedBotsGetAccessSettings(ctx, bot) // wave5-managed
 }
 
 func (r *Router) onBotsEditAccessSettings(ctx context.Context, req *tg.BotsEditAccessSettingsRequest) (bool, error) {
-	userID, _, err := r.currentUserID(ctx)
-	if err != nil {
-		return false, internalErr()
-	}
-	if _, err := r.resolveOwnedBotUser(ctx, userID, req.Bot); err != nil {
-		return false, err
-	}
-	return false, botInvalidErr()
+	return r.onManagedBotsEditAccessSettings(ctx, req) // wave5-managed
 }

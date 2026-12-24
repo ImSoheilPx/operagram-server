@@ -2,13 +2,17 @@ package rpc
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/owpengram/owpengram-td/tg"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/seed/catalog"
 )
 
 // messages.getStickers(emoticon)：按 emoji 返回匹配的贴纸。emoji→贴纸映射来自各
@@ -44,14 +48,21 @@ func newEmojiStickerIndex(now func() time.Time) *emojiStickerIndex {
 }
 
 // lookup 返回某 emoji 的贴纸文档 id；索引未建或过期时用 build 重建。
+func (idx *emojiStickerIndex) lookup(emoticon string, build func() map[string][]int64) []int64 {
+	return append([]int64(nil), idx.snapshot(build)[emoticon]...)
+}
+
+// snapshot returns the whole emoji→ids map, rebuilding it with build when it
+// is missing or stale. The map is never written after it is swapped in, so
+// callers may read it without the lock (and must not modify it).
 // perf：重建在锁外执行（build 读目录缓存，I/O 不在临界区），避免 TTL 过期点把所有
 // 并发请求堵在互斥锁上。并发 stale 请求可能各自 build 一次（目录缓存自身 singleflight
 // 去重 PG，pack 遍历重复但廉价）。build 返回 nil（如目录读失败）时保留旧索引。
-func (idx *emojiStickerIndex) lookup(emoticon string, build func() map[string][]int64) []int64 {
+func (idx *emojiStickerIndex) snapshot(build func() map[string][]int64) map[string][]int64 {
 	idx.mu.RLock()
 	fresh := idx.ready && idx.now().Sub(idx.builtAt) < idx.ttl
 	if fresh {
-		out := append([]int64(nil), idx.byEmoji[emoticon]...)
+		out := idx.byEmoji
 		idx.mu.RUnlock()
 		return out
 	}
@@ -68,7 +79,7 @@ func (idx *emojiStickerIndex) lookup(emoticon string, build func() map[string][]
 		idx.builtAt = idx.now()
 		idx.ready = true
 	}
-	return append([]int64(nil), idx.byEmoji[emoticon]...)
+	return idx.byEmoji
 }
 
 // normalizeStickerEmoticon 去掉变体选择符（U+FE0F/U+FE0E）并裁剪空白，使客户端发的
@@ -107,9 +118,23 @@ func (r *Router) onMessagesGetStickers(ctx context.Context, req *tg.MessagesGetS
 		return &tg.MessagesStickers{Hash: 0, Stickers: []tg.DocumentClass{}}, nil
 	}
 	searchKey := normalizeStickerSearchEmoticon(req.Emoticon)
-	docIDs := r.emojiStickers.lookup(searchKey, func() map[string][]int64 {
-		return r.buildEmojiStickerIndex(ctx)
-	})
+	build := func() map[string][]int64 {
+		return r.buildEmojiStickerIndex(ctx, domain.StickerSetKindStickers)
+	}
+	docIDs := r.emojiStickers.lookup(searchKey, build)
+	if len(docIDs) == 0 {
+		// A sticker-panel category tap asks for all the category's emoji at
+		// once: the stickers of each, in the category's order.
+		seen := make(map[int64]struct{})
+		for _, e := range stickerCategoryEmoticons(searchKey) {
+			for _, id := range r.emojiStickers.lookup(e, build) {
+				if _, ok := seen[id]; !ok {
+					seen[id] = struct{}{}
+					docIDs = append(docIDs, id)
+				}
+			}
+		}
+	}
 	limit := maxStickersPerEmoji
 	if searchKey == greetingStickerCategoryKey {
 		limit = maxGreetingStickers
@@ -142,13 +167,83 @@ func (r *Router) onMessagesGetStickers(ctx context.Context, req *tg.MessagesGetS
 	return &tg.MessagesStickers{Hash: catalogHash, Stickers: tgDocuments(ordered)}, nil
 }
 
+// stickerCategoryEmoticons recognises the messages.getStickers emoticon the
+// clients send for a sticker-panel category (messages.getEmojiStickerGroups):
+// the category's emoji glued together (TDesktop in its own order, without
+// the emoji it cannot draw; Android in the group's order). It returns the
+// category's emoticons, normalized, when key is made only of the emoticons
+// of one group (at least two of them), else nil -- a single emoji is an
+// ordinary search.
+func stickerCategoryEmoticons(key string) []string {
+	key = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, key)
+	if key == "" {
+		return nil
+	}
+	groups, _ := catalog.EmojiStickerGroups()
+	var best []string
+	bestTokens := 0
+	for _, g := range groups {
+		emoticons := make([]string, 0, len(g.Emoticons))
+		for _, e := range g.Emoticons {
+			if n := normalizeStickerEmoticon(e); n != "" {
+				emoticons = append(emoticons, n)
+			}
+		}
+		if tokens := countEmoticonTokens(key, emoticons); tokens >= 2 && tokens > bestTokens {
+			best, bestTokens = emoticons, tokens
+		}
+	}
+	return best
+}
+
+// countEmoticonTokens splits s into emoticons from the list, longest match
+// first, and returns how many it took; 0 when s holds anything else.
+func countEmoticonTokens(s string, emoticons []string) int {
+	byLength := append([]string(nil), emoticons...)
+	sort.SliceStable(byLength, func(i, j int) bool { return len(byLength[i]) > len(byLength[j]) })
+	tokens := 0
+	for s != "" {
+		matched := false
+		for _, e := range byLength {
+			if strings.HasPrefix(s, e) {
+				s = s[len(e):]
+				tokens++
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return 0
+		}
+	}
+	return tokens
+}
+
 // buildEmojiStickerIndex 从所有（未归档）常规贴纸集的 Packs 构建 emoji→去重有序 docIDs。
 // 返回 nil 表示构建失败（保留旧索引）。
-func (r *Router) buildEmojiStickerIndex(ctx context.Context) map[string][]int64 {
+func (r *Router) buildEmojiStickerIndex(ctx context.Context, kind domain.StickerSetKind) map[string][]int64 {
 	// perf：从目录缓存读集（与 getAllStickers/featured 共用，TTL 内不打 PG）。
-	sets := r.stickerCatalogSets(ctx, domain.StickerSetKindStickers)
+	sets := r.stickerCatalogSets(ctx, kind)
 	if sets == nil {
 		return nil // 目录读失败：保留旧索引（nil=不替换）
+	}
+	if kind == domain.StickerSetKindEmoji {
+		// Custom emoji search also covers the built-in custom emoji sets
+		// (default statuses, topic icons): the pickers show them too.
+		var system []domain.StickerSet
+		for _, s := range r.stickerCatalogSets(ctx, domain.StickerSetKindSystem) {
+			if s.Emojis {
+				system = append(system, s)
+			}
+		}
+		if len(system) > 0 {
+			sets = append(append([]domain.StickerSet(nil), sets...), system...)
+		}
 	}
 	byEmoji := make(map[string][]int64)
 	seen := make(map[string]map[int64]struct{})
@@ -180,7 +275,7 @@ func (r *Router) buildEmojiStickerIndex(ctx context.Context) map[string][]int64 
 			// greeting 是客户端启动预取目录，不等同于普通 👋 搜索。每个贴纸集
 			// 只放一个代表项，随后在响应边界再限制总数；这样既保留多样性，也
 			// 不会把所有普通 wave sticker 暴露为启动资源候选。
-			if key == "👋" && !greetingAdded {
+			if kind == domain.StickerSetKindStickers && key == "👋" && !greetingAdded {
 				greetingSeen := seen[greetingStickerCategoryKey]
 				if greetingSeen == nil {
 					greetingSeen = make(map[int64]struct{})
@@ -202,4 +297,107 @@ func (r *Router) buildEmojiStickerIndex(ctx context.Context) map[string][]int64 
 		}
 	}
 	return byEmoji
+}
+
+// emojiSearchIndex returns the emoji→documents index for regular stickers or,
+// with emojis, for custom emoji, with the builder that refreshes it.
+func (r *Router) emojiSearchIndex(ctx context.Context, emojis bool) (*emojiStickerIndex, func() map[string][]int64) {
+	if emojis {
+		return r.customEmojiIndex, func() map[string][]int64 {
+			return r.buildEmojiStickerIndex(ctx, domain.StickerSetKindEmoji)
+		}
+	}
+	return r.emojiStickers, func() map[string][]int64 {
+		return r.buildEmojiStickerIndex(ctx, domain.StickerSetKindStickers)
+	}
+}
+
+// emojiSearchDocIDs returns the documents of every emoji found in texts, in
+// order and without repeats. The clients put the emoji to search for in
+// messages.searchStickers' emoticon (a category tap: all the category's
+// emoji glued together; a typed word: the emoji its keywords give) and in q
+// (a category tap: the same emoji separated by spaces); words are skipped.
+func (r *Router) emojiSearchDocIDs(ctx context.Context, emojis bool, texts ...string) []int64 {
+	idx, build := r.emojiSearchIndex(ctx, emojis)
+	if idx == nil {
+		return nil
+	}
+	byEmoji := idx.snapshot(build)
+	if len(byEmoji) == 0 {
+		return nil
+	}
+	maxKey := 0
+	for k := range byEmoji {
+		if len(k) > maxKey {
+			maxKey = len(k)
+		}
+	}
+	var out []int64
+	seen := make(map[int64]struct{})
+	for _, text := range texts {
+		for _, e := range splitIndexedEmoji(normalizeStickerEmoticon(text), byEmoji, maxKey) {
+			for _, id := range byEmoji[e] {
+				if _, ok := seen[id]; !ok {
+					seen[id] = struct{}{}
+					out = append(out, id)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// splitIndexedEmoji walks s and takes, at each position, the longest index
+// key that starts there; anything else (spaces, words, unknown emoji) is
+// stepped over one rune at a time.
+func splitIndexedEmoji(s string, byEmoji map[string][]int64, maxKey int) []string {
+	var out []string
+	for i := 0; i < len(s); {
+		taken := 0
+		for l := min(maxKey, len(s)-i); l > 0; l-- {
+			if i+l < len(s) && !utf8.RuneStart(s[i+l]) {
+				continue // not a whole rune; no key can match
+			}
+			if _, ok := byEmoji[s[i:i+l]]; ok {
+				taken = l
+				break
+			}
+		}
+		if taken > 0 {
+			out = append(out, s[i:i+taken])
+			i += taken
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+	}
+	return out
+}
+
+// emojiSearchPage cuts one page out of ids and loads its documents in order.
+// next is the offset of the following page, 0 when this is the last one.
+func (r *Router) emojiSearchPage(ctx context.Context, ids []int64, offset, limit int) (docs []domain.Document, next int, err error) {
+	if limit <= 0 || limit > maxSearchResultsLimit {
+		limit = maxSearchResultsLimit
+	}
+	if offset >= len(ids) {
+		return nil, 0, nil
+	}
+	end := min(offset+limit, len(ids))
+	page := ids[offset:end]
+	if end < len(ids) {
+		next = end
+	}
+	loaded, err := r.deps.Files.GetDocuments(ctx, page)
+	if err != nil {
+		return nil, 0, err
+	}
+	byID := documentsByID(loaded)
+	docs = make([]domain.Document, 0, len(page))
+	for _, id := range page {
+		if d, ok := byID[id]; ok {
+			docs = append(docs, d)
+		}
+	}
+	return docs, next, nil
 }

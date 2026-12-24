@@ -68,6 +68,19 @@ func (r *Router) onMessagesEditMessage(ctx context.Context, req *tg.MessagesEdit
 	if err != nil {
 		return nil, err
 	}
+	if hasMessage {
+		media, hasMedia := req.GetMedia()
+		newMedia := hasMedia && editMessageMediaReplaceable(media)
+		if err := r.checkEditedCaptionLength(ctx, userID, peer, req.ID, message, newMedia, hasScheduleDate); err != nil {
+			return nil, err
+		}
+	}
+	// Edits (scheduled ones included) re-check custom emoji: a sender whose
+	// Premium lapsed cannot add or keep them by editing.
+	entities, err = r.gateCustomEmojiEntities(ctx, userID, peer, entities)
+	if err != nil {
+		return nil, err
+	}
 	if hasScheduleDate {
 		if media, ok := req.GetMedia(); ok && !editMessageMediaCanDegradeToText(media) {
 			return nil, mediaInvalidErr()
@@ -314,6 +327,24 @@ func messageEditErr(err error) error {
 		return messageNotModifiedErr()
 	default:
 		return internalErr()
+	}
+}
+
+// factCheckErr 把事实核查的领域错误映射成客户端可识别的 rpc_error。
+func factCheckErr(err error) error {
+	switch {
+	case errors.Is(err, domain.ErrMessageNotModified):
+		return messageNotModifiedErr()
+	case errors.Is(err, domain.ErrMessageIDInvalid):
+		return messageIDInvalidErr()
+	case errors.Is(err, domain.ErrFactCheckInvalid):
+		return messageEmptyErr()
+	case errors.Is(err, domain.ErrFactCheckTooLong):
+		return messageTooLongErr()
+	case errors.Is(err, domain.ErrFactCheckForbidden):
+		return messageEditForbiddenErr()
+	default:
+		return channelInvalidErr(err)
 	}
 }
 

@@ -1,4 +1,4 @@
-import { ArrowLeft, BadgeCheck, CircleAlert, ImagePlus, ScrollText, Sparkles, Star } from "../components/icons";
+import { ArrowLeft, BadgeCheck, CircleAlert, History, ImagePlus, ScrollText, Sparkles, Star, Trash2 } from "../components/icons";
 import { Comments, Display, Gear, Gift, Lock, Person, Picture, SquareListUl } from "@gravity-ui/icons";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, errorMessage } from "../api";
@@ -10,6 +10,7 @@ import { Alert, AuditTable, Badge, LoadingSurface, PageFrame, SectionHead, Summa
 import { ScamFakeActions, ScamFakeBadges } from "../components/flags";
 import { ColorAction, EmojiStatusAction, LoginEmailAction, PhoneAction, ProfileNameAction, SupportAction, UsernameAction } from "../components/attributes";
 import { displayName, displayPhone, displayUsername, formatDate, formatUnix, toInt } from "../lib/format";
+import { useAccountIdentity } from "../permissions";
 import { PrivateGate } from "../components/PrivateGate";
 import { AccountChats } from "../components/chat/AccountChats";
 import { AccountMediaGallery, GiftsGallery, PhotosGallery, StoriesGallery, useProfileContent } from "../components/chat/ProfileGalleries";
@@ -38,6 +39,7 @@ export function AccountDetailPage({ id, navigate, initialTab }: { id: number; na
   const [freezeAppealURL, setFreezeAppealURL] = useState("");
   const [avatarModalOpen, setAvatarModalOpen] = useState(false);
   const [avatarVersion, setAvatarVersion] = useState(0);
+  const emailServer = useAccountIdentity() === "email";
 
   async function load() {
     setBusy(true);
@@ -132,6 +134,10 @@ export function AccountDetailPage({ id, navigate, initialTab }: { id: number; na
             <dd>{displayPhone(account.Phone) || "—"}</dd>
           </div>
           <div>
+            <dt>{"Email"}</dt>
+            <dd>{account.SignupEmail || account.LoginEmail || "—"}</dd>
+          </div>
+          <div>
             <dt>{"User ID"}</dt>
             <dd className="mono">{account.ID}</dd>
           </div>
@@ -172,7 +178,7 @@ export function AccountDetailPage({ id, navigate, initialTab }: { id: number; na
             <Summary label={"User ID"} value={String(account.ID)} mono />
             <Summary label={"Last active"} value={lastSeen || "-"} />
             <Summary label={"Premium expires"} value={account.PremiumUntil > 0 ? formatUnix(account.PremiumUntil) : "None"} />
-            <Summary label={"Login email"} value={account.LoginEmail || "None"} />
+            <Summary label={"Login email"} value={account.SignupEmail || account.LoginEmail || "None"} />
             <Summary label={"Authorized devices"} value={String(detail.Authorizations.length)} />
             <Summary label={"Restriction"} value={detail.HasRestriction ? detail.Restriction.Reason || "Restricted" : "None"} />
             <Summary label={"Frozen since"} value={detail.Restriction.Since ? formatDate(detail.Restriction.Since) : "None"} />
@@ -247,6 +253,33 @@ export function AccountDetailPage({ id, navigate, initialTab }: { id: number; na
               </div>
             </section>
 
+            {!detail.Bot && (
+              <section className="section-block">
+                <SectionHead
+                  title={"Delete account"}
+                  text={
+                    detail.Deleted
+                      ? "This account is already deleted."
+                      : "Permanent. Signs out every device, retires the username, returns collectible usernames to the vault and removes the profile photos. Chats and history stay, shown as Deleted Account."
+                  }
+                />
+                {!detail.Deleted && (
+                  <div className="card-body">
+                    <div className="action-stack">
+                      <ActionButton
+                        label={"Delete account"}
+                        icon={<Trash2 size={15} />}
+                        tone="danger"
+                        path="/api/actions/delete-account"
+                        payload={() => ({ user_id: account.ID })}
+                        onDone={load}
+                      />
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
+
             <section className="section-block">
               <SectionHead title={"Premium"} />
               <div className="card-body">
@@ -289,9 +322,9 @@ export function AccountDetailPage({ id, navigate, initialTab }: { id: number; na
               <div className="card-body">
                 <div className="attr-block">
                   <label className="duration-field">
-                    <span>{"Amount to credit"}</span>
+                    <span>{"Amount"}</span>
                     <input
-                      aria-label={"Stars amount to credit"}
+                      aria-label={"Stars amount"}
                       value={starsAmount}
                       onChange={(event) => setStarsAmount(event.target.value)}
                       type="number"
@@ -308,6 +341,18 @@ export function AccountDetailPage({ id, navigate, initialTab }: { id: number; na
                       payload={() => ({ user_id: account.ID, amount: toInt(starsAmount) })}
                       onDone={load}
                     />
+                    <ActionButton
+                      label={"Debit stars"}
+                      icon={<Star size={15} />}
+                      tone="danger"
+                      path="/api/actions/debit-stars"
+                      payload={() => ({ user_id: account.ID, amount: toInt(starsAmount) })}
+                      onDone={load}
+                    />
+                    <button className="btn" type="button" onClick={() => navigate(`/stars/${account.ID}`)}>
+                      <History size={15} />
+                      {"Stars history"}
+                    </button>
                   </div>
                 </div>
               </div>
@@ -345,19 +390,43 @@ export function AccountDetailPage({ id, navigate, initialTab }: { id: number; na
               </div>
             </section>
 
-            <section className="section-block">
-              <SectionHead title={"Phone Number"} />
-              <div className="card-body">
-                <PhoneAction id={account.ID} path="/api/actions/set-account-phone" current={account.Phone} onDone={load} />
-              </div>
-            </section>
-
-            <section className="section-block">
-              <SectionHead title={"Login Email"} text={"The email used for sign-in / password-recovery, not a contact address."} />
-              <div className="card-body">
-                <LoginEmailAction id={account.ID} path="/api/actions/set-account-login-email" current={account.LoginEmail} onDone={load} />
-              </div>
-            </section>
+            {account.SignupEmail ? (
+              // An email-signup account is its email: the phone is a stand-in
+              // and the sign-in email (users.signup_email) is changed from the
+              // app, which verifies the new address. The panel would only be
+              // able to set one of the two emails, so it offers neither.
+              <section className="section-block">
+                <SectionHead title={"Email"} text={"This account signed up with its email and signs in with it."} />
+                <div className="card-body">
+                  <div className="readonly-setting">
+                    <span className="mono">{account.SignupEmail}</span>
+                    <span className="muted-cell">{"Changed by the account itself in the app, which verifies the new address."}</span>
+                  </div>
+                </div>
+              </section>
+            ) : (
+              <>
+                {!emailServer && (
+                  <section className="section-block">
+                    <SectionHead title={"Phone Number"} />
+                    <div className="card-body">
+                      <PhoneAction id={account.ID} path="/api/actions/set-account-phone" current={account.Phone} onDone={load} />
+                    </div>
+                  </section>
+                )}
+                <section className="section-block">
+                  <SectionHead
+                    title={"Login Email"}
+                    text={emailServer
+                      ? "This account signed up with a phone number. Its sign-in codes go to this email; without one it can sign in on a new device only if the server sends real SMS codes."
+                      : "The email used for sign-in / password-recovery, not a contact address."}
+                  />
+                  <div className="card-body">
+                    <LoginEmailAction id={account.ID} path="/api/actions/set-account-login-email" current={account.LoginEmail} onDone={load} />
+                  </div>
+                </section>
+              </>
+            )}
 
             <section className="section-block">
               <SectionHead title={"Profile Color"} />

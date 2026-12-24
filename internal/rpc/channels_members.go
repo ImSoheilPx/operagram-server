@@ -21,7 +21,19 @@ func (r *Router) onChannelsGetAdminedPublicChannels(ctx context.Context, req *tg
 		return nil, internalErr()
 	}
 	if req.ByLocation {
+		// Geogroups are not supported, so there is never a located limit.
 		return &tg.MessagesChats{}, nil
+	}
+	limits, _ := r.deps.Channels.(publicChannelsLimitService)
+	if req.CheckLimit && limits != nil {
+		// check_limit: answer CHANNELS_ADMIN_PUBLIC_TOO_MUCH instead of the
+		// list when the user may not make another channel public.
+		if err := limits.CheckPublicChannelsLimit(ctx, userID); err != nil {
+			if errors.Is(err, domain.ErrChannelsAdminPublicTooMuch) {
+				return nil, channelsAdminPublicTooMuchErr()
+			}
+			return nil, internalErr()
+		}
 	}
 	if req.ForCommunityPeer {
 		channels, err := r.deps.Channels.ListCommunityLinkableChannels(ctx, userID)
@@ -32,7 +44,15 @@ func (r *Router) onChannelsGetAdminedPublicChannels(ctx context.Context, req *tg
 		r.applyUsernamesToPeerObjects(ctx, nil, chats)
 		return &tg.MessagesChats{Chats: chats}, nil
 	}
-	channels, err := r.deps.Channels.ListAdminedPublicChannels(ctx, userID)
+	var channels []domain.Channel
+	if limits != nil && !req.ForPersonal {
+		// The plain list is what the "too many public links" sheet shows:
+		// the public channels the user owns -- the ones counted toward the
+		// limit and whose link they can revoke.
+		channels, err = limits.ListOwnedPublicChannels(ctx, userID)
+	} else {
+		channels, err = r.deps.Channels.ListAdminedPublicChannels(ctx, userID)
+	}
 	if err != nil {
 		return nil, internalErr()
 	}
@@ -40,6 +60,16 @@ func (r *Router) onChannelsGetAdminedPublicChannels(ctx context.Context, req *tg
 	r.applyUsernamesToPeerObjects(ctx, nil, chats)
 	return &tg.MessagesChats{Chats: chats}, nil
 }
+
+// publicChannelsLimitService is the optional channels capability behind the
+// public-link limit (app/channels WithPublicChannelsLimit). Kept out of
+// ChannelsService so focused test doubles need not implement it.
+type publicChannelsLimitService interface {
+	CheckPublicChannelsLimit(ctx context.Context, userID int64) error
+	ListOwnedPublicChannels(ctx context.Context, userID int64) ([]domain.Channel, error)
+}
+
+func channelsAdminPublicTooMuchErr() error { return tgerr400("CHANNELS_ADMIN_PUBLIC_TOO_MUCH") }
 
 func (r *Router) onChannelsDeleteParticipantHistory(ctx context.Context, req *tg.ChannelsDeleteParticipantHistoryRequest) (*tg.MessagesAffectedHistory, error) {
 	if r.deps.Channels == nil {
@@ -83,6 +113,9 @@ func (r *Router) onChannelsToggleJoinToSend(ctx context.Context, req *tg.Channel
 }
 
 func (r *Router) onChannelsToggleJoinRequest(ctx context.Context, req *tg.ChannelsToggleJoinRequestRequest) (tg.UpdatesClass, error) {
+	if guard, ok := req.GetGuardBot(); ok { // wave5-joinq
+		return r.toggleJoinRequestGuardBot(ctx, req, guard)
+	}
 	return r.applyChannelAdminStateMutation(ctx, req.Channel, func(ctx context.Context, userID, channelID int64) (domain.Channel, error) {
 		return r.deps.Channels.SetJoinRequest(ctx, userID, channelID, req.Enabled)
 	})
@@ -212,12 +245,16 @@ func (r *Router) onChannelsGetParticipants(ctx context.Context, req *tg.Channels
 		zap.Int("participants", len(participants)),
 		zap.Int("users", len(users)),
 	)
-	return &tg.ChannelsChannelParticipants{
+	out := &tg.ChannelsChannelParticipants{
 		Count:        list.Count,
 		Participants: participants,
 		Chats:        []tg.ChatClass{},
 		Users:        users,
-	}, nil
+	}
+	if filter.Kind == domain.ChannelParticipantsKicked && filter.Query == "" { // wave3-small: banned sender chats
+		r.bannedSenderChatParticipants(ctx, userID, ref.ID, req.Offset, out)
+	}
+	return out, nil
 }
 
 func (r *Router) onChannelsGetParticipant(ctx context.Context, req *tg.ChannelsGetParticipantRequest) (*tg.ChannelsChannelParticipant, error) {
@@ -237,6 +274,15 @@ func (r *Router) onChannelsGetParticipant(ctx context.Context, req *tg.ChannelsG
 		return nil, peerIDInvalidErr()
 	}
 	member, err := r.deps.Channels.GetParticipant(ctx, userID, channelID, peer.ID)
+	if peer.ID == userID && (errors.Is(err, domain.ErrUserNotParticipant) || err == nil && member.Status == domain.ChannelMemberLeft) {
+		// Self outside the channel: a news-only subscriber is a participant
+		// (channelParticipantSelf, the desktop client's in_news check); an
+		// unsubscribed broadcast channel is USER_NOT_PARTICIPANT; supergroups
+		// keep the regular reply below.
+		if resp, handled, newsErr := r.newsSelfParticipant(ctx, userID, channelID); handled {
+			return resp, newsErr
+		}
+	}
 	if err != nil {
 		return nil, channelParticipantErr(err)
 	}
@@ -325,6 +371,20 @@ func (r *Router) onChannelsInviteToChannel(ctx context.Context, req *tg.Channels
 	if !view.Self.CanInviteUsers(view.Channel) {
 		return nil, channelInviteErr(domain.ErrChannelAdminRequired)
 	}
+	// Bots can join a broadcast channel only as admins (channels.editAdmin);
+	// chat_invite privacy no longer filters them, so reject the plain-member
+	// write explicitly, as TDesktop's local USER_BOT handling expects.
+	if view.Channel.Broadcast && !view.Channel.Megagroup {
+		for _, targetUserID := range userIDs {
+			bot, _, err := r.lookupUserBotStatus(ctx, targetUserID)
+			if err != nil {
+				return nil, internalErr()
+			}
+			if bot {
+				return nil, tgerr400("USER_BOT")
+			}
+		}
+	}
 	userIDs, missingInvitees, err := r.filterChatInvitePrivacy(ctx, userID, userIDs)
 	if err != nil {
 		return nil, internalErr()
@@ -350,6 +410,7 @@ func (r *Router) onChannelsInviteToChannel(ctx context.Context, req *tg.Channels
 	r.pushChannelUpdates(ctx, userID, res.Channel.ID, nil, func(viewerUserID int64) *tg.Updates {
 		return r.channelOperationUpdatesWithPeerCache(ctx, viewerUserID, res, cache)
 	})
+	r.botAPIChannelMembersJoined(ctx, userID, res, false) // wave2-updates
 	return &tg.MessagesInvitedUsers{Updates: updates, MissingInvitees: missingInvitees}, nil
 }
 
@@ -377,16 +438,23 @@ func (r *Router) onChannelsJoinChannel(ctx context.Context, input tg.InputChanne
 	res, err := r.deps.Channels.JoinChannel(ctx, userID, ref.ID, int(r.clock.Now().Unix()))
 	if err != nil {
 		if errors.Is(err, domain.ErrInviteRequestSent) && res.Channel.ID != 0 {
+			if out, handled, guardErr := r.guardChatJoinRequest(ctx, userID, res.Channel, ""); handled { // wave5-joinq
+				return out, guardErr
+			}
 			r.pushPendingJoinRequestsToAdmins(ctx, res.Channel)
+			r.botAPIChannelJoinRequested(ctx, userID, res.Channel, "") // wave2-updates
 		}
 		return nil, channelInviteErr(err)
 	}
 	r.invalidateChannelFullBotInfoCacheForChannel(res.Channel.ID)
 	r.addOnlineChannelMemberships(res.Channel.ID, channelMemberUserIDs(res.Members)...)
+	// Joining as a member supersedes a news-only subscription.
+	r.clearNewsSubscription(ctx, userID, res.Channel.ID)
 	updates := r.channelOperationUpdates(ctx, userID, res)
 	r.pushChannelUpdates(ctx, userID, res.Channel.ID, res.Recipients, func(viewerUserID int64) *tg.Updates {
 		return r.channelOperationUpdates(ctx, viewerUserID, res)
 	})
+	r.botAPIChannelMembersJoined(ctx, userID, res, false) // wave2-updates
 	// Layer 227：channels.joinChannel 返回 messages.ChatInviteJoinResult；
 	// 正常加入即 chatInviteJoinResultOk 包裹本次操作的 updates。
 	return &tg.MessagesChatInviteJoinResultOk{Updates: updates}, nil
@@ -404,6 +472,15 @@ func (r *Router) onChannelsLeaveChannel(ctx context.Context, input tg.InputChann
 	if err != nil {
 		return nil, err
 	}
+	// A news-only subscriber (channel.in_news) is not a member: leaving drops
+	// the subscription. A member's subscription, if any, is cleared too.
+	if updates, handled, err := r.leaveNewsOnlyChannel(ctx, userID, channelID); handled || err != nil {
+		return updates, err
+	}
+	return r.leaveChannelAsMember(ctx, userID, channelID)
+}
+
+func (r *Router) leaveChannelAsMember(ctx context.Context, userID, channelID int64) (*tg.Updates, error) {
 	res, err := r.deps.Channels.LeaveChannel(ctx, userID, channelID, int(r.clock.Now().Unix()))
 	if err != nil {
 		return nil, channelAdminErr(err)
@@ -415,6 +492,7 @@ func (r *Router) onChannelsLeaveChannel(ctx context.Context, input tg.InputChann
 	r.pushChannelUpdates(ctx, userID, res.Channel.ID, res.Recipients, func(viewerUserID int64) *tg.Updates {
 		return r.channelOperationUpdates(ctx, viewerUserID, res)
 	})
+	r.botAPIChannelMemberLeft(ctx, userID, res) // wave2-updates
 	return updates, nil
 }
 
@@ -511,6 +589,7 @@ func (r *Router) onChannelsEditAdmin(ctx context.Context, req *tg.ChannelsEditAd
 	r.pushChannelUpdates(ctx, userID, res.Channel.ID, res.Recipients, func(viewerUserID int64) *tg.Updates {
 		return r.channelParticipantUpdatesWithPeerCache(ctx, viewerUserID, userID, res.Channel, res.Previous, res.Participant, res.Date, cache)
 	})
+	r.botAPIChannelMemberChanged(ctx, userID, res.Channel, res.Previous, res.Participant, res.Date, false) // wave2-updates
 	return updates, nil
 }
 
@@ -525,6 +604,9 @@ func (r *Router) onChannelsEditBanned(ctx context.Context, req *tg.ChannelsEditB
 	channelID, err := r.channelIDFromInput(ctx, userID, req.Channel)
 	if err != nil {
 		return nil, err
+	}
+	if _, isChannel := req.Participant.(*tg.InputPeerChannel); isChannel { // wave3-small
+		return r.onChannelsEditBannedSenderChat(ctx, userID, channelID, req.Participant, req.BannedRights)
 	}
 	participant, ok := r.domainPeerFromInputPeer(userID, req.Participant)
 	if !ok || participant.Type != domain.PeerTypeUser || participant.ID == 0 {
@@ -566,6 +648,11 @@ func (r *Router) onChannelsEditBanned(ctx context.Context, req *tg.ChannelsEditB
 	}
 	updates := build(userID)
 	r.pushChannelUpdates(ctx, userID, res.Channel.ID, res.Recipients, build)
+	// wave2-updates: the kick service message and the member change reach bots.
+	if res.ServiceEvent.Pts != 0 && res.Message.ID > 0 {
+		r.enqueueBotAPIChannelServiceMessage(ctx, userID, res.Channel, res.Message, res.ServiceEvent)
+	}
+	r.botAPIChannelMemberChanged(ctx, userID, res.Channel, res.Previous, res.Participant, res.Date, false)
 	return updates, nil
 }
 
@@ -606,6 +693,7 @@ func (r *Router) onChannelsGetAdminLog(ctx context.Context, req *tg.ChannelsGetA
 	}
 	events := tgChannelAdminLogEvents(userID, res.Events)
 	chats := []tg.ChatClass{tgChannelChatMin(userID, res.Channel)}
+	chats = appendUniqueTGChats(chats, r.adminLogSenderChats(ctx, userID, res.Events)...) // wave3-small
 	users := r.channelAdminLogUsers(ctx, userID, res.Events)
 	r.applyPeerReadModels(ctx, userID, users, chats)
 	return &tg.ChannelsAdminLogResults{
@@ -670,6 +758,10 @@ func (r *Router) onMessagesHideChatJoinRequest(ctx context.Context, req *tg.Mess
 		return r.channelOperationUpdates(ctx, viewerUserID, res)
 	})
 	r.pushPendingJoinRequestsToAdmins(ctx, res.Channel)
+	if req.Approved {
+		r.botAPIChannelMembersJoined(ctx, userID, res, true) // wave2-updates
+	}
+	r.joinRequestHiddenByAdmin(ctx, res, view.Channel.ID, targets[0], req.Approved) // wave5-joinq
 	return updates, nil
 }
 
@@ -708,6 +800,7 @@ func (r *Router) onMessagesHideAllChatJoinRequests(ctx context.Context, req *tg.
 		return r.channelOperationUpdates(ctx, viewerUserID, res)
 	})
 	r.pushPendingJoinRequestsToAdmins(ctx, res.Channel)
+	r.joinRequestsHiddenByAdmin(ctx, view.Channel.ID, hash, req.Approved) // wave5-joinq
 	return updates, nil
 }
 
@@ -949,6 +1042,8 @@ func domainChannelParticipantsFilter(filter tg.ChannelParticipantsFilterClass) d
 
 func channelAdminErr(err error) error {
 	switch {
+	case errors.Is(err, domain.ErrChannelsAdminPublicTooMuch):
+		return channelsAdminPublicTooMuchErr()
 	case errors.Is(err, domain.ErrChannelNotModified):
 		return tgerr400("CHAT_NOT_MODIFIED")
 	case errors.Is(err, domain.ErrChatPublicRequired):

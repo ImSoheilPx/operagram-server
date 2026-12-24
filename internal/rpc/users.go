@@ -19,12 +19,18 @@ const maxRequirementsToContactUsers = 100
 // registerUsers 注册 users.* RPC handler。
 func (r *Router) registerUsers(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.UsersGetUsersRequest](d, tlprofile.SemanticMethodUsersGetUsers, func(ctx context.Context, layerRequest *tg.UsersGetUsersRequest) (any, error) {
-		return r.onUsersGetUsers(ctx, layerRequest.
+		users, err := r.onUsersGetUsers(ctx, layerRequest.
 			ID)
+		r.localizeBotUsers(ctx, users) // wave3-small
+		return users, err
 	})
 	registerRPC[*tg.UsersGetFullUserRequest](d, tlprofile.SemanticMethodUsersGetFullUser, func(ctx context.Context, layerRequest *tg.UsersGetFullUserRequest) (any, error) {
-		return r.onUsersGetFullUser(ctx, layerRequest.
+		full, err := r.onUsersGetFullUser(ctx, layerRequest.
 			ID)
+		if full != nil { // wave3-small
+			r.localizeBotUsers(ctx, full.Users)
+		}
+		return full, err
 	})
 	registerRPC[*tg.UsersGetRequirementsToContactRequest](d, tlprofile.SemanticMethodUsersGetRequirementsToContact, func(ctx context.Context, layerRequest *tg.UsersGetRequirementsToContactRequest) (any, error) {
 		return r.onUsersGetRequirementsToContact(ctx, layerRequest.
@@ -184,7 +190,10 @@ func (r *Router) onUsersGetFullUser(ctx context.Context, id tg.InputUserClass) (
 		r.applyStoriesPinnedAvailableToUserFull(ctx, currentUserID, u.ID, &full)
 		r.applyNotifySettingsToUserFull(ctx, currentUserID, u.ID, &full)
 		r.applyBotVerificationToUserFull(ctx, u.ID, &full)
+		r.applyStarRefProgramToUserFull(ctx, u, &full) // wave3-affiliate
+		r.applyScopedBotSettingsToUserFull(ctx, currentUserID, u, &full)
 		applyPrivateContactRestrictionToUserFull(&full, contactRestriction)
+		r.applyReadDatesPrivateToUserFull(ctx, currentUserID, u, &full)
 		chats := r.applyPersonalChannelToUserFull(ctx, currentUserID, u.PersonalChannelID, &full)
 		return &tg.UsersUserFull{
 			FullUser: full,
@@ -212,7 +221,12 @@ func (r *Router) onUsersGetFullUser(ctx context.Context, id tg.InputUserClass) (
 	// is not baked into the per-(viewer,target) cache, so a revoked badge is gone on
 	// the next response instead of lingering for the cache TTL.
 	r.applyBotVerificationToUserFull(ctx, u.ID, &full)
+	r.applyStarRefProgramToUserFull(ctx, u, &full) // wave3-affiliate
+	// Per-chat/per-language commands and menu button: after the cache, since the
+	// language comes from the calling client.
+	r.applyScopedBotSettingsToUserFull(ctx, currentUserID, u, &full)
 	applyPrivateContactRestrictionToUserFull(&full, contactRestriction)
+	r.applyReadDatesPrivateToUserFull(ctx, currentUserID, u, &full)
 	chats := r.applyPersonalChannelToUserFull(ctx, currentUserID, u.PersonalChannelID, &full)
 	return &tg.UsersUserFull{
 		FullUser: full,
@@ -322,6 +336,9 @@ func (r *Router) buildUserFullProjection(ctx context.Context, currentUserID int6
 		Settings:       tg.PeerSettings{},
 		NotifySettings: *tdesktop.NotifySettings(),
 	}
+	if tab, ok := r.mainTabFor(ctx, domain.Peer{Type: domain.PeerTypeUser, ID: u.ID}); ok {
+		full.SetMainTab(tab)
+	}
 	if u.ID != currentUserID {
 		if svc, ok := r.deps.Messages.(PrivateNoForwardsService); ok {
 			state, err := svc.GetPrivateNoForwards(ctx, currentUserID, u.ID)
@@ -369,6 +386,9 @@ func (r *Router) buildUserFullProjection(ctx context.Context, currentUserID int6
 			}
 			break
 		}
+	}
+	if err := r.fillUserFullWallpaper(ctx, currentUserID, u.ID, &full); err != nil {
+		return tg.UserFull{}, err
 	}
 	if err := r.fillUserFullPhotos(ctx, currentUserID, u.ID, visibility[domain.PrivacyKeyProfilePhoto], &full); err != nil {
 		return tg.UserFull{}, err

@@ -59,6 +59,8 @@ func (r *Router) botAPIQueuedUpdates(ctx context.Context, botID int64, offset in
 		return nil, nil
 	}
 	events, leadingSkipped := r.botAPIQueuedUpdateEvents(ctx, botID, items, r.clock.Now())
+	events = r.botAPIAttachBusinessMessages(ctx, botID, events) // wave4-business
+	events = botAPIAttachGuestMessages(events)                  // wave5-guest
 	if leadingSkipped > 0 {
 		if err := r.deps.BotAPIUpdates.ConfirmBotAPIUpdates(ctx, botID, leadingSkipped); err != nil {
 			return nil, err
@@ -67,7 +69,10 @@ func (r *Router) botAPIQueuedUpdates(ctx context.Context, botID int64, offset in
 	if len(events) == 0 {
 		return nil, nil
 	}
-	return r.enrichUpdateEvents(ctx, botID, events), nil
+	r.botAPIAttachReplies(ctx, botID, events)
+	events = r.enrichUpdateEvents(ctx, botID, events)
+	r.botAPIAttachLanguageCodes(ctx, events) // wave2-updates
+	return events, nil
 }
 
 func (r *Router) botAPIQueuedUpdateEvents(ctx context.Context, botID int64, items []domain.BotAPIUpdate, now time.Time) ([]domain.UpdateEvent, int64) {
@@ -154,7 +159,7 @@ func (r *Router) botAPIQueuedChannelMessages(ctx context.Context, botID int64, i
 		}
 		byID := make(map[int]domain.ChannelMessage, len(history.Messages))
 		for _, msg := range history.Messages {
-			if msg.ID <= 0 || msg.Deleted || msg.Action != nil {
+			if msg.ID <= 0 || msg.Deleted {
 				continue
 			}
 			byID[msg.ID] = msg
@@ -176,6 +181,32 @@ func botAPIQueuedUpdateKind(botID int64, item domain.BotAPIUpdate, now time.Time
 	}
 	if item.Ephemeral != nil && !botAPIQueuedEphemeralValid(botID, item, now) {
 		return "", false
+	}
+	if item.Kind.IsEventKind() {
+		// Event kinds carry their own payload and no message (see
+		// botapi_update_events.go); they never fall through to the peer checks.
+		if !botAPIQueuedEventValid(item, now) {
+			return "", false
+		}
+		return eventType, true
+	}
+	if item.Kind == domain.BotAPIUpdatePreCheckoutQuery {
+		query := item.PreCheckout
+		if query == nil || query.ID == 0 || query.BotUserID != botID || query.UserID <= 0 ||
+			query.Currency == "" || query.TotalAmount <= 0 || item.Date <= 0 {
+			return "", false
+		}
+		// The gate lives 10 seconds, so a queued question that was never read is
+		// worthless: letting it through would only deliver a query whose window
+		// has already closed and confuse the bot into answering a stale id.
+		if !now.Before(time.Unix(int64(item.Date), 0).Add(preCheckoutTimeout)) {
+			return "", false
+		}
+		// Returned here rather than falling through: the checks below require a
+		// message id and a peer type, and a pre-checkout question has neither by
+		// design. Letting it fall through rejected every question after it had
+		// already been validated, which is why the bot never saw one.
+		return eventType, true
 	}
 	if item.Kind == domain.BotAPIUpdateCallbackQuery {
 		if item.Date <= 0 || !now.Before(time.Unix(int64(item.Date), 0).Add(botCallbackTimeout)) {
@@ -232,6 +263,9 @@ func botAPIQueuedUpdateEventFromMessages(botID int64, item domain.BotAPIUpdate, 
 	if !ok {
 		return domain.UpdateEvent{}, false
 	}
+	if item.Kind.IsEventKind() {
+		return botAPIQueuedEventUpdate(botID, item), true
+	}
 	if item.Ephemeral != nil {
 		message := item.Ephemeral.EphemeralMessage()
 		event := domain.UpdateEvent{
@@ -244,6 +278,23 @@ func botAPIQueuedUpdateEventFromMessages(botID int64, item domain.BotAPIUpdate, 
 			event.BotCallbackQuery = &callback
 		}
 		return event, true
+	}
+	// A pre-checkout query is not about any message: it carries only the order
+	// fields, with no peer and no message id. It therefore has to be handled
+	// before the peer switch below, which would drop it for having neither.
+	if eventType == domain.UpdateEventBotPreCheckoutQuery {
+		query := item.PreCheckout
+		if query == nil {
+			return domain.UpdateEvent{}, false
+		}
+		preCheckout := *query
+		return domain.UpdateEvent{
+			UserID:         botID,
+			Type:           eventType,
+			BotAPIUpdateID: item.ID,
+			Date:           item.Date,
+			BotPreCheckout: &preCheckout,
+		}, true
 	}
 	if eventType == domain.UpdateEventBotCallbackQuery && item.Callback.InlineMessage != nil {
 		callback := *item.Callback
@@ -337,13 +388,18 @@ func botAPIQueuedUpdateEventFromMessages(botID int64, item domain.BotAPIUpdate, 
 
 func botAPIUpdateEventType(kind domain.BotAPIUpdateKind) (domain.UpdateEventType, bool) {
 	switch kind {
-	case domain.BotAPIUpdateMessage:
+	case domain.BotAPIUpdateMessage, domain.BotAPIUpdateChannelPost:
 		return domain.UpdateEventNewMessage, true
-	case domain.BotAPIUpdateEditedMessage:
+	case domain.BotAPIUpdateEditedMessage, domain.BotAPIUpdateEditedChannelPost:
 		return domain.UpdateEventEditMessage, true
 	case domain.BotAPIUpdateCallbackQuery:
 		return domain.UpdateEventBotCallbackQuery, true
+	case domain.BotAPIUpdatePreCheckoutQuery:
+		return domain.UpdateEventBotPreCheckoutQuery, true
 	default:
+		if kind.IsEventKind() {
+			return domain.UpdateEventBotAPIEvent, true
+		}
 		return "", false
 	}
 }
@@ -352,6 +408,7 @@ func botAPIUpdateEventType(kind domain.BotAPIUpdateKind) (domain.UpdateEventType
 // dispatcher（性能审计 H2）：发送者 RPC 不再为 bot 判定 miss / INSERT 多等 PG 往返。
 // dispatcher 未启动（测试/未装配）时同步执行，行为不变。
 func (r *Router) enqueueBotAPIPrivateMessageUpdateAsync(ctx context.Context, res domain.SendPrivateTextResult) {
+	r.enqueueBusinessMessageUpdatesAsync(ctx, res) // wave4-business
 	if r == nil || r.deps.BotAPIUpdates == nil || res.Duplicate || res.RecipientMessage.ID <= 0 {
 		return
 	}
@@ -362,6 +419,7 @@ func (r *Router) enqueueBotAPIPrivateMessageUpdateAsync(ctx context.Context, res
 
 // enqueueBotAPIPrivateEditUpdatesAsync 同上，覆盖私聊编辑的 edited_message 队列写入。
 func (r *Router) enqueueBotAPIPrivateEditUpdatesAsync(ctx context.Context, res domain.EditMessageResult) {
+	r.enqueueBusinessEditUpdatesAsync(ctx, res) // wave4-business
 	if r == nil || r.deps.BotAPIUpdates == nil || len(res.Edited) == 0 {
 		return
 	}
@@ -444,7 +502,7 @@ func (r *Router) enqueueBotAPIChannelMessageUpdateForBots(ctx context.Context, r
 		}
 		if _, created, err := r.deps.BotAPIUpdates.EnqueueBotAPIUpdate(ctx, domain.EnqueueBotAPIUpdateRequest{
 			BotUserID: botID,
-			Kind:      domain.BotAPIUpdateMessage,
+			Kind:      botAPIChannelMessageKind(res.Channel, res.Message, false),
 			Peer:      domain.Peer{Type: domain.PeerTypeChannel, ID: res.Message.ChannelID},
 			MessageID: res.Message.ID,
 			SourcePts: res.Event.Pts,
@@ -493,7 +551,7 @@ func (r *Router) enqueueBotAPIChannelEditMessageUpdate(ctx context.Context, orig
 		}
 		if _, created, err := r.deps.BotAPIUpdates.EnqueueBotAPIUpdate(ctx, domain.EnqueueBotAPIUpdateRequest{
 			BotUserID: botID,
-			Kind:      domain.BotAPIUpdateEditedMessage,
+			Kind:      botAPIChannelMessageKind(res.Channel, res.Message, true),
 			Peer:      domain.Peer{Type: domain.PeerTypeChannel, ID: res.Message.ChannelID},
 			MessageID: res.Message.ID,
 			SourcePts: res.Event.Pts,
@@ -534,6 +592,9 @@ func botAPIMessageProjectable(msg domain.Message) bool {
 	if msg.Body != "" {
 		return true
 	}
+	if msg.ChannelAction != nil {
+		return botAPIChannelActionProjectable(msg, *msg.ChannelAction)
+	}
 	return botAPIMessageMediaProjectable(msg.Media)
 }
 
@@ -556,6 +617,20 @@ func botAPIMessageMediaProjectable(media *domain.MessageMedia) bool {
 		return media.Poll != nil
 	case domain.MessageMediaKindGeoLive:
 		return media.GeoLive != nil
+	case domain.MessageMediaKindDice:
+		return media.Dice != nil && media.Dice.Emoticon != ""
+	case domain.MessageMediaKindStory:
+		return media.Story != nil && media.Story.ID > 0 && media.Story.Peer.ID != 0
+	case domain.MessageMediaKindGiveaway:
+		return media.Giveaway != nil && len(media.Giveaway.Channels) > 0
+	case domain.MessageMediaKindInvoice:
+		return media.ProductInvoice != nil
+	case domain.MessageMediaKindTodo:
+		return media.Todo != nil
+	case domain.MessageMediaKindGame: // wave3-games
+		return media.IsGame()
+	case domain.MessageMediaKindWidget: // wave4-content
+		return media.Widget != nil
 	case domain.MessageMediaKindService:
 		if media.ServiceAction == nil {
 			return false
@@ -565,6 +640,20 @@ func botAPIMessageMediaProjectable(media *domain.MessageMedia) bool {
 			return media.ServiceAction.WebViewData != nil
 		case domain.MessageServiceActionRequestedPeer:
 			return botAPIRequestedPeerProjectable(media.ServiceAction.RequestedPeer)
+		case domain.MessageServiceActionManagedBotCreated: // wave5-managed
+			return media.ServiceAction.ManagedBotID != 0
+		case domain.MessageServiceActionBotAllowed:
+			return true
+		case domain.MessageServiceActionPinMessage:
+			// Projected as pinned_message; the pinned message is the reply target.
+			return true
+		case domain.MessageServiceActionSetMessagesTTL: // wave3-small
+			return true
+		case domain.MessageServiceActionPayment:
+			// The service message has no media of its own; it is only reachable
+			// as successful_payment, so it would otherwise be filtered out here
+			// and the bot would never learn the charge id.
+			return media.ServiceAction.Payment != nil && media.ServiceAction.Payment.ChargeID != ""
 		default:
 			return false
 		}

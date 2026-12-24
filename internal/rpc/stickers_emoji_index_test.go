@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/owpengram/owpengram-td/clock"
@@ -9,6 +10,7 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/seed/catalog"
 )
 
 func emojiStickerRouter(t *testing.T) *Router {
@@ -217,4 +219,210 @@ func mustStickers(t *testing.T, r *Router, ctx context.Context, emoticon string,
 		t.Fatalf("getStickers %q: %v", emoticon, err)
 	}
 	return res
+}
+
+// TestMessagesGetStickersByCategory: a sticker-panel category tap sends all
+// the category's emoji glued together (TDesktop in its own order and with
+// variation selectors, Android in the group's order); the answer is the
+// stickers of each of those emoji. A key that is not one category's emoji
+// stays an ordinary (empty) search.
+func TestMessagesGetStickersByCategory(t *testing.T) {
+	r := emojiStickerRouter(t)
+	ctx := WithUserID(context.Background(), 1000000001)
+
+	// Approval: 👍 👏 👌 💪 ... -- the fixture only has 👍 stickers.
+	for _, key := range []string{"👍👏👌💪", "💪👌👏👍️", "👍 👏 👌"} {
+		if ids := stickerDocIDs(t, mustStickers(t, r, ctx, key, 0)); len(ids) != 2 || ids[0] != 201 || ids[1] != 202 {
+			t.Fatalf("category key %q = %v, want [201 202]", key, ids)
+		}
+	}
+	// Love ("❤" first) + a fire from another group is not a category.
+	if ids := stickerDocIDs(t, mustStickers(t, r, ctx, "👍🔥", 0)); len(ids) != 0 {
+		t.Fatalf("mixed key = %v, want none", ids)
+	}
+	// One emoji keeps its exact match.
+	if ids := stickerDocIDs(t, mustStickers(t, r, ctx, "🔥", 0)); len(ids) != 1 || ids[0] != 301 {
+		t.Fatalf("🔥 = %v, want [301]", ids)
+	}
+}
+
+func TestStickerCategoryEmoticons(t *testing.T) {
+	if got := stickerCategoryEmoticons("❤😍"); len(got) == 0 || got[0] != "❤" {
+		t.Fatalf("love key = %q, want the Love group", got)
+	}
+	for _, key := range []string{"", "❤", "❤x", "abc"} {
+		if got := stickerCategoryEmoticons(key); got != nil {
+			t.Fatalf("stickerCategoryEmoticons(%q) = %q, want nil", key, got)
+		}
+	}
+}
+
+func emojiSearchRouter(t *testing.T) *Router {
+	t.Helper()
+	r := emojiStickerRouter(t)
+	files := r.deps.Files.(*fakeFiles)
+	for id := int64(601); id <= 604; id++ {
+		files.docs[id] = domain.Document{ID: id, AccessHash: id, MimeType: "application/x-tgsticker", Attributes: []domain.DocumentAttribute{{Kind: domain.DocAttrCustomEmoji}}}
+	}
+	files.docs[605] = domain.Document{ID: 605, AccessHash: 605, MimeType: "application/x-tgsticker", Attributes: []domain.DocumentAttribute{{Kind: domain.DocAttrCustomEmoji}}}
+	files.sets[domain.StickerSetKindSystem] = []domain.StickerSet{
+		{ID: 30, Hash: 4, Emojis: true, SystemKey: domain.StickerSetSystemKeyEmojiDefaultStatuses, Packs: []domain.StickerPack{
+			{Emoticon: "💼", DocumentIDs: []int64{605}},
+		}},
+		{ID: 31, Hash: 5, SystemKey: "animated_emoji", Packs: []domain.StickerPack{
+			{Emoticon: "💼", DocumentIDs: []int64{201}}, // not custom emoji: never in emoji search
+		}},
+	}
+	files.sets[domain.StickerSetKindEmoji] = []domain.StickerSet{
+		{ID: 20, Hash: 3, Packs: []domain.StickerPack{
+			{Emoticon: "💼", DocumentIDs: []int64{601}},
+			{Emoticon: "🍔", DocumentIDs: []int64{602}},
+			{Emoticon: "👍", DocumentIDs: []int64{603}},
+			{Emoticon: "🙋‍♂️", DocumentIDs: []int64{604}},
+		}},
+	}
+	return r
+}
+
+func foundStickerIDs(t *testing.T, res tg.MessagesFoundStickersClass) ([]int64, int) {
+	t.Helper()
+	found, ok := res.(*tg.MessagesFoundStickers)
+	if !ok {
+		t.Fatalf("res = %T, want *tg.MessagesFoundStickers", res)
+	}
+	ids := make([]int64, 0, len(found.Stickers))
+	for _, d := range found.Stickers {
+		ids = append(ids, d.(*tg.Document).ID)
+	}
+	next, _ := found.GetNextOffset()
+	return ids, next
+}
+
+// TestMessagesSearchStickersByEmoji: TDesktop's category taps in the sticker
+// panel (stickers) and in the emoji-status / profile-photo pickers (emojis
+// flag) call messages.searchStickers with the category's emoji in emoticon
+// and q; the answer is the stickers / custom emoji of those emoji.
+func TestMessagesSearchStickersByEmoji(t *testing.T) {
+	r := emojiSearchRouter(t)
+	ctx := WithUserID(context.Background(), 1000000001)
+
+	res, err := r.onMessagesSearchStickers(ctx, &tg.MessagesSearchStickersRequest{
+		Q: "👍 🔥", Emoticon: "🔥👍️", LangCode: []string{"en"}, Limit: 50,
+	})
+	if err != nil {
+		t.Fatalf("searchStickers: %v", err)
+	}
+	if ids, next := foundStickerIDs(t, res); len(ids) != 3 || ids[0] != 301 || ids[1] != 201 || ids[2] != 202 || next != 0 {
+		t.Fatalf("stickers = %v next=%d, want [301 201 202] next=0", ids, next)
+	}
+	hash := res.(*tg.MessagesFoundStickers).Hash
+	if again, err := r.onMessagesSearchStickers(ctx, &tg.MessagesSearchStickersRequest{Emoticon: "🔥👍", Hash: hash}); err != nil {
+		t.Fatalf("searchStickers hash: %v", err)
+	} else if _, ok := again.(*tg.MessagesFoundStickersNotModified); !ok {
+		t.Fatalf("same hash = %T, want NotModified", again)
+	}
+
+	// Pages.
+	res, _ = r.onMessagesSearchStickers(ctx, &tg.MessagesSearchStickersRequest{Emoticon: "🔥👍", Limit: 2})
+	if ids, next := foundStickerIDs(t, res); len(ids) != 2 || next != 2 {
+		t.Fatalf("page 1 = %v next=%d, want 2 ids next=2", ids, next)
+	}
+	res, _ = r.onMessagesSearchStickers(ctx, &tg.MessagesSearchStickersRequest{Emoticon: "🔥👍", Offset: 2, Limit: 2})
+	if ids, next := foundStickerIDs(t, res); len(ids) != 1 || ids[0] != 202 || next != 0 {
+		t.Fatalf("page 2 = %v next=%d, want [202] next=0", ids, next)
+	}
+
+	// Custom emoji (status picker): emoji with a ZWJ sequence and VS16.
+	res, err = r.onMessagesSearchStickers(ctx, &tg.MessagesSearchStickersRequest{
+		Emojis: true, Q: "💼 🍔", Emoticon: "🙋‍♂️💼🍔",
+	})
+	if err != nil {
+		t.Fatalf("searchStickers emojis: %v", err)
+	}
+	if ids, _ := foundStickerIDs(t, res); len(ids) != 4 || ids[0] != 604 || ids[1] != 601 || ids[2] != 605 || ids[3] != 602 {
+		t.Fatalf("custom emoji = %v, want [604 601 605 602] (with the default-statuses set)", ids)
+	}
+
+	// Words alone find nothing.
+	res, _ = r.onMessagesSearchStickers(ctx, &tg.MessagesSearchStickersRequest{Q: "cat"})
+	if ids, _ := foundStickerIDs(t, res); len(ids) != 0 {
+		t.Fatalf("word search = %v, want none", ids)
+	}
+}
+
+func TestMessagesSearchCustomEmojiByEmoji(t *testing.T) {
+	r := emojiSearchRouter(t)
+	ctx := WithUserID(context.Background(), 1000000001)
+	res, err := r.onMessagesSearchCustomEmoji(ctx, &tg.MessagesSearchCustomEmojiRequest{Emoticon: "🍔👍💼"})
+	if err != nil {
+		t.Fatalf("searchCustomEmoji: %v", err)
+	}
+	list, ok := res.(*tg.EmojiList)
+	if !ok || len(list.DocumentID) != 4 || list.DocumentID[0] != 602 || list.DocumentID[1] != 603 || list.DocumentID[2] != 601 || list.DocumentID[3] != 605 {
+		t.Fatalf("searchCustomEmoji = %#v, want [602 603 601 605]", res)
+	}
+	if again, _ := r.onMessagesSearchCustomEmoji(ctx, &tg.MessagesSearchCustomEmojiRequest{Emoticon: "🍔👍💼", Hash: list.Hash}); again == nil {
+		t.Fatal("nil result")
+	} else if _, ok := again.(*tg.EmojiListNotModified); !ok {
+		t.Fatalf("same hash = %T, want NotModified", again)
+	}
+	if res, _ := r.onMessagesSearchCustomEmoji(ctx, &tg.MessagesSearchCustomEmojiRequest{Emoticon: "🦄"}); len(res.(*tg.EmojiList).DocumentID) != 0 {
+		t.Fatalf("unknown emoji = %#v, want empty", res)
+	}
+}
+
+func TestSplitIndexedEmoji(t *testing.T) {
+	byEmoji := map[string][]int64{"👍": {1}, "🙋‍♂": {2}, "🙋": {3}}
+	got := splitIndexedEmoji(normalizeStickerEmoticon("x 🙋‍♂️👍 🙋 🦄"), byEmoji, len("🙋‍♂"))
+	want := []string{"🙋‍♂", "👍", "🙋"}
+	if len(got) != len(want) {
+		t.Fatalf("split = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("split = %q, want %q", got, want)
+		}
+	}
+}
+
+// TestMessagesSearchStickersAcceptsWholeCategories: TDesktop sends a tapped
+// category's whole emoji list as q (and up to 32 of them glued in emoticon);
+// every seeded category must pass the length checks of all three search
+// methods it fires, not answer LIMIT_INVALID.
+func TestMessagesSearchStickersAcceptsWholeCategories(t *testing.T) {
+	r := emojiSearchRouter(t)
+	ctx := WithUserID(context.Background(), 1000000001)
+	var all []catalog.EmojiGroup
+	for _, list := range []func() ([]catalog.EmojiGroup, int){
+		catalog.EmojiGroups, catalog.EmojiStickerGroups, catalog.EmojiStatusGroups, catalog.EmojiProfilePhotoGroups,
+	} {
+		groups, _ := list()
+		all = append(all, groups...)
+	}
+	if len(all) == 0 {
+		t.Fatal("no seeded emoji groups")
+	}
+	for _, g := range all {
+		if len(g.Emoticons) == 0 {
+			continue // Premium: drawn by the client, never searched
+		}
+		q := strings.Join(g.Emoticons, " ")
+		first := g.Emoticons
+		if len(first) > 32 {
+			first = first[:32]
+		}
+		emoticon := strings.Join(first, "")
+		if _, err := r.onMessagesSearchStickers(ctx, &tg.MessagesSearchStickersRequest{Emojis: true, Q: q, Emoticon: emoticon, Limit: 50}); err != nil {
+			t.Fatalf("searchStickers %s (%d emoji): %v", g.Title, len(g.Emoticons), err)
+		}
+		if _, err := r.onMessagesSearchEmojiStickerSets(ctx, &tg.MessagesSearchEmojiStickerSetsRequest{Q: q}); err != nil {
+			t.Fatalf("searchEmojiStickerSets %s: %v", g.Title, err)
+		}
+		if _, err := r.onMessagesSearchStickerSets(ctx, &tg.MessagesSearchStickerSetsRequest{Q: q}); err != nil {
+			t.Fatalf("searchStickerSets %s: %v", g.Title, err)
+		}
+		if _, err := r.onMessagesSearchCustomEmoji(ctx, &tg.MessagesSearchCustomEmojiRequest{Emoticon: strings.Join(g.Emoticons, "")}); err != nil {
+			t.Fatalf("searchCustomEmoji %s: %v", g.Title, err)
+		}
+	}
 }

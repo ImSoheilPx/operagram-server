@@ -8,8 +8,9 @@ import { ActionButton } from "../components/ActionButton";
 import { Avatar } from "../components/Avatar";
 import { DataTable, type Column, type SortState } from "../components/DataTable";
 import { StorageSettings, isStorageGroup } from "../components/StorageSettings";
+import { StorageObjectsTab } from "./StorageObjectsTab";
 import { Alert, LoadingSurface, Metric, PageFrame } from "../components/ui";
-import { displayUsername, formatBytes, formatQuantity } from "../lib/format";
+import { displayUsername, formatBytes, formatQuantity, formatRelative } from "../lib/format";
 import { useDebounced } from "../lib/useDebounced";
 import type { Navigate } from "../routing";
 import type { AccountStorageRow, EnvGroup, StorageStatsResponse } from "../types";
@@ -158,6 +159,11 @@ function StorageOverviewTab({ navigate }: { navigate: Navigate }) {
         <Metric label={"System content"} value={stats ? formatBytes(stats.SystemBytes) : "-"} loading={statsLoading} />
         <Metric label={"Backend"} value={stats?.BackendKind ?? "-"} loading={statsLoading} />
       </div>
+      {stats?.as_of && (
+        <p className="metric-row-note" title={new Date(stats.as_of).toLocaleString()}>
+          {`Totals updated ${formatRelative(stats.as_of)}; they are recounted every couple of minutes.`}
+        </p>
+      )}
 
       <div className="list-controls">
         <label className="searchbox">
@@ -200,18 +206,21 @@ function StorageOverviewTab({ navigate }: { navigate: Navigate }) {
 }
 
 export function StoragePage({ navigate }: { navigate: Navigate }) {
-  const [tab, setTab] = useState<"overview" | "limits">("overview");
+  const [tab, setTab] = useState<"overview" | "objects" | "limits">("overview");
   return (
     <PageFrame title={"Storage"}>
       <div className="tab-bar" role="tablist" aria-label={"Storage sections"}>
         <button className={`tab-btn ${tab === "overview" ? "active" : ""}`} type="button" role="tab" aria-selected={tab === "overview"} onClick={() => setTab("overview")}>
           {"Usage"}
         </button>
+        <button className={`tab-btn ${tab === "objects" ? "active" : ""}`} type="button" role="tab" aria-selected={tab === "objects"} onClick={() => setTab("objects")}>
+          {"Objects"}
+        </button>
         <button className={`tab-btn ${tab === "limits" ? "active" : ""}`} type="button" role="tab" aria-selected={tab === "limits"} onClick={() => setTab("limits")}>
           {"Limits and retention"}
         </button>
       </div>
-      {tab === "overview" ? <StorageOverviewTab navigate={navigate} /> : <LimitsRetentionSection />}
+      {tab === "overview" ? <StorageOverviewTab navigate={navigate} /> : tab === "objects" ? <StorageObjectsTab /> : <LimitsRetentionSection />}
     </PageFrame>
   );
 }
@@ -264,11 +273,13 @@ export const CATEGORY_AGE_FIELDS: { key: string; envKey: string; label: string }
 // zone" section instead of listing them alongside Photo/Video/Music/etc.
 export const DANGER_ZONE_CATEGORY_KEYS = new Set(["gif", "avatar"]);
 
-// Mirrors internal/app/files.MaxUploadPartBytes * MaxUploadParts -- the
-// protocol's own upload-part-count ceiling that TELESRV_STORAGE_MAX_UPLOAD_FILE_BYTES
-// can never legally exceed (internal/config validates this server-side too;
+// Mirrors internal/domain.UploadPartBytes and UploadPartBytes * UploadMaxParts
+// -- one upload part, and the protocol's own upload-part-count ceiling that
+// TELESRV_UPLOAD_MAX_FILE_BYTES_DEFAULT/_PREMIUM can never legally exceed
+// (internal/config and the panel's save check validate this server-side too;
 // this is just an early, friendlier warning in the form).
-export const PROTOCOL_UPLOAD_CEILING_BYTES = 524288 * 8000;
+export const UPLOAD_PART_BYTES = 524288;
+export const PROTOCOL_UPLOAD_CEILING_BYTES = UPLOAD_PART_BYTES * 8000;
 
 // parseDurationMinutes reads a Go-style duration string (e.g. "720h", "90m",
 // "1h30m") and returns the total as minutes. Unrecognized/empty input is 0.
@@ -347,7 +358,7 @@ export function ManualPurgeStorageModal({ onClose }: { onClose: () => void }) {
             <div className="danger-zone-box-title">{"Danger zone"}</div>
             <div className="danger-zone-box-body">
               <p className="env-field-desc">
-                {"Avatar also purges system bot avatars (auto-restored on next restart). GIF also purges the bundled GIF catalog (@gif) -- permanently, unless its source file is still in TELESRV_GIF_SEED_DIR."}
+                {"Avatar also purges system bot avatars (auto-restored on next restart). GIF also purges the GIF catalog (@gif); GIFs from a GIF pack come back on the next restart or Import packs."}
               </p>
               {CATEGORY_AGE_FIELDS.filter((f) => DANGER_ZONE_CATEGORY_KEYS.has(f.key)).map((field) => (
                 <label key={field.key} className="checkline">

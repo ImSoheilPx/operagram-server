@@ -33,6 +33,13 @@ func newOwner(t *testing.T, users *memory.UserStore, phone string) domain.User {
 // 保证单测确定性；异步派发由 mtprotoedge bot e2e 覆盖），返回 BotFather 最新回复文本。
 func sendToBotFather(t *testing.T, svc *Service, messages *memory.MessageStore, owner domain.User, text string) string {
 	t.Helper()
+	return latestBotFatherMessage(t, svc, messages, owner, text).Body
+}
+
+// latestBotFatherMessage 与 sendToBotFather 相同，但返回整条消息（含 ReplyMarkup），
+// 供按钮式对话的断言使用。
+func latestBotFatherMessage(t *testing.T, svc *Service, messages *memory.MessageStore, owner domain.User, text string) domain.Message {
+	t.Helper()
 	ctx := context.Background()
 	svc.respondAsBotFather(owner.ID, text)
 	list, err := messages.ListByUser(ctx, owner.ID, domain.MessageFilter{
@@ -52,7 +59,7 @@ func sendToBotFather(t *testing.T, svc *Service, messages *memory.MessageStore, 
 	if latest.ID == 0 {
 		t.Fatalf("no BotFather reply after sending %q", text)
 	}
-	return latest.Body
+	return latest
 }
 
 var tokenRe = regexp.MustCompile(`(\d+):([A-Za-z0-9_-]{35})`)
@@ -324,7 +331,7 @@ func TestBotFatherMyBotsAndLimit(t *testing.T) {
 	owner := newOwner(t, users, "+1004")
 	ctx := context.Background()
 
-	if reply := sendToBotFather(t, svc, messages, owner, "/mybots"); !strings.Contains(reply, "don't have any bots") {
+	if reply := sendToBotFather(t, svc, messages, owner, "/mybots"); !strings.Contains(reply, "You have currently no bots") {
 		t.Fatalf("empty /mybots reply = %q", reply)
 	}
 	for i := 0; i < domain.MaxBotsPerOwner; i++ {
@@ -332,8 +339,10 @@ func TestBotFatherMyBotsAndLimit(t *testing.T) {
 			t.Fatalf("create bot %d: %v", i, err)
 		}
 	}
-	if reply := sendToBotFather(t, svc, messages, owner, "/mybots"); !strings.Contains(reply, "@limit0_bot") {
-		t.Fatalf("/mybots reply = %q, want bot list", reply)
+	// /mybots is an inline menu now: the bots are buttons, not text.
+	list := latestBotFatherMessage(t, svc, messages, owner, "/mybots")
+	if _, ok := premiumFindButton(list, "@limit0_bot"); !ok {
+		t.Fatalf("/mybots reply = %q %+v, want a @limit0_bot button", list.Body, list.ReplyMarkup)
 	}
 	if _, _, err := svc.CreateBot(ctx, owner.ID, "One Too Many", "toomany_bot"); err != domain.ErrBotsTooMany {
 		t.Fatalf("create over limit err = %v, want ErrBotsTooMany", err)

@@ -516,14 +516,20 @@ func (s *ChannelStore) SetChannelPhotoAdmin(ctx context.Context, channelID int64
 	if stripped == nil {
 		stripped = []byte{}
 	}
-	result, err := s.db.Exec(ctx, `UPDATE channels
+	err = withTx(ctx, s.db, "set channel photo admin", func(tx pgx.Tx) error {
+		result, err := tx.Exec(ctx, `UPDATE channels
 SET photo_id = $2, photo_dc_id = $3, photo_stripped = $4, updated_at = now()
 WHERE id = $1 AND NOT deleted`, channelID, photo.ID, photo.DCID, stripped)
+		if err != nil {
+			return fmt.Errorf("set channel photo admin: %w", err)
+		}
+		if result.RowsAffected() != 1 {
+			return domain.ErrChannelInvalid
+		}
+		return replaceSinglePhotoReferenceTx(ctx, tx, domain.MediaRefKindChannelPhoto, channelPhotoRefKey(channelID), photo.ID)
+	})
 	if err != nil {
-		return domain.Channel{}, fmt.Errorf("set channel photo admin: %w", err)
-	}
-	if result.RowsAffected() != 1 {
-		return domain.Channel{}, domain.ErrChannelInvalid
+		return domain.Channel{}, err
 	}
 	if s.rowCache != nil {
 		s.rowCache.delete(channelID)
@@ -677,6 +683,9 @@ func (s *ChannelStore) SetChannelPhoto(ctx context.Context, userID, channelID in
 	if _, err := tx.Exec(ctx, `UPDATE channels SET photo_id = $2, photo_dc_id = $3, photo_stripped = $4, updated_at = now() WHERE id = $1`,
 		channelID, photoID, dcID, stripped); err != nil {
 		return domain.SetChannelPhotoResult{}, fmt.Errorf("update channel photo: %w", err)
+	}
+	if err := replaceSinglePhotoReferenceTx(ctx, tx, domain.MediaRefKindChannelPhoto, channelPhotoRefKey(channelID), photoID); err != nil {
+		return domain.SetChannelPhotoResult{}, fmt.Errorf("update channel photo reference: %w", err)
 	}
 	if s.rowCache != nil {
 		s.rowCache.delete(channelID)
@@ -1043,12 +1052,35 @@ func (s *ChannelStore) ListChannelRecommendations(ctx context.Context, req domai
 	}
 	whereSQL := strings.Join(where, " AND ")
 	args = append(args, probeLimit)
-	rows, err := s.db.Query(ctx, `
-SELECT `+channelColumns+`
+	query := `
+SELECT ` + channelColumns + `
 FROM channels c
-WHERE `+whereSQL+`
+WHERE ` + whereSQL + `
 ORDER BY c.participants_count DESC, c.date DESC, c.id DESC
-LIMIT $3`, args...)
+LIMIT $3`
+	if req.SourceChannelID != 0 {
+		// Similar channels are the ones whose subscribers overlap the source's,
+		// as in Telegram, ranked by the number of shared subscribers. A channel
+		// with too few common subscribers is left out, so a small channel gets
+		// an empty list instead of the server's most popular channels.
+		args = append(args, domain.MinSimilarChannelCommonSubscribers)
+		query = `
+WITH overlap AS (
+  SELECT o.channel_id, COUNT(*) AS common
+  FROM channel_members s
+  JOIN channel_members o ON o.user_id = s.user_id AND o.status = 'active' AND o.channel_id <> s.channel_id
+  WHERE s.channel_id = $2 AND s.status = 'active'
+  GROUP BY o.channel_id
+  HAVING COUNT(*) >= $4
+)
+SELECT ` + channelColumns + `
+FROM overlap x
+JOIN channels c ON c.id = x.channel_id
+WHERE ` + whereSQL + `
+ORDER BY x.common DESC, c.participants_count DESC, c.id DESC
+LIMIT $3`
+	}
+	rows, err := s.db.Query(ctx, query, args...)
 	if err != nil {
 		return domain.ChannelRecommendationsResult{}, fmt.Errorf("list channel recommendations: %w", err)
 	}

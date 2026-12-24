@@ -39,6 +39,8 @@ func (s *PhoneChangeStore) ChangePhone(_ context.Context, req domain.PhoneChange
 		}
 	}
 	u.Phone = req.Phone
+	// Same as the PostgreSQL store's UpdateUserPhoneAndSignupEmail: a rebind
+	// to another email moves the account's signup email with the number.
 	if req.SignupEmail != "" {
 		u.SignupEmail = req.SignupEmail
 	}

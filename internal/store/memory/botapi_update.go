@@ -22,6 +22,8 @@ type BotAPIUpdateStore struct {
 	pollLeases        map[int64]botAPIPollLease
 	webhooks          map[int64]domain.BotAPIWebhook
 	webhookLeases     map[int64]botAPIPollLease
+	// langCodes is User.language_code per user (wave2-updates).
+	langCodes map[int64]string
 }
 
 type botAPIPollLease struct {
@@ -53,6 +55,7 @@ func (s *BotAPIUpdateStore) SetBotAPIWebhook(_ context.Context, config domain.Bo
 		config.AllowedUpdates = allowedUpdateKinds(s.allowed[config.BotUserID])
 	}
 	config.AllowedUpdates = append([]domain.BotAPIUpdateKind(nil), config.AllowedUpdates...)
+	config.Certificate = append([]byte(nil), config.Certificate...)
 	config.FailureCount, config.LastErrorDate, config.LastErrorMessage = 0, 0, ""
 	config.NextAttemptAt = time.Now()
 	s.webhooks[config.BotUserID] = config
@@ -213,6 +216,31 @@ func (s *BotAPIUpdateStore) AcquireBotAPIPollLease(_ context.Context, botUserID 
 	return true, nil
 }
 
+// TakeOverBotAPIPollLease gives the getUpdates lease to owner whoever holds it.
+func (s *BotAPIUpdateStore) TakeOverBotAPIPollLease(_ context.Context, botUserID int64, owner string, ttl time.Duration) error {
+	if botUserID <= 0 || owner == "" || ttl <= 0 {
+		return fmt.Errorf("invalid bot api poll lease")
+	}
+	s.mu.Lock()
+	s.pollLeases[botUserID] = botAPIPollLease{owner: owner, expiresAt: time.Now().Add(ttl)}
+	s.mu.Unlock()
+	return nil
+}
+
+// RenewBotAPIPollLease extends the lease only while owner still holds it.
+func (s *BotAPIUpdateStore) RenewBotAPIPollLease(_ context.Context, botUserID int64, owner string, ttl time.Duration) (bool, error) {
+	if botUserID <= 0 || owner == "" || ttl <= 0 {
+		return false, fmt.Errorf("invalid bot api poll lease")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current, found := s.pollLeases[botUserID]; !found || current.owner != owner {
+		return false, nil
+	}
+	s.pollLeases[botUserID] = botAPIPollLease{owner: owner, expiresAt: time.Now().Add(ttl)}
+	return true, nil
+}
+
 func (s *BotAPIUpdateStore) ReleaseBotAPIPollLease(_ context.Context, botUserID int64, owner string) error {
 	if botUserID <= 0 || owner == "" {
 		return nil
@@ -236,6 +264,9 @@ func (s *BotAPIUpdateStore) EnqueueBotAPIUpdate(_ context.Context, req domain.En
 		if _, ok := allowed[req.Kind]; !ok {
 			return domain.BotAPIUpdate{}, false, nil
 		}
+	} else if domain.BotAPIUpdateKindOptIn(req.Kind) {
+		// Telegram's default set leaves the opt-in kinds out.
+		return domain.BotAPIUpdate{}, false, nil
 	}
 	if existingID, ok := s.byKey[key]; ok {
 		for _, row := range s.rows {
@@ -245,15 +276,17 @@ func (s *BotAPIUpdateStore) EnqueueBotAPIUpdate(_ context.Context, req domain.En
 		}
 	}
 	row := domain.BotAPIUpdate{
-		ID:        s.nextID,
-		BotUserID: req.BotUserID,
-		Kind:      req.Kind,
-		Peer:      req.Peer,
-		MessageID: req.MessageID,
-		SourcePts: req.SourcePts,
-		Date:      req.Date,
-		Callback:  cloneBotAPICallback(req.Callback),
-		Ephemeral: cloneBotAPIEphemeral(req.Ephemeral),
+		ID:          s.nextID,
+		BotUserID:   req.BotUserID,
+		Kind:        req.Kind,
+		Peer:        req.Peer,
+		MessageID:   req.MessageID,
+		SourcePts:   req.SourcePts,
+		Date:        req.Date,
+		Callback:    cloneBotAPICallback(req.Callback),
+		PreCheckout: cloneBotAPIPreCheckout(req.PreCheckout),
+		Ephemeral:   cloneBotAPIEphemeral(req.Ephemeral),
+		Event:       req.Event.Clone(),
 	}
 	s.nextID++
 	s.rows = append(s.rows, row)
@@ -419,8 +452,22 @@ func validateBotAPIUpdateRequest(req domain.EnqueueBotAPIUpdateRequest) error {
 	if req.BotUserID == 0 {
 		return fmt.Errorf("invalid bot api update")
 	}
-	if req.Kind != domain.BotAPIUpdateMessage && req.Kind != domain.BotAPIUpdateEditedMessage && req.Kind != domain.BotAPIUpdateCallbackQuery {
+	// A pre-checkout query is message-less by design: the bot is asked before any
+	// payment exists, so it carries no peer and no message id.
+	if !req.Kind.IsMessageKind() && !req.Kind.IsEventKind() &&
+		req.Kind != domain.BotAPIUpdateCallbackQuery && req.Kind != domain.BotAPIUpdatePreCheckoutQuery {
 		return fmt.Errorf("invalid bot api update kind %q", req.Kind)
+	}
+	if req.Kind.IsEventKind() != (req.Event != nil) {
+		return fmt.Errorf("invalid bot api event update")
+	}
+	if req.Event != nil && (!req.Event.Validate(req.Kind) || req.Peer != (domain.Peer{}) || req.MessageID != 0 ||
+		req.SourcePts != 0 || req.Callback != nil || req.PreCheckout != nil || req.Ephemeral != nil) {
+		return fmt.Errorf("invalid bot api event update")
+	}
+	if (req.Kind == domain.BotAPIUpdateChannelPost || req.Kind == domain.BotAPIUpdateEditedChannelPost) &&
+		(req.Peer.Type != domain.PeerTypeChannel || req.Ephemeral != nil) {
+		return fmt.Errorf("invalid bot api channel post")
 	}
 	switch req.Peer.Type {
 	case domain.PeerTypeUser, domain.PeerTypeChannel:
@@ -428,7 +475,7 @@ func validateBotAPIUpdateRequest(req domain.EnqueueBotAPIUpdateRequest) error {
 			return fmt.Errorf("invalid bot api update peer")
 		}
 	case "":
-		if req.Kind != domain.BotAPIUpdateCallbackQuery || req.Peer.ID != 0 || req.MessageID != 0 {
+		if req.Peer.ID != 0 || req.MessageID != 0 {
 			return fmt.Errorf("invalid bot api update peer")
 		}
 	default:
@@ -449,7 +496,8 @@ func validateBotAPIUpdateRequest(req domain.EnqueueBotAPIUpdateRequest) error {
 		cb := req.Callback
 		if cb == nil || cb.ID == 0 || cb.BotUserID != req.BotUserID || cb.UserID <= 0 ||
 			cb.Peer != req.Peer || cb.MessageID != req.MessageID || cb.ChatInstance == 0 ||
-			len(cb.Data) > domain.MaxCallbackDataLen || req.SourcePts != 0 {
+			len(cb.Data) > domain.MaxCallbackDataLen || req.SourcePts != 0 ||
+			len(cb.GameShortName) > domain.BotGameMaxShortName { // wave3-games
 			return fmt.Errorf("invalid bot api callback query")
 		}
 		inline := cb.InlineMessage
@@ -469,6 +517,15 @@ func botAPIUpdateKey(req domain.EnqueueBotAPIUpdateRequest) string {
 	if req.Kind == domain.BotAPIUpdateCallbackQuery && req.Callback != nil {
 		return fmt.Sprintf("%d:%s:%d", req.BotUserID, req.Kind, req.Callback.ID)
 	}
+	// A pre-checkout query has no peer, message or pts, so the generic key would
+	// collapse every question to the same bot into one row. The query id is what
+	// makes it unique.
+	if req.PreCheckout != nil {
+		return fmt.Sprintf("%d:%s:%d", req.BotUserID, req.Kind, req.PreCheckout.ID)
+	}
+	if req.Event != nil {
+		return fmt.Sprintf("%d:%s:event:%s", req.BotUserID, req.Kind, req.Event.Key)
+	}
 	if req.Ephemeral != nil {
 		return fmt.Sprintf("%d:%s:ephemeral:%s:%d:%d:%d", req.BotUserID, req.Kind, req.Peer.Type, req.Peer.ID, req.MessageID, req.Ephemeral.Message.Version)
 	}
@@ -477,7 +534,9 @@ func botAPIUpdateKey(req domain.EnqueueBotAPIUpdateRequest) string {
 
 func cloneBotAPIUpdate(row domain.BotAPIUpdate) domain.BotAPIUpdate {
 	row.Callback = cloneBotAPICallback(row.Callback)
+	row.PreCheckout = cloneBotAPIPreCheckout(row.PreCheckout)
 	row.Ephemeral = cloneBotAPIEphemeral(row.Ephemeral)
+	row.Event = row.Event.Clone()
 	return row
 }
 
@@ -486,6 +545,14 @@ func cloneBotAPIEphemeral(in *domain.BotAPIEphemeralPayload) *domain.BotAPIEphem
 		return nil
 	}
 	return domain.NewBotAPIEphemeralPayload(cloneEphemeralMessage(in.EphemeralMessage()))
+}
+
+func cloneBotAPIPreCheckout(in *domain.BotPreCheckoutQuery) *domain.BotPreCheckoutQuery {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
 }
 
 func cloneBotAPICallback(in *domain.BotCallbackQuery) *domain.BotCallbackQuery {

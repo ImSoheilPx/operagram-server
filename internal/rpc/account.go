@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/owpengram/owpengram-td/tg"
 	"go.uber.org/zap"
@@ -15,6 +16,7 @@ import (
 	ioscompat "telesrv/internal/compat/ios"
 	"telesrv/internal/compat/tdesktop"
 	"telesrv/internal/domain"
+	"telesrv/internal/geoip"
 )
 
 // mtprotoPushTokenType 是 account.registerDevice/unregisterDevice 的 token_type=7：
@@ -195,14 +197,7 @@ func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 		return r.onAccountUpdateConnectedBot(ctx, layerRequest)
 	})
 	registerRPC[*tg.AccountGetBotBusinessConnectionRequest](d, tlprofile.SemanticMethodAccountGetBotBusinessConnection, func(ctx context.Context, layerRequest *tg.AccountGetBotBusinessConnectionRequest) (any, error) {
-		connectionID := layerRequest.
-			ConnectionID
-		_ = connectionID
-
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return nil, internalErr()
-		}
-		return nil, tgerr400("BOT_BUSINESS_MISSING")
+		return r.onAccountGetBotBusinessConnection(ctx, layerRequest.ConnectionID) // wave4-business
 	})
 	registerRPC[*tg.AccountToggleConnectedBotPausedRequest](d, tlprofile.SemanticMethodAccountToggleConnectedBotPaused, func(ctx context.Context, layerRequest *tg.AccountToggleConnectedBotPausedRequest) (any, error) {
 		return r.onAccountToggleConnectedBotPaused(ctx, layerRequest)
@@ -254,77 +249,26 @@ func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.AccountGetThemeRequest](d, tlprofile.SemanticMethodAccountGetTheme, func(ctx context.Context, layerRequest *tg.AccountGetThemeRequest) (any, error) {
 		return r.onAccountGetTheme(ctx, layerRequest)
 	})
-	registerRPC[*tg.AccountGetWallPapersRequest](d, tlprofile.SemanticMethodAccountGetWallPapers, func(ctx context.Context, layerRequest *tg.AccountGetWallPapersRequest) (any, error) {
-		hash := layerRequest.
-			Hash
-		_ = hash
-
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return nil, internalErr()
-		}
-		return tdesktop.WallPapers(hash), nil
+	registerRPC[*tg.AccountGetWallPapersRequest](d, tlprofile.SemanticMethodAccountGetWallPapers, func(ctx context.Context, req *tg.AccountGetWallPapersRequest) (any, error) {
+		return r.onAccountGetWallPapers(ctx, req)
 	})
-	registerRPC[*tg.AccountGetWallPaperRequest](d, tlprofile.SemanticMethodAccountGetWallPaper, func(ctx context.Context, layerRequest *tg.AccountGetWallPaperRequest) (any, error) {
-		wallpaper := layerRequest.
-			Wallpaper
-		_ = wallpaper
-
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return nil, internalErr()
-		}
-		found, ok := tdesktop.LookupWallPaper(wallpaper)
-		if !ok {
-			return nil, tgerr400("WALLPAPER_INVALID")
-		}
-		return found, nil
+	registerRPC[*tg.AccountGetWallPaperRequest](d, tlprofile.SemanticMethodAccountGetWallPaper, func(ctx context.Context, req *tg.AccountGetWallPaperRequest) (any, error) {
+		return r.onAccountGetWallPaper(ctx, req)
 	})
-	registerRPC[*tg.AccountGetMultiWallPapersRequest](d, tlprofile.SemanticMethodAccountGetMultiWallPapers, func(ctx context.Context, layerRequest *tg.AccountGetMultiWallPapersRequest) (any, error) {
-		wallpapers := layerRequest.
-			Wallpapers
-		_ = wallpapers
-
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return nil, internalErr()
-		}
-		if len(wallpapers) > 100 {
-			return nil, tgerr400("WALLPAPER_INVALID")
-		}
-		found, ok := tdesktop.LookupWallPapers(wallpapers)
-		if !ok {
-			return nil, tgerr400("WALLPAPER_INVALID")
-		}
-		return found, nil
+	registerRPC[*tg.AccountGetMultiWallPapersRequest](d, tlprofile.SemanticMethodAccountGetMultiWallPapers, func(ctx context.Context, req *tg.AccountGetMultiWallPapersRequest) (any, error) {
+		return r.onAccountGetMultiWallPapers(ctx, req)
+	})
+	registerRPC[*tg.AccountUploadWallPaperRequest](d, tlprofile.SemanticMethodAccountUploadWallPaper, func(ctx context.Context, req *tg.AccountUploadWallPaperRequest) (any, error) {
+		return r.onAccountUploadWallPaper(ctx, req)
 	})
 	registerRPC[*tg.AccountSaveWallPaperRequest](d, tlprofile.SemanticMethodAccountSaveWallPaper, func(ctx context.Context, req *tg.AccountSaveWallPaperRequest) (any, error) {
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return false, internalErr()
-		}
-		if req == nil {
-			return false, tgerr400("WALLPAPER_INVALID")
-		}
-		if _, ok := tdesktop.LookupWallPaper(req.Wallpaper); !ok {
-			r.log.Info("wallpaper reference rejected", wallpaperReferenceLogFields("account.installWallPaper", req.Wallpaper)...)
-			return false, tgerr400("WALLPAPER_INVALID")
-		}
-		return true, nil
+		return r.onAccountSaveWallPaper(ctx, req)
 	})
 	registerRPC[*tg.AccountInstallWallPaperRequest](d, tlprofile.SemanticMethodAccountInstallWallPaper, func(ctx context.Context, req *tg.AccountInstallWallPaperRequest) (any, error) {
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return false, internalErr()
-		}
-		if req == nil {
-			return false, tgerr400("WALLPAPER_INVALID")
-		}
-		if _, ok := tdesktop.LookupWallPaper(req.Wallpaper); !ok {
-			return false, tgerr400("WALLPAPER_INVALID")
-		}
-		return true, nil
+		return r.onAccountInstallWallPaper(ctx, req)
 	})
-	registerRPC[*tg.AccountResetWallPapersRequest](d, tlprofile.SemanticMethodAccountResetWallPapers, func(ctx context.Context, layerRequest *tg.AccountResetWallPapersRequest) (any, error) {
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return false, internalErr()
-		}
-		return true, nil
+	registerRPC[*tg.AccountResetWallPapersRequest](d, tlprofile.SemanticMethodAccountResetWallPapers, func(ctx context.Context, req *tg.AccountResetWallPapersRequest) (any, error) {
+		return r.onAccountResetWallPapers(ctx, req)
 	})
 	registerRPC[*tg.AccountGetUniqueGiftChatThemesRequest](d, tlprofile.SemanticMethodAccountGetUniqueGiftChatThemes, func(ctx context.Context, req *tg.AccountGetUniqueGiftChatThemesRequest) (any, error) {
 		if _, _, err := r.currentUserID(ctx); err != nil {
@@ -691,8 +635,10 @@ func (r *Router) onAccountGetAuthorizations(ctx context.Context) (*tg.AccountAut
 		AuthorizationTTLDays: ttlDays,
 		Authorizations:       make([]tg.Authorization, 0, len(items)),
 	}
+	locations := r.resolveAuthorizationLocations(ctx, items)
+	now := int(r.clock.Now().Unix())
 	for _, item := range items {
-		out.Authorizations = append(out.Authorizations, tgAuthorization(item, authKeyID, int(r.clock.Now().Unix())))
+		out.Authorizations = append(out.Authorizations, tgAuthorization(item, authKeyID, now, locations[item.IP]))
 	}
 	return out, nil
 }
@@ -1097,7 +1043,20 @@ func (r *Router) onAccountSetGlobalPrivacySettings(ctx context.Context, settings
 		return nil, internalErr()
 	}
 	if svc, ok := r.accountSettingsSvc(); ok {
-		saved, err := svc.SetGlobalPrivacy(ctx, userID, domainGlobalPrivacy(settings))
+		next := domainGlobalPrivacy(settings)
+		if next.ArchiveAndMuteNewNoncontactPeers {
+			// Turning archive-and-mute on is a Premium feature unless the
+			// server offers it to everyone (autoarchive_setting_available);
+			// keeping an already stored value is always allowed.
+			current, err := r.cachedAccountSettings(ctx, userID)
+			if err != nil {
+				return nil, internalErr()
+			}
+			if !current.GlobalPrivacy.ArchiveAndMuteNewNoncontactPeers && !r.archiveAndMuteAllowed(ctx, userID) {
+				return nil, autoarchiveNotAvailableErr()
+			}
+		}
+		saved, err := svc.SetGlobalPrivacy(ctx, userID, next)
 		if err != nil {
 			return nil, internalErr()
 		}
@@ -1940,9 +1899,21 @@ func (r *Router) onAccountUpdateColor(ctx context.Context, req *tg.AccountUpdate
 	if err != nil {
 		return false, internalErr()
 	}
-	color, err := domainPeerColorFromAccountUpdate(req)
+	color, err := r.resolveAccountColor(ctx, userID, req)
 	if err != nil {
 		return false, err
+	}
+	// Name and profile colours are Premium, as on Telegram (TDesktop and
+	// DrKLO ask for Premium on any colour change): without it only a reset
+	// to the default is allowed.
+	if !domain.FreePeerColor(color, req.GetForProfile()) {
+		premium, err := r.senderPremium(ctx, userID)
+		if err != nil {
+			return false, err
+		}
+		if !premium {
+			return false, premiumAccountRequiredErr()
+		}
 	}
 	svc, ok := r.deps.Users.(UserColorService)
 	if !ok {
@@ -1959,6 +1930,38 @@ func (r *Router) onAccountUpdateColor(ctx context.Context, req *tg.AccountUpdate
 		Date:    int(r.clock.Now().Unix()),
 	})
 	return true, nil
+}
+
+// resolveAccountColor accepts inputPeerColorCollectible for the name color when
+// the caller owns (or hosts, if exported) the collectible and its gift allows a
+// peer color (ported from gramsrv 8a03b65b/197ac4b3); everything else goes
+// through domainPeerColorFromAccountUpdate as before.
+func (r *Router) resolveAccountColor(ctx context.Context, userID int64, req *tg.AccountUpdateColorRequest) (domain.PeerColor, error) {
+	input, _ := req.GetColor()
+	selected, ok := input.(*tg.InputPeerColorCollectible)
+	if !ok {
+		return domainPeerColorFromAccountUpdate(req)
+	}
+	if req.GetForProfile() || selected.CollectibleID <= 0 || r.deps.Gifts == nil {
+		return domain.PeerColor{}, colorInvalidErr()
+	}
+	gift, found, err := r.deps.Gifts.UniqueByID(ctx, selected.CollectibleID)
+	if err != nil {
+		return domain.PeerColor{}, internalErr()
+	}
+	owner := domain.Peer{Type: domain.PeerTypeUser, ID: userID}
+	if !found || (gift.OwnerAddress == "" && gift.Owner != owner) || (gift.OwnerAddress != "" && gift.Host != owner) {
+		return domain.PeerColor{}, colorInvalidErr()
+	}
+	saved, found, err := r.deps.Gifts.GiftByID(ctx, gift.GiftID)
+	if err != nil {
+		return domain.PeerColor{}, internalErr()
+	}
+	palette := domain.GiftPeerColor(gift)
+	if !found || !saved.PeerColorAvailable || !palette.Valid() {
+		return domain.PeerColor{}, colorInvalidErr()
+	}
+	return domain.PeerColor{Collectible: palette}, nil
 }
 
 func domainPeerColorFromAccountUpdate(req *tg.AccountUpdateColorRequest) (domain.PeerColor, error) {
@@ -2077,7 +2080,47 @@ func (r *Router) pushSelfUserChangedUpdate(ctx context.Context, u domain.User) {
 	})
 }
 
-func tgAuthorization(a domain.Authorization, currentAuthKeyID [8]byte, now int) tg.Authorization {
+// authorizationLocationUnknown is the country/region text when GeoIP is off,
+// failed, or has no answer for the address.
+const authorizationLocationUnknown = "Unknown"
+
+// authorizationLocationLookupTimeout caps the whole GeoIP lookup of one session
+// list: it is display sugar and must never stall the RPC.
+const authorizationLocationLookupTimeout = 3 * time.Second
+
+// resolveAuthorizationLocations resolves every session IP of the list in one
+// batch (providers are slow and rate limited). nil without a resolver.
+func (r *Router) resolveAuthorizationLocations(ctx context.Context, items []domain.Authorization) map[string]geoip.Location {
+	if r.deps.GeoIP == nil || len(items) == 0 {
+		return nil
+	}
+	ips := make([]string, 0, len(items))
+	for _, item := range items {
+		if strings.TrimSpace(item.IP) != "" {
+			ips = append(ips, item.IP)
+		}
+	}
+	if len(ips) == 0 {
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, authorizationLocationLookupTimeout)
+	defer cancel()
+	return r.deps.GeoIP.Resolve(lookupCtx, ips)
+}
+
+// authorizationLocationText maps an empty answer to the placeholder.
+func authorizationLocationText(value string) string {
+	if trimmed := strings.TrimSpace(value); trimmed != "" {
+		return trimmed
+	}
+	return authorizationLocationUnknown
+}
+
+func tgAuthorization(a domain.Authorization, currentAuthKeyID [8]byte, now int, loc ...geoip.Location) tg.Authorization {
+	var where geoip.Location
+	if len(loc) > 0 {
+		where = loc[0]
+	}
 	created := int(a.CreatedAt.Unix())
 	if created == 0 {
 		created = now
@@ -2096,20 +2139,21 @@ func tgAuthorization(a domain.Authorization, currentAuthKeyID [8]byte, now int) 
 		hash = 0
 	}
 	return tg.Authorization{
-		Current:       current,
-		OfficialApp:   true,
-		Hash:          hash,
-		DeviceModel:   branding.UserVisibleText(a.DeviceModel, ""),
-		Platform:      branding.UserVisibleClientPlatform(a.Platform),
-		SystemVersion: branding.UserVisibleText(a.SystemVersion, ""),
-		APIID:         a.APIID,
-		AppName:       branding.ClientAppName(a.Platform),
-		AppVersion:    branding.UserVisibleText(a.AppVersion, ""),
-		DateCreated:   created,
-		DateActive:    active,
-		IP:            a.IP,
-		Country:       "Unknown",
-		Region:        "Unknown",
+		Current:         current,
+		OfficialApp:     true,
+		PasswordPending: a.PasswordPending,
+		Hash:            hash,
+		DeviceModel:     branding.UserVisibleText(a.DeviceModel, ""),
+		Platform:        branding.UserVisibleClientPlatform(a.Platform),
+		SystemVersion:   branding.UserVisibleText(a.SystemVersion, ""),
+		APIID:           a.APIID,
+		AppName:         branding.ClientAppName(a.Platform),
+		AppVersion:      branding.UserVisibleText(a.AppVersion, ""),
+		DateCreated:     created,
+		DateActive:      active,
+		IP:              a.IP,
+		Country:         authorizationLocationText(where.Country),
+		Region:          authorizationLocationText(where.Region),
 	}
 }
 

@@ -159,6 +159,11 @@ func tgChannelMessage(viewerUserID int64, m domain.ChannelMessage) tg.MessageCla
 	if m.PaidMessageStars > 0 {
 		msg.SetPaidMessageStars(m.PaidMessageStars)
 	}
+	// Layer 231 事实核查标签随消息下发；need_check 置位时只带 hash，
+	// 客户端滚动到该消息时用 messages.getFactCheck 懒加载结论文本。
+	if factCheck := tgFactCheck(m.FactCheck); factCheck != nil {
+		msg.SetFactcheck(*factCheck)
+	}
 	if m.Pinned {
 		msg.SetPinned(true)
 	}
@@ -174,7 +179,9 @@ func tgChannelMessage(viewerUserID int64, m domain.ChannelMessage) tg.MessageCla
 	if fwd := tgMessageFwdHeader(m.Forward); fwd != nil {
 		msg.SetFwdFrom(*fwd)
 	}
-	if m.ViaBotID != 0 {
+	if caller := m.GuestBotCaller(); caller != 0 { // wave5-guest
+		applyGuestChatViaFrom(msg, caller)
+	} else if m.ViaBotID != 0 {
 		msg.SetViaBotID(m.ViaBotID)
 	}
 	if m.GroupedID != 0 {
@@ -220,6 +227,8 @@ func tgChannelMessage(viewerUserID int64, m domain.ChannelMessage) tg.MessageCla
 
 func tgChannelMessageAction(action domain.ChannelMessageAction) tg.MessageActionClass {
 	switch action.Type {
+	case domain.ChannelActionGameScore: // wave3-games
+		return &tg.MessageActionGameScore{GameID: action.GameID, Score: action.GameScore}
 	case domain.ChannelActionCreate:
 		return &tg.MessageActionChannelCreate{Title: action.Title}
 	case domain.ChannelActionHistoryClear:
@@ -249,6 +258,10 @@ func tgChannelMessageAction(action domain.ChannelMessageAction) tg.MessageAction
 		return &tg.MessageActionChatDeletePhoto{}
 	case domain.ChannelActionEditTitle:
 		return &tg.MessageActionChatEditTitle{Title: action.Title}
+	case domain.ChannelActionSetMessagesTTL: // wave3-small
+		return &tg.MessageActionSetMessagesTTL{Period: action.TTLPeriod}
+	case domain.ChannelActionPinMessage: // wave3-small
+		return &tg.MessageActionPinMessage{}
 	case domain.ChannelActionTopicCreate:
 		return &tg.MessageActionTopicCreate{
 			TitleMissing: action.TitleMissing,
@@ -656,6 +669,26 @@ func tgChannelFull(view domain.ChannelView, publicBaseURL ...string) *tg.Channel
 	}
 	if ch.ReactionPolicy.Limit > 0 {
 		full.SetReactionsLimit(ch.ReactionPolicy.Limit)
+	}
+	if ch.Broadcast && !ch.Megagroup {
+		// Android uses paid_media_allowed as the capability gate for showing
+		// the paid-reaction setting; paid_reactions_available below is the
+		// saved on/off state.
+		full.SetPaidMediaAllowed(true)
+	}
+	// paid_reactions_available reflects the saved chat policy, not mere
+	// broadcast capability: Android counts this flag as an extra available
+	// reaction in the settings row.
+	if ch.Broadcast && !ch.Megagroup && ch.ReactionPolicy.PaidEnabled {
+		full.SetPaidReactionsAvailable(true)
+	}
+	// money-screens: the clients show the channel Stars wallet (Monetization /
+	// Stars balance entry) only with can_view_stars_revenue. Project it from
+	// the same check payments.getStarsStatus / getStarsTransactions /
+	// getStarsRevenueStats use for a channel peer (channelStarsWalletOwner).
+	// can_view_revenue (TON / ad revenue) stays unset: there is none.
+	if !view.Forbidden && canManageChannelStars(view) {
+		full.SetCanViewStarsRevenue(true)
 	}
 	return full
 }

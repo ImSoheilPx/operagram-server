@@ -16,6 +16,7 @@ type LangPackStore struct {
 	m          map[string]domain.LangPack
 	seedHashes map[string]string
 	catalogs   map[string]domain.LangPackSeedCatalog
+	projection map[string]string
 }
 
 // NewLangPackStore 创建内存 LangPackStore。
@@ -207,6 +208,25 @@ func (s *LangPackStore) UpsertPack(_ context.Context, pack domain.LangPack) erro
 	return nil
 }
 
+// GetLangPackProjectionState implements langpack.ProjectionStateStore.
+func (s *LangPackStore) GetLangPackProjectionState(_ context.Context, key string) (string, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	value, ok := s.projection[key]
+	return value, ok, nil
+}
+
+// PutLangPackProjectionState implements langpack.ProjectionStateStore.
+func (s *LangPackStore) PutLangPackProjectionState(_ context.Context, key, value string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.projection == nil {
+		s.projection = make(map[string]string)
+	}
+	s.projection[key] = value
+	return nil
+}
+
 func validateSeedEntry(entry domain.LangPackSeedEntry) error {
 	if entry.SourceHash == "" || entry.ContentHash == "" || entry.StringsCount <= 0 {
 		return fmt.Errorf("langpack %s/%s has incomplete seed metadata", entry.Pack.LangPack, entry.Pack.LangCode)
@@ -228,6 +248,7 @@ func seedCatalogSnapshot(seed domain.LangPackSeed) domain.LangPackSeedCatalog {
 			LangPack:     entry.Pack.LangPack,
 			LangCode:     entry.Pack.LangCode,
 			Version:      entry.Pack.Version,
+			SeedVersion:  entry.SeedVersion,
 			SourceHash:   entry.SourceHash,
 			ContentHash:  entry.ContentHash,
 			StringsCount: entry.StringsCount,
@@ -246,4 +267,16 @@ func langPackCodeKey(langCode string) string {
 		base = base[:idx]
 	}
 	return base
+}
+
+// GetLangPackVersion returns the stored version of one pack
+// (langpack.seedVersionStore).
+func (s *LangPackStore) GetLangPackVersion(_ context.Context, langPack, langCode string) (int, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	pack, ok := s.m[langPackKey(langPack, langCode)]
+	if !ok {
+		return 0, false, nil
+	}
+	return pack.Version, true, nil
 }

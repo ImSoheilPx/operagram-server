@@ -1261,6 +1261,8 @@ func TestTDesktopStartupRPCsEncode(t *testing.T) {
 			FirstName:  "Test",
 			LastName:   "User",
 			Phone:      "15550000000",
+			// Premium so stories.activateStealthMode (Premium-only) answers.
+			PremiumUntil: 4102444800,
 		}},
 		LangPack: seededLangPackService(t),
 	}, zaptest.NewLogger(t), clock.System)
@@ -1328,6 +1330,8 @@ func TestTDesktopStartupRPCsEncode(t *testing.T) {
 		{name: "messages.getPeerDialogs", req: &tg.MessagesGetPeerDialogsRequest{Peers: []tg.InputDialogPeerClass{&tg.InputDialogPeer{Peer: &tg.InputPeerUser{UserID: domain.OfficialSystemUserID, AccessHash: domain.OfficialSystemUser().AccessHash}}}}},
 		{name: "messages.getAvailableReactions", req: &tg.MessagesGetAvailableReactionsRequest{}},
 		{name: "messages.getAvailableEffects", req: &tg.MessagesGetAvailableEffectsRequest{}},
+		{name: "messages.getVoipModels", req: &tg.MessagesGetVoipModelsRequest{Version: 1}},
+		{name: "messages.getShareThemeBackdrops", req: &tg.MessagesGetShareThemeBackdropsRequest{}},
 		{name: "messages.getStickers", req: &tg.MessagesGetStickersRequest{}},
 		{name: "messages.getArchivedStickers", req: &tg.MessagesGetArchivedStickersRequest{Limit: 20}},
 		{name: "messages.getMaskStickers", req: &tg.MessagesGetMaskStickersRequest{}},

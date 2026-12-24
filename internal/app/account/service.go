@@ -68,8 +68,12 @@ type Service struct {
 	emailSignupEnabled bool
 	// emailSignupPhonePrefixes 是改绑邮箱时随机挑选的账号展示号码号段前缀
 	// 列表（domain.NewEmailSignupDisplayPhone），与 auth.Service 的同名字段
-	// 同一份服务端配置来源。为空时退回默认 "888"。
+	// 同一份服务端配置来源。为空时退回默认 "0"（domain.AnonymousPhonePrefix）。
 	emailSignupPhonePrefixes []string
+	// emailDomains (TELESRV_EMAIL_ALLOWED_DOMAINS) gates the domains a login
+	// email may be set/changed to, and the email an email-signup account may
+	// rebind to; empty allows all.
+	emailDomains domain.EmailDomainAllowlist
 }
 
 // ServiceOption 调整 account 服务依赖。
@@ -175,6 +179,15 @@ func WithLoginEmailVerification(codes store.CodeStore, sender otpdelivery.Sender
 func WithEmailSignup(enabled bool) ServiceOption {
 	return func(s *Service) {
 		s.emailSignupEnabled = enabled
+	}
+}
+
+// WithEmailAllowedDomains restricts newly set login emails (and email-signup
+// rebinding) to these email domains (exact match, see
+// domain.EmailDomainAllowlist). Empty = no limit.
+func WithEmailAllowedDomains(domains []string) ServiceOption {
+	return func(s *Service) {
+		s.emailDomains = domain.NewEmailDomainAllowlist(domains)
 	}
 }
 
@@ -767,6 +780,12 @@ func (s *Service) SendLoginEmailCode(ctx context.Context, userID int64, phone, p
 	if !validLoginEmail(email) {
 		return "", 0, domain.ErrEmailInvalid
 	}
+	// TELESRV_EMAIL_ALLOWED_DOMAINS: a login email can only be set/changed to
+	// an allowed domain. EMAIL_INVALID is what the login-email screens of the
+	// clients show as "invalid email".
+	if s != nil && !s.emailDomains.Allows(email) {
+		return "", 0, domain.ErrEmailInvalid
+	}
 	if s == nil || s.codes == nil || s.loginEmailSender == nil {
 		return "", 0, domain.ErrEmailNotAllowed
 	}
@@ -803,6 +822,13 @@ func (s *Service) SendLoginEmailCode(ctx context.Context, userID int64, phone, p
 		if phoneRec.IssuedUserID != targetUserID {
 			return "", 0, domain.ErrEmailInvalid
 		}
+		// Setup proves nothing about the phone, so it may only attach an email
+		// to a number with no account yet. For an existing account it would
+		// let anyone who knows the number bind their own email and sign in as
+		// it; such an account binds its email from a logged-in session.
+		if targetUserID != 0 {
+			return "", 0, domain.ErrEmailNotAllowed
+		}
 		if err := s.ensureLoginEmailAvailable(ctx, targetUserID, email); err != nil {
 			return "", 0, err
 		}
@@ -812,6 +838,8 @@ func (s *Service) SendLoginEmailCode(ctx context.Context, userID int64, phone, p
 	} else if userID == 0 {
 		return "", 0, domain.ErrEmailInvalid
 	} else if err := s.ensureLoginEmailAvailable(ctx, userID, email); err != nil {
+		return "", 0, err
+	} else if err := s.ensureSignupEmailAvailable(ctx, userID, email); err != nil {
 		return "", 0, err
 	}
 	code, err := randomDigits(s.loginEmailCodeLength)
@@ -994,6 +1022,9 @@ func (s *Service) VerifyLoginEmail(ctx context.Context, userID int64, phone, pho
 	if err := s.ensureLoginEmailAvailable(ctx, userID, email); err != nil {
 		return "", err
 	}
+	if err := s.ensureSignupEmailAvailable(ctx, userID, email); err != nil {
+		return "", err
+	}
 	claimed, err := s.codes.CompareAndDelete(ctx, key, snapshot.Revision)
 	if err != nil {
 		return "", err
@@ -1002,6 +1033,11 @@ func (s *Service) VerifyLoginEmail(ctx context.Context, userID int64, phone, pho
 		return "", domain.ErrEmailCodeInvalid
 	}
 	if err := s.SetLoginEmail(ctx, userID, email); err != nil {
+		return "", err
+	}
+	// Email servers: the login email of an email-signup account is its
+	// identity, so users.signup_email follows (EMAIL_IDENTITY_CONTRACT §7).
+	if err := s.syncSignupEmail(ctx, userID, email); err != nil {
 		return "", err
 	}
 	return email, nil
@@ -1054,6 +1090,13 @@ func (s *Service) SetLoginEmail(ctx context.Context, userID int64, email string)
 	return s.passwords.Save(ctx, userID, settings)
 }
 
+// LoginEmailAvailable reports whether email may become userID's login email
+// (userID 0: an account about to be created) without writing anything. Sign
+// up checks it before creating the user row.
+func (s *Service) LoginEmailAvailable(ctx context.Context, userID int64, email string) error {
+	return s.ensureLoginEmailAvailable(ctx, userID, email)
+}
+
 // ValidLoginEmail exposes the same normalization/shape gate to trusted
 // administrative dry-runs without duplicating the address policy.
 func (s *Service) ValidLoginEmail(email string) bool {
@@ -1073,6 +1116,20 @@ func (s *Service) LoginEmail(ctx context.Context, userID int64) (string, bool, e
 		return "", false, nil
 	}
 	return normalizeLoginEmail(settings.LoginEmail), true, nil
+}
+
+// LoginEmailOwner returns the account whose login email (the second factor
+// of a phone-registered account) is email. Email sign-in falls back to it for
+// accounts that have no signup email of their own.
+func (s *Service) LoginEmailOwner(ctx context.Context, email string) (int64, bool, error) {
+	if s == nil || s.passwords == nil {
+		return 0, false, nil
+	}
+	email = normalizeLoginEmail(email)
+	if !validLoginEmail(email) {
+		return 0, false, nil
+	}
+	return s.passwords.LoginEmailOwner(ctx, email)
 }
 
 // LoginEmailByPhone 按手机号返回登录邮箱原始地址，供 auth.sendCode 检测是否改投邮箱。
@@ -1305,7 +1362,23 @@ func (s *Service) saveAccountSettings(ctx context.Context, userID int64, setting
 	return settings, s.settings.SaveAccountSettings(ctx, userID, settings)
 }
 
-// GetNotifySettings 返回某作用域的通知设置（未配置返回零值=继承默认）。
+// ForumTopicNotifySettings loads explicit preferences for a bounded authorized topic page.
+func (s *Service) ForumTopicNotifySettings(ctx context.Context, ownerUserID int64, peer domain.Peer, topicIDs []int) (map[int]domain.PeerNotifySettings, error) {
+	if s == nil || s.notify == nil || ownerUserID <= 0 {
+		return nil, errors.New("forum topic notification store is unavailable")
+	}
+	if peer.Type != domain.PeerTypeChannel || peer.ID <= 0 || len(topicIDs) > 200 {
+		return nil, errors.New("invalid forum topic notification scope")
+	}
+	for _, id := range topicIDs {
+		if id <= 0 || id > domain.MaxMessageBoxID {
+			return nil, errors.New("invalid forum topic identifier")
+		}
+	}
+	return s.notify.GetForumTopicNotifySettings(ctx, ownerUserID, peer, topicIDs)
+}
+
+// GetNotifySettings returns one scope's explicit notification preferences.
 func (s *Service) GetNotifySettings(ctx context.Context, ownerUserID int64, scope domain.NotifyScope) (domain.PeerNotifySettings, error) {
 	if s == nil || s.notify == nil || ownerUserID == 0 {
 		return domain.PeerNotifySettings{}, nil
@@ -1362,7 +1435,50 @@ func (s *Service) SaveStickerCollectionItem(ctx context.Context, userID int64, k
 	if s == nil || s.stickers == nil || userID == 0 {
 		return nil
 	}
-	return s.stickers.SaveStickerCollectionItem(ctx, userID, kind, documentID, unsave, now, domain.MaxStickerCollectionItems(kind))
+	max := domain.MaxStickerCollectionItems(kind)
+	if !unsave && (kind == domain.StickerCollectionFaved || kind == domain.StickerCollectionGif) {
+		var err error
+		if max, err = s.stickerCollectionAddCapacity(ctx, userID, kind); err != nil {
+			return err
+		}
+	}
+	return s.stickers.SaveStickerCollectionItem(ctx, userID, kind, documentID, unsave, now, max)
+}
+
+// stickerCollectionAddCapacity is the size the faved-sticker / saved-GIF
+// collection is trimmed to after adding one item: the account's tier limit
+// (stickers_faved_limit_* / saved_gifs_limit_*), so adding at the limit
+// replaces the oldest item, as official clients expect. An account already
+// above its limit (Premium expired) keeps its current size instead: the new
+// item still replaces the oldest one, but nothing it saved while it had
+// Premium is trimmed away.
+func (s *Service) stickerCollectionAddCapacity(ctx context.Context, userID int64, kind domain.StickerCollectionKind) (int, error) {
+	limit := domain.StickerCollectionLimit(kind, s.premiumActive(ctx, userID))
+	hardCap := domain.MaxStickerCollectionItems(kind)
+	if limit >= hardCap {
+		return limit, nil
+	}
+	items, err := s.stickers.ListStickerCollection(ctx, userID, kind, hardCap)
+	if err != nil {
+		return 0, err
+	}
+	if len(items) > limit {
+		return len(items), nil
+	}
+	return limit, nil
+}
+
+// premiumActive reports whether userID currently has Premium; false when the
+// user store is not wired (focused tests).
+func (s *Service) premiumActive(ctx context.Context, userID int64) bool {
+	if s == nil || s.users == nil || userID == 0 {
+		return false
+	}
+	u, found, err := s.users.ByID(ctx, userID)
+	if err != nil || !found {
+		return false
+	}
+	return u.PremiumActiveAt(time.Now().Unix())
 }
 
 // ListStickerCollection 取某类个人贴纸集合（最新在前）。

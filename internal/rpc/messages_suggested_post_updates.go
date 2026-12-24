@@ -34,6 +34,10 @@ func (r *Router) suggestedPostApprovalUpdatesWithPeerCacheAndOverlaysStrict(ctx 
 			updates = append(updates, update)
 		}
 	}
+	// suggested-money: the payer sees the escrow or its refund at once.
+	if result.PayerStarsBalance != nil && result.SavedPeer.Type == domain.PeerTypeUser && result.SavedPeer.ID == viewerUserID {
+		updates = append(updates, &tg.UpdateStarsBalance{Balance: &tg.StarsAmount{Amount: *result.PayerStarsBalance}})
+	}
 	chats := r.monoforumChats(ctx, viewerUserID, result.Monoforum)
 	if result.Parent.ID != 0 {
 		chats = appendUniqueTGChats(chats, tgChannelChatMin(viewerUserID, result.Parent))
@@ -69,6 +73,7 @@ func (r *Router) suggestedPostApprovalUpdatesWithPeerCacheAndOverlaysStrict(ctx 
 }
 
 func (r *Router) enqueueSuggestedPostApprovalFanout(ctx context.Context, originUserID int64, result domain.ToggleSuggestedPostApprovalResult) {
+	r.enqueueBotAPISuggestedPostDecision(ctx, result) // wave4-content
 	monoOnly := result
 	monoOnly.Published = nil
 	nudge := max(result.OriginalEvent.Pts, result.ServiceEvent.Pts)

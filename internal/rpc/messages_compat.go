@@ -313,10 +313,11 @@ func (r *Router) onMessagesGetExtendedMedia(ctx context.Context, req *tg.Message
 	if err := validateMessageIDVector(req.ID); err != nil {
 		return nil, err
 	}
-	if _, err := r.checkedDomainPeerFromInputPeer(ctx, userID, req.Peer); err != nil {
+	peer, err := r.checkedDomainPeerFromInputPeer(ctx, userID, req.Peer)
+	if err != nil {
 		return nil, err
 	}
-	return tgEmptyUpdates(int(r.clock.Now().Unix())), nil
+	return r.paidMediaExtendedMediaUpdates(ctx, userID, peer, req.ID), nil // wave3-paidmedia
 }
 
 func (r *Router) onMessagesGetWebPagePreview(ctx context.Context, req *tg.MessagesGetWebPagePreviewRequest) (*tg.MessagesWebPagePreview, error) {
@@ -387,7 +388,7 @@ func (r *Router) webPagePreviewMedia(ctx context.Context, message string, entiti
 // 的 30s，避免慢/挂上游把 RPC worker 钉死。命中（含负缓存的 empty）返回 ok=true，调用方据 state
 // 决定；抓取失败返回 false。未启用返回 false。
 func (r *Router) resolveWebPageForRequest(ctx context.Context, url string) (domain.MessageWebPage, bool) {
-	if page, ok := r.resolveAIComposeStyleWebPage(ctx, url); ok {
+	if page, ok := r.resolveInternalWebPage(ctx, url); ok {
 		return page, true
 	}
 	if r.deps.Files == nil {

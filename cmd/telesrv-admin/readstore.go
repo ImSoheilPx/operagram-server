@@ -61,6 +61,13 @@ func escapeLikePattern(value string) string {
 
 type readStore struct {
 	pool *pgxpool.Pool
+	// blobBackendKind is config.Config.BlobBackendKind (localfs or s3). The
+	// panel process does not export .env into its environment, so it cannot
+	// be read back with os.Getenv.
+	blobBackendKind string
+	// statsPool, when set, is the small statement-capped pool the overview and
+	// Storage aggregates run on (see newStatsPool and forStats).
+	statsPool *pgxpool.Pool
 }
 
 func newReadStore(pool *pgxpool.Pool) *readStore {
@@ -99,6 +106,11 @@ type AccountRow struct {
 	LastActiveAt time.Time
 	DeviceCount  int
 	LoginEmail   string
+	// SignupEmail is users.signup_email: the email an email-signup account
+	// registered with and signs in by. Its Phone is then only a stand-in
+	// number (888...) that identifies nothing, so the panel shows this
+	// instead wherever it would show the phone. Empty for phone accounts.
+	SignupEmail string
 }
 
 // accountCollectibleUsernamesColumn aggregates a peer's collectible usernames
@@ -126,6 +138,7 @@ type AccountDetail struct {
 	Fake           bool
 	Support        bool
 	Bot            bool
+	Deleted        bool
 	Restriction    RestrictionRow
 	HasRestriction bool
 	Authorizations []AuthorizationRow
@@ -161,12 +174,13 @@ type AuthorizationRow struct {
 // SharedDeviceAccount is one account whose authorizations matched a
 // SharedDeviceGroup's device fingerprint.
 type SharedDeviceAccount struct {
-	UserID    int64
-	Phone     string
-	Username  string
-	FirstName string
-	LastName  string
-	ActiveAt  time.Time
+	UserID      int64
+	Phone       string
+	SignupEmail string
+	Username    string
+	FirstName   string
+	LastName    string
+	ActiveAt    time.Time
 }
 
 // SharedDeviceGroup is a device fingerprint (device_model + system_version +
@@ -241,6 +255,8 @@ type ChannelDetail struct {
 	Channel     ChannelRow
 	ChannelJSON string
 	AuditLogs   []AuditLogRow
+	// FeedExcluded: an operator took the channel out of For You.
+	FeedExcluded bool
 }
 
 type StickerSetRow struct {
@@ -264,20 +280,27 @@ type StickerSetRow struct {
 	// it never round-trips through a JSON number and risks the same 2^53
 	// precision loss as ID above.
 	CoverDocumentID string
+	// PackID is the sticker pack that owns the set (its title, stickers and
+	// order are read-only here); empty for sets made in the panel, by users
+	// or by the old seed.
+	PackID string
+	// FeaturedHidden: the pack keeps the set out of Trending.
+	FeaturedHidden bool
 }
 
-// ListStickerSets lists non-system sticker/emoji sets. kind filters to exactly
-// that set_kind ("stickers", "emoji", "masks"); an empty kind lists all of
-// them (still excluding "system" — dice, animated emoji, premium/TON gifts
-// and similar built-in packs are never admin-editable).
+// ListStickerSets lists live sticker/emoji sets. kind filters to that
+// set_kind ("stickers", "emoji", "masks", "system"); "stickers" also lists
+// the masks and the system sets (animated emoji, dice, status pack, ...:
+// read-only, shown so the operator sees what the system pack holds); an
+// empty kind lists everything.
 func (s *readStore) ListStickerSets(ctx context.Context, kind string) ([]StickerSetRow, error) {
 	rows, err := s.pool.Query(ctx, `
 SELECT id, short_name, title, count, set_kind, system_key, official, archived, installed, sort_order, created_at,
-       COALESCE(document_ids->>0, '')
+       COALESCE(COALESCE(NULLIF(thumb_document_id, 0)::text, document_ids->>0), ''), pack_id, featured_hidden
 FROM sticker_sets
-WHERE deleted = false AND set_kind <> 'system'
-  AND ($1 = '' OR set_kind = $1)
-ORDER BY set_kind, sort_order, id`, kind)
+WHERE deleted = false
+  AND ($1 = '' OR set_kind = $1 OR ($1 = 'stickers' AND set_kind IN ('masks', 'system')))
+ORDER BY set_kind = 'system', set_kind, sort_order, id`, kind)
 	if err != nil {
 		return nil, fmt.Errorf("list sticker sets: %w", err)
 	}
@@ -285,7 +308,7 @@ ORDER BY set_kind, sort_order, id`, kind)
 	out := make([]StickerSetRow, 0)
 	for rows.Next() {
 		var item StickerSetRow
-		if err := rows.Scan(&item.ID, &item.ShortName, &item.Title, &item.Count, &item.Kind, &item.SystemKey, &item.Official, &item.Archived, &item.Installed, &item.SortOrder, &item.CreatedAt, &item.CoverDocumentID); err != nil {
+		if err := rows.Scan(&item.ID, &item.ShortName, &item.Title, &item.Count, &item.Kind, &item.SystemKey, &item.Official, &item.Archived, &item.Installed, &item.SortOrder, &item.CreatedAt, &item.CoverDocumentID, &item.PackID, &item.FeaturedHidden); err != nil {
 			return nil, err
 		}
 		out = append(out, item)
@@ -293,8 +316,8 @@ ORDER BY set_kind, sort_order, id`, kind)
 	return out, rows.Err()
 }
 
-// GifCatalogRow is one entry of the admin-curated GIF catalog @gif serves for
-// the client's GIF picker.
+// GifCatalogRow is one entry of the GIF catalog @gif serves for the client's
+// GIF picker. PackID is empty for an admin-panel upload.
 type GifCatalogRow struct {
 	ID         int64 `json:"ID,string"`
 	Title      string
@@ -304,11 +327,12 @@ type GifCatalogRow struct {
 	Category   string
 	CreatedBy  string
 	CreatedAt  time.Time
+	PackID     string
 }
 
 func (s *readStore) ListGifCatalog(ctx context.Context) ([]GifCatalogRow, error) {
 	rows, err := s.pool.Query(ctx, `
-SELECT id, title, document_id, enabled, sort_order, category, created_by, created_at
+SELECT id, title, document_id, enabled, sort_order, category, created_by, created_at, pack_id
 FROM gif_catalog
 ORDER BY sort_order, id`)
 	if err != nil {
@@ -318,7 +342,84 @@ ORDER BY sort_order, id`)
 	out := make([]GifCatalogRow, 0)
 	for rows.Next() {
 		var item GifCatalogRow
-		if err := rows.Scan(&item.ID, &item.Title, &item.DocumentID, &item.Enabled, &item.SortOrder, &item.Category, &item.CreatedBy, &item.CreatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Title, &item.DocumentID, &item.Enabled, &item.SortOrder, &item.Category, &item.CreatedBy, &item.CreatedAt, &item.PackID); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// GifPackRow is one imported GIF pack: which version is live and how many of
+// its GIFs the catalog holds right now.
+// StickerPackRow is one imported sticker / emoji / system pack.
+type StickerPackRow struct {
+	PackID      string
+	Kind        string
+	Name        string
+	Author      string
+	Description string
+	Version     int
+	SetCount    int
+	ItemCount   int
+	// LiveSets is how many of its sets are live on the server now.
+	LiveSets   int
+	Source     string
+	ImportedAt time.Time
+}
+
+// ListStickerPacks lists the imported sticker packs; kind "stickers" also
+// lists the system pack.
+func (s *readStore) ListStickerPacks(ctx context.Context, kind string) ([]StickerPackRow, error) {
+	rows, err := s.pool.Query(ctx, `
+SELECT p.pack_id, p.kind, p.name, p.author, p.description, p.version, p.set_count, p.item_count,
+       (SELECT count(*) FROM sticker_sets s WHERE s.pack_id = p.pack_id AND s.deleted = false), p.source, p.imported_at
+FROM sticker_packs p
+WHERE $1 = '' OR p.kind = $1 OR ($1 = 'stickers' AND p.kind = 'system')
+ORDER BY p.kind = 'system' DESC, p.pack_id`, kind)
+	if err != nil {
+		return nil, fmt.Errorf("list sticker packs: %w", err)
+	}
+	defer rows.Close()
+	out := make([]StickerPackRow, 0)
+	for rows.Next() {
+		var item StickerPackRow
+		if err := rows.Scan(&item.PackID, &item.Kind, &item.Name, &item.Author, &item.Description, &item.Version,
+			&item.SetCount, &item.ItemCount, &item.LiveSets, &item.Source, &item.ImportedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+type GifPackRow struct {
+	PackID      string
+	Name        string
+	Author      string
+	Description string
+	Version     int
+	GifCount    int
+	InCatalog   int
+	Source      string
+	ImportedAt  time.Time
+}
+
+func (s *readStore) ListGifPacks(ctx context.Context) ([]GifPackRow, error) {
+	rows, err := s.pool.Query(ctx, `
+SELECT p.pack_id, p.name, p.author, p.description, p.version, p.gif_count,
+       (SELECT count(*) FROM gif_catalog g WHERE g.pack_id = p.pack_id), p.source, p.imported_at
+FROM gif_packs p
+ORDER BY p.pack_id`)
+	if err != nil {
+		return nil, fmt.Errorf("list gif packs: %w", err)
+	}
+	defer rows.Close()
+	out := make([]GifPackRow, 0)
+	for rows.Next() {
+		var item GifPackRow
+		if err := rows.Scan(&item.PackID, &item.Name, &item.Author, &item.Description, &item.Version, &item.GifCount,
+			&item.InCatalog, &item.Source, &item.ImportedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, item)
@@ -455,7 +556,7 @@ SELECT u.id, u.phone, u.username, u.first_name, u.last_name, u.created_at, u.upd
 	COALESCE(EXTRACT(EPOCH FROM u.premium_expires_at), 0)::bigint,
 	COALESCE(a.last_active_at, '0001-01-01 00:00:00+00'::timestamptz), COALESCE(a.device_count, 0)::int,
 	COALESCE(NULLIF(u.username, ''), p.username_lower, '') AS display_username,
-	COALESCE(ap.login_email, '')
+	COALESCE(ap.login_email, ''), COALESCE(u.signup_email, '')
 FROM users u
 LEFT JOIN account_restrictions r ON r.user_id = u.id
 LEFT JOIN peer_usernames p ON p.peer_type = 'user' AND p.peer_id = u.id AND p.editable
@@ -470,11 +571,12 @@ WHERE NOT u.is_bot
 		OR p.username_lower = $4
 		OR lower(TRIM(BOTH FROM ((u.first_name)::text || ' '::text || (u.last_name)::text))) LIKE $3
 		OR lower(COALESCE(ap.login_email, '')) LIKE $3
+		OR lower(COALESCE(u.signup_email, '')) LIKE $3
 	)
 	AND (NOT $9::bool OR u.premium_expires_at > now())
 	AND (NOT $10::bool OR u.verified)
 	AND (NOT $11::bool OR COALESCE(r.frozen, false))
-	AND (NOT $12::bool OR COALESCE(ap.login_email, '') <> '')
+	AND (NOT $12::bool OR COALESCE(ap.login_email, '') <> '' OR COALESCE(u.signup_email, '') <> '')
 	AND ($5::bigint = 0 OR (COALESCE(a.last_active_at, '0001-01-01 00:00:00+00'::timestamptz), u.id) < (to_timestamp(($5::double precision) / 1000000.0), $6::bigint))
 ORDER BY COALESCE(a.last_active_at, '0001-01-01 00:00:00+00'::timestamptz) DESC, u.id DESC
 LIMIT $7`, id, phonePrefix, substring, term, beforeActiveUS, beforeID, limit+1, domain.SystemUserIDs(),
@@ -486,7 +588,7 @@ LIMIT $7`, id, phonePrefix, substring, term, beforeActiveUS, beforeID, limit+1, 
 	out := make([]AccountRow, 0, limit+1)
 	for rows.Next() {
 		var item AccountRow
-		if err := rows.Scan(&item.ID, &item.Phone, &item.Username, &item.FirstName, &item.LastName, &item.CreatedAt, &item.UpdatedAt, &item.Frozen, &item.Reason, &item.Verified, &item.Scam, &item.Fake, &item.PremiumUntil, &item.LastActiveAt, &item.DeviceCount, &item.Username, &item.LoginEmail); err != nil {
+		if err := rows.Scan(&item.ID, &item.Phone, &item.Username, &item.FirstName, &item.LastName, &item.CreatedAt, &item.UpdatedAt, &item.Frozen, &item.Reason, &item.Verified, &item.Scam, &item.Fake, &item.PremiumUntil, &item.LastActiveAt, &item.DeviceCount, &item.Username, &item.LoginEmail, &item.SignupEmail); err != nil {
 			return nil, false, err
 		}
 		out = append(out, item)
@@ -530,24 +632,49 @@ SELECT
 	count(*) FILTER (WHERE u.premium_expires_at > now()),
 	count(*) FILTER (WHERE u.verified),
 	count(*) FILTER (WHERE COALESCE(r.frozen, false)),
-	count(*) FILTER (WHERE COALESCE(ap.login_email, '') <> '')
+	count(*) FILTER (WHERE COALESCE(ap.login_email, '') <> '' OR COALESCE(u.signup_email, '') <> '')
 FROM users u
 LEFT JOIN account_restrictions r ON r.user_id = u.id
 LEFT JOIN account_passwords ap ON ap.user_id = u.id
-WHERE NOT u.is_bot AND NOT (u.id = ANY($1::bigint[]))`, domain.SystemUserIDs()).Scan(&c.Premium, &c.Verified, &c.Frozen, &c.HasEmail); err != nil {
+WHERE NOT u.is_bot AND u.deleted_at IS NULL AND NOT (u.id = ANY($1::bigint[]))`, domain.SystemUserIDs()).Scan(&c.Premium, &c.Verified, &c.Frozen, &c.HasEmail); err != nil {
 		return AccountFilterCounts{}, fmt.Errorf("count account filters: %w", err)
 	}
 	return c, nil
 }
 
+// CountAccounts is the live accounts. Deleted ones are excluded: a deletion
+// keeps the users row as a tombstone (deleted_at set), but it is no longer an
+// account on this server.
 func (s *readStore) CountAccounts(ctx context.Context) (int64, error) {
-	var n int64
+	totals, err := s.CountAccountTotals(ctx)
+	return totals.Live, err
+}
+
+// AccountTotals splits the real (non-bot, non-system) accounts into the live
+// ones and the deleted tombstones, plus how many live accounts were created
+// in the overview's activity window (the last activityDays UTC days, today
+// included). That last number is what "+N in 30 days" shows; the per-day
+// history in server_stats_daily keeps counting every signup that happened.
+type AccountTotals struct {
+	Live    int64 `json:"live"`
+	Deleted int64 `json:"deleted"`
+	NewLive int64 `json:"new_live"`
+}
+
+func (s *readStore) CountAccountTotals(ctx context.Context) (AccountTotals, error) {
+	now := time.Now().UTC()
+	from := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -(activityDays - 1))
+	var t AccountTotals
 	if err := s.pool.QueryRow(ctx, `
-SELECT count(*) FROM users WHERE NOT is_bot AND id <> ALL($1::bigint[])`,
-		systemAccountIDs).Scan(&n); err != nil {
-		return 0, fmt.Errorf("count accounts: %w", err)
+SELECT
+  count(*) FILTER (WHERE deleted_at IS NULL),
+  count(*) FILTER (WHERE deleted_at IS NOT NULL),
+  count(*) FILTER (WHERE deleted_at IS NULL AND created_at >= $2)
+FROM users WHERE NOT is_bot AND id <> ALL($1::bigint[])`,
+		systemAccountIDs, from).Scan(&t.Live, &t.Deleted, &t.NewLive); err != nil {
+		return AccountTotals{}, fmt.Errorf("count accounts: %w", err)
 	}
-	return n, nil
+	return t, nil
 }
 
 // ListAllAccountIDs resolves a "broadcast to all users" target into an
@@ -604,7 +731,12 @@ WHERE NOT is_bot
 // operator, not on a request hot path, so the extra round trips cost far
 // less than the complexity of parallelizing them.
 type DashboardCounts struct {
+	// Users is the live accounts; DeletedUsers the deleted tombstones beside
+	// them, and NewUsers30 the live accounts created in the last activityDays
+	// UTC days (see AccountTotals).
 	Users                int64
+	DeletedUsers         int64
+	NewUsers30           int64
 	OnlineUsers          int64
 	Bots                 int64
 	BroadcastChannels    int64
@@ -627,8 +759,8 @@ func (s *readStore) DashboardCounts(ctx context.Context) (DashboardCounts, error
 	g, gctx := errgroup.WithContext(ctx)
 
 	g.Go(func() error {
-		v, err := s.CountAccounts(gctx)
-		out.Users = v
+		t, err := s.CountAccountTotals(gctx)
+		out.Users, out.DeletedUsers, out.NewUsers30 = t.Live, t.Deleted, t.NewLive
 		return err
 	})
 	g.Go(func() error {
@@ -992,6 +1124,9 @@ WHERE c.id = $1
 		return out, fmt.Errorf("get channel: %w", err)
 	}
 	out.ChannelJSON = prettyJSON(raw)
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM feed_excluded_channels WHERE channel_id = $1)`, channelID).Scan(&out.FeedExcluded); err != nil {
+		return out, fmt.Errorf("channel feed exclusion: %w", err)
+	}
 	out.AuditLogs, err = s.channelAuditLogs(ctx, channelID)
 	if err != nil {
 		return out, err
@@ -1052,7 +1187,7 @@ SELECT u.id, u.phone, u.username, u.first_name, u.last_name, u.created_at, u.upd
 	COALESCE(EXTRACT(EPOCH FROM u.premium_expires_at), 0)::bigint,
 	COALESCE(auth.last_active_at, u.created_at), COALESCE(auth.device_count, 0),
 	COALESCE(NULLIF(u.username, ''), p.username_lower, '') AS display_username,
-	COALESCE(ap.login_email, ''),
+	COALESCE(ap.login_email, ''), COALESCE(u.signup_email, ''),
 	`+accountCollectibleUsernamesColumn+` AS collectibles
 FROM users u
 LEFT JOIN auth ON auth.user_id = u.id
@@ -1064,7 +1199,7 @@ WHERE NOT u.is_bot
 	AND (NOT $5::bool OR u.premium_expires_at > now())
 	AND (NOT $6::bool OR u.verified)
 	AND (NOT $7::bool OR COALESCE(r.frozen, false))
-	AND (NOT $8::bool OR COALESCE(ap.login_email, '') <> '')
+	AND (NOT $8::bool OR COALESCE(ap.login_email, '') <> '' OR COALESCE(u.signup_email, '') <> '')
 	AND ($1::bigint = 0 OR (COALESCE(auth.last_active_at, u.created_at), u.id) < (to_timestamp(($1::double precision) / 1000000.0), $2::bigint))
 ORDER BY COALESCE(auth.last_active_at, u.created_at) DESC, u.id DESC
 LIMIT $3`, beforeActiveUS, beforeID, limit+1, domain.SystemUserIDs(),
@@ -1076,7 +1211,7 @@ LIMIT $3`, beforeActiveUS, beforeID, limit+1, domain.SystemUserIDs(),
 	out := make([]AccountRow, 0, limit+1)
 	for rows.Next() {
 		var item AccountRow
-		if err := rows.Scan(&item.ID, &item.Phone, &item.Username, &item.FirstName, &item.LastName, &item.CreatedAt, &item.UpdatedAt, &item.Frozen, &item.Reason, &item.Verified, &item.Scam, &item.Fake, &item.PremiumUntil, &item.LastActiveAt, &item.DeviceCount, &item.Username, &item.LoginEmail, &item.Collectibles); err != nil {
+		if err := rows.Scan(&item.ID, &item.Phone, &item.Username, &item.FirstName, &item.LastName, &item.CreatedAt, &item.UpdatedAt, &item.Frozen, &item.Reason, &item.Verified, &item.Scam, &item.Fake, &item.PremiumUntil, &item.LastActiveAt, &item.DeviceCount, &item.Username, &item.LoginEmail, &item.SignupEmail, &item.Collectibles); err != nil {
 			return nil, false, err
 		}
 		out = append(out, item)
@@ -1131,7 +1266,7 @@ members AS (
 	ORDER BY a.device_model, a.system_version, a.platform, a.ip, a.user_id, a.active_at DESC
 )
 SELECT g.device_model, g.system_version, g.platform, g.ip, g.account_count, g.last_active_at,
-	m.user_id, m.active_at, u.phone, u.username, u.first_name, u.last_name
+	m.user_id, m.active_at, u.phone, COALESCE(u.signup_email, ''), u.username, u.first_name, u.last_name
 FROM device_groups g
 JOIN members m ON m.device_model = g.device_model AND m.system_version = g.system_version
 	AND m.platform = g.platform AND m.ip = g.ip
@@ -1152,7 +1287,7 @@ ORDER BY g.last_active_at DESC, g.device_model, g.system_version, g.platform, g.
 			acc                                      SharedDeviceAccount
 		)
 		if err := rows.Scan(&deviceModel, &systemVersion, &platform, &ip, &accountCount, &lastActiveAt,
-			&acc.UserID, &acc.ActiveAt, &acc.Phone, &acc.Username, &acc.FirstName, &acc.LastName); err != nil {
+			&acc.UserID, &acc.ActiveAt, &acc.Phone, &acc.SignupEmail, &acc.Username, &acc.FirstName, &acc.LastName); err != nil {
 			return nil, false, err
 		}
 		if len(groups) == 0 {
@@ -1237,19 +1372,21 @@ func (s *readStore) AccountDetail(ctx context.Context, userID int64) (AccountDet
 	var out AccountDetail
 	err := s.pool.QueryRow(ctx, `
 SELECT u.id, u.phone, u.username, u.first_name, u.last_name, u.created_at, u.updated_at,
-	u.about, u.last_seen_at, u.verified, u.scam, u.fake, u.support, u.is_bot,
+	u.about, u.last_seen_at, u.verified, u.scam, u.fake, u.support, u.is_bot, u.deleted_at IS NOT NULL,
 	COALESCE(r.frozen, false), COALESCE(r.reason, ''),
 	COALESCE(EXTRACT(EPOCH FROM u.premium_expires_at), 0)::bigint,
 	COALESCE(NULLIF(u.username, ''), p.username_lower, '') AS display_username,
-	`+accountCollectibleUsernamesColumn+` AS collectibles
+	`+accountCollectibleUsernamesColumn+` AS collectibles,
+	COALESCE(ap.login_email, ''), COALESCE(u.signup_email, '')
 FROM users u
 LEFT JOIN account_restrictions r ON r.user_id = u.id
 LEFT JOIN peer_usernames p ON p.peer_type = 'user' AND p.peer_id = u.id AND p.editable
+LEFT JOIN account_passwords ap ON ap.user_id = u.id
 WHERE u.id = $1`, userID).Scan(
 		&out.Account.ID, &out.Account.Phone, &out.Account.Username, &out.Account.FirstName, &out.Account.LastName,
-		&out.Account.CreatedAt, &out.Account.UpdatedAt, &out.About, &out.LastSeenAt, &out.Verified, &out.Scam, &out.Fake, &out.Support, &out.Bot,
+		&out.Account.CreatedAt, &out.Account.UpdatedAt, &out.About, &out.LastSeenAt, &out.Verified, &out.Scam, &out.Fake, &out.Support, &out.Bot, &out.Deleted,
 		&out.Account.Frozen, &out.Account.Reason, &out.Account.PremiumUntil, &out.Account.Username,
-		&out.Account.Collectibles,
+		&out.Account.Collectibles, &out.Account.LoginEmail, &out.Account.SignupEmail,
 	)
 	if err != nil {
 		return out, fmt.Errorf("get account: %w", err)
@@ -2793,37 +2930,47 @@ const (
 	storageUsageListMaxLimit     = 200
 )
 
-// perOwnerMediaSizeSQL is shared between StorageStats and
-// ListAccountStorageUsage: attributes each document/photo's REAL remaining
-// bytes (the sum of every file_blobs row it still owns -- main body plus
-// thumbnail/rendition variants) to its owner, one row per document/photo so
-// an outer COUNT(*)/SUM(size) aggregate still gets an accurate file count
-// alongside the byte total. This used to read documents.size / the largest
-// photo rendition size directly -- a static value on the metadata row that
-// survives a hard-retention purge unchanged, so it kept counting bytes for
-// files whose blobs were long gone. Joining through file_blobs instead means
-// a purged item correctly contributes 0: there is nothing left to attribute.
-const perOwnerMediaSizeSQL = `
-SELECT d.owner_user_id, COALESCE((
-    SELECT SUM(fb.size) FROM file_blobs fb
-    WHERE fb.location_key = 'doc:' || d.id::text
-       OR fb.location_key LIKE 'doc:' || d.id::text || ':%'
-), 0) AS size
-FROM documents d
-UNION ALL
-SELECT p.owner_user_id, COALESCE((
-    SELECT SUM(fb.size) FROM file_blobs fb
-    WHERE fb.location_key = 'photo:' || p.id::text
-       OR fb.location_key LIKE 'photo:' || p.id::text || ':%'
-), 0) AS size
-FROM photos p
+// mediaBlobOwnersSQL is shared between StorageStats and
+// ListAccountStorageUsage: every file_blobs row that belongs to a document or
+// photo (main body plus thumbnail/rendition variants), with the item it
+// belongs to and that item's owner. Sizes come from file_blobs, never from
+// documents.size -- a purged item keeps its metadata row forever but owns no
+// blobs, so it correctly contributes nothing.
+//
+// It walks file_blobs once and reads the item id out of the key ("doc:<id>",
+// "doc:<id>:<thumb>", "photo:<id>:<size>"), then looks the item up by primary
+// key. The previous form went the other way -- for every document and photo,
+// "the blobs whose key is 'doc:' || id or LIKE 'doc:' || id || ':%'" -- and a
+// LIKE whose pattern is built per row cannot use any index, so each of the
+// ~13k items scanned all ~22k blobs: 70 s for one total on prod (2026-12-20),
+// and the overview polled it every minute. This direction takes ~0.1 s.
+//
+// The CASE keeps the cast total: a second field that is not a number, or one
+// too big for bigint, yields NULL and matches no item (as the string compare
+// matched nothing); keys of other kinds ("enc:<id>") match neither join.
+const mediaBlobOwnersSQL = `
+SELECT fb.backend, fb.object_key, fb.size, k.kind, k.item_id,
+       COALESCE(d.owner_user_id, p.owner_user_id) AS owner_user_id
+FROM file_blobs fb
+CROSS JOIN LATERAL (
+    SELECT split_part(fb.location_key, ':', 1) AS kind,
+           CASE
+               WHEN split_part(fb.location_key, ':', 2) !~ '^-?[0-9]{1,19}$' THEN NULL
+               WHEN split_part(fb.location_key, ':', 2)::numeric
+                    NOT BETWEEN -9223372036854775808 AND 9223372036854775807 THEN NULL
+               ELSE split_part(fb.location_key, ':', 2)::bigint
+           END AS item_id
+) k
+LEFT JOIN documents d ON k.kind = 'doc' AND d.id = k.item_id
+LEFT JOIN photos p ON k.kind = 'photo' AND p.id = k.item_id
+WHERE d.id IS NOT NULL OR p.id IS NOT NULL
 `
 
 // StorageStatsRow is the admin panel's storage overview: physical bytes
 // (from file_blobs, backend-dedup-aware -- what's actually consuming disk
 // or S3, deduplicated exactly once across the whole system) versus logical
 // bytes (the SAME real, still-existing file_blobs bytes as physical, just
-// summed per-owner via perOwnerMediaSizeSQL without deduplicating content
+// summed per-owner via mediaBlobOwnersSQL without deduplicating content
 // shared across accounts/documents -- so logical can legitimately be higher
 // than physical when the same blob is attributed to more than one
 // document/photo, but a purged file with no file_blobs rows left correctly
@@ -2863,115 +3010,58 @@ type StorageStatsRow struct {
 	BackendKind   string
 }
 
-// StorageStats returns the admin panel's storage overview.
-// StorageStats runs six aggregates over file_blobs/documents/photos. They are
-// independent and each is expensive, so they run concurrently rather than
-// summing their latencies -- see file_blobs_location_key_pattern_idx for why
-// they were slow in the first place.
+// StorageStats returns the admin panel's storage overview in one statement:
+// a single pass over file_blobs (see mediaBlobOwnersSQL), every total read
+// off the same set of rows.
+//
+// Physical usage dedups by (backend, object_key), but only counts an object
+// if at least one real user's (owner_user_id <> 0) document/photo still
+// references it -- content shared between a system asset and a real upload
+// (content-addressed storage, so only via a byte-for-byte coincidental
+// duplicate) still counts, since a real user genuinely has that data stored.
+//
+// Documents/Photos/AccountCount count only items that still own file_blobs
+// rows -- documents/photos rows are deliberately kept forever after a
+// hard-retention purge (so a message can still render "here was a file"), so
+// a plain count(*) would keep growing as everything it counts becomes
+// physically empty. owner_user_id <> 0 excludes system/bundled content -- see
+// StorageStatsRow's doc comment. An account counts once it owns a non-empty
+// blob, which is the same as owning an item whose blobs add up to more than 0.
 func (s *readStore) StorageStats(ctx context.Context) (StorageStatsRow, error) {
 	var stats StorageStatsRow
-	g, gctx := errgroup.WithContext(ctx)
-
-	// Physical usage dedups by (backend, object_key) like the unfiltered
-	// version used to, but only counts an object if at least one real user's
-	// (owner_user_id <> 0) document/photo still references it -- content
-	// shared between a system asset and a real upload (content-addressed
-	// storage, so only possible via a byte-for-byte coincidental duplicate)
-	// still counts, since a real user genuinely has that data stored.
-	g.Go(func() error {
-		// Reads the owner out of the location_key ("doc:<id>", "doc:<id>:<thumb>",
-		// "photo:<id>:<size>") and looks it up by primary key, instead of asking
-		// "is there any document whose id, glued into a string, equals this key".
-		//
-		// That original phrasing was the one query file_blobs_location_key_pattern_idx
-		// could not help: the pattern is built from d.id and matched against
-		// fb.location_key, so no index on location_key applies and every blob had
-		// to scan documents (then photos) end to end. This direction is a plain
-		// PK probe per blob.
-		//
-		// The CASE keeps the cast total -- a key whose second field isn't numeric
-		// yields NULL rather than raising, and NULL matches no id, exactly like
-		// the string form matched no row. Keys of other kinds ("enc:<id>") are
-		// excluded by the kind check, as before.
-		if err := s.pool.QueryRow(gctx, `
-SELECT COALESCE(SUM(size), 0)::bigint FROM (
-    SELECT DISTINCT ON (fb.backend, fb.object_key) fb.backend, fb.object_key, fb.size
-    FROM file_blobs fb
-    CROSS JOIN LATERAL (
-        SELECT split_part(fb.location_key, ':', 1) AS kind,
-               CASE WHEN split_part(fb.location_key, ':', 2) ~ '^[0-9]+$'
-                    THEN split_part(fb.location_key, ':', 2)::bigint
-               END AS owner_id
-    ) k
-    WHERE (k.kind = 'doc' AND EXISTS (
-        SELECT 1 FROM documents d WHERE d.id = k.owner_id AND d.owner_user_id <> 0
-    )) OR (k.kind = 'photo' AND EXISTS (
-        SELECT 1 FROM photos p WHERE p.id = k.owner_id AND p.owner_user_id <> 0
-    ))
-) x`).Scan(&stats.PhysicalBytes); err != nil {
-			return fmt.Errorf("sum physical blob bytes: %w", err)
-		}
-		return nil
-	})
-	g.Go(func() error {
-		if err := s.pool.QueryRow(gctx, `
-SELECT COALESCE(SUM(size), 0)::bigint FROM (`+perOwnerMediaSizeSQL+`) x WHERE owner_user_id <> 0`).Scan(&stats.LogicalBytes); err != nil {
-			return fmt.Errorf("sum logical media bytes: %w", err)
-		}
-		return nil
-	})
-	g.Go(func() error {
-		if err := s.pool.QueryRow(gctx, `
-SELECT COALESCE(SUM(size), 0)::bigint FROM (`+perOwnerMediaSizeSQL+`) x WHERE owner_user_id = 0`).Scan(&stats.SystemBytes); err != nil {
-			return fmt.Errorf("sum system media bytes: %w", err)
-		}
-		return nil
-	})
-	// Documents/Photos/AccountCount all count only items that still own real
-	// file_blobs bytes -- documents/photos rows are deliberately kept forever
-	// after a hard-retention purge (so a message can still render "here was
-	// a file"), so a plain count(*) would keep growing even as everything it
-	// counts becomes physically empty, wildly diverging from PhysicalBytes
-	// above and making the overview page look broken/confusing rather than
-	// informative. owner_user_id <> 0 excludes system/bundled content -- see
-	// StorageStatsRow's doc comment.
-	g.Go(func() error {
-		if err := s.pool.QueryRow(gctx, `
-SELECT count(*)::bigint FROM documents d WHERE d.owner_user_id <> 0 AND EXISTS (
-    SELECT 1 FROM file_blobs fb
-    WHERE fb.location_key = 'doc:' || d.id::text
-       OR fb.location_key LIKE 'doc:' || d.id::text || ':%'
-)`).Scan(&stats.DocumentCount); err != nil {
-			return fmt.Errorf("count documents: %w", err)
-		}
-		return nil
-	})
-	g.Go(func() error {
-		if err := s.pool.QueryRow(gctx, `
-SELECT count(*)::bigint FROM photos p WHERE p.owner_user_id <> 0 AND EXISTS (
-    SELECT 1 FROM file_blobs fb
-    WHERE fb.location_key = 'photo:' || p.id::text
-       OR fb.location_key LIKE 'photo:' || p.id::text || ':%'
-)`).Scan(&stats.PhotoCount); err != nil {
-			return fmt.Errorf("count photos: %w", err)
-		}
-		return nil
-	})
-	g.Go(func() error {
-		if err := s.pool.QueryRow(gctx, `
-SELECT count(DISTINCT owner_user_id)::bigint FROM (`+perOwnerMediaSizeSQL+`) x WHERE owner_user_id <> 0 AND size > 0`).Scan(&stats.AccountCount); err != nil {
-			return fmt.Errorf("count storage accounts: %w", err)
-		}
-		return nil
-	})
-
-	if err := g.Wait(); err != nil {
-		return StorageStatsRow{}, err
+	if err := s.pool.QueryRow(ctx, `
+WITH owned AS MATERIALIZED (`+mediaBlobOwnersSQL+`)
+SELECT
+    COALESCE((
+        SELECT SUM(size) FROM (
+            SELECT DISTINCT ON (backend, object_key) size
+            FROM owned
+            WHERE owner_user_id <> 0
+        ) physical
+    ), 0)::bigint,
+    COALESCE(SUM(size) FILTER (WHERE owner_user_id <> 0), 0)::bigint,
+    COALESCE(SUM(size) FILTER (WHERE owner_user_id = 0), 0)::bigint,
+    count(DISTINCT item_id) FILTER (WHERE kind = 'doc' AND owner_user_id <> 0)::bigint,
+    count(DISTINCT item_id) FILTER (WHERE kind = 'photo' AND owner_user_id <> 0)::bigint,
+    count(DISTINCT owner_user_id) FILTER (WHERE owner_user_id <> 0 AND size > 0)::bigint
+FROM owned`).Scan(
+		&stats.PhysicalBytes,
+		&stats.LogicalBytes,
+		&stats.SystemBytes,
+		&stats.DocumentCount,
+		&stats.PhotoCount,
+		&stats.AccountCount,
+	); err != nil {
+		return StorageStatsRow{}, fmt.Errorf("storage stats: %w", err)
 	}
 
-	stats.BackendKind = strings.ToLower(strings.TrimSpace(os.Getenv("TELESRV_BLOB_BACKEND")))
+	stats.BackendKind = strings.ToLower(strings.TrimSpace(s.blobBackendKind))
 	if stats.BackendKind == "" {
-		stats.BackendKind = "s3"
+		// Same default as config.Load: localfs unless an S3 endpoint is set.
+		stats.BackendKind = "localfs"
+		if strings.TrimSpace(os.Getenv("TELESRV_S3_ENDPOINT")) != "" {
+			stats.BackendKind = "s3"
+		}
 	}
 	return stats, nil
 }
@@ -3041,15 +3131,18 @@ func (s *readStore) ListAccountStorageUsage(ctx context.Context, q string, sortB
 	limitArg := argN + 1
 	args = append(args, offset, limit+1)
 	rows, err := s.pool.Query(ctx, `
-WITH totals AS (
-    -- size > 0 excludes documents/photos whose file_blobs bytes have already
-    -- been purged -- their row is kept forever (see perOwnerMediaSizeSQL's
-    -- doc comment) so counting every row here would keep FileCount growing
-    -- long after Bytes has settled at (or near) 0, same mismatch this query
-    -- used to have before it was joined through file_blobs at all.
+WITH items AS (
+    -- One row per document/photo that still owns blobs, with their total.
+    SELECT owner_user_id, kind, item_id, SUM(size) AS size
+    FROM (`+mediaBlobOwnersSQL+`) b
+    WHERE owner_user_id <> 0
+    GROUP BY owner_user_id, kind, item_id
+), totals AS (
+    -- size > 0 leaves out items whose bytes are all gone, so FileCount does
+    -- not keep counting files Bytes no longer includes.
     SELECT owner_user_id, SUM(size)::bigint AS bytes, COUNT(*)::bigint AS file_count
-    FROM (`+perOwnerMediaSizeSQL+`) x
-    WHERE owner_user_id <> 0 AND size > 0
+    FROM items
+    WHERE size > 0
     GROUP BY owner_user_id
 )
 SELECT t.owner_user_id, COALESCE(u.username, ''), COALESCE(u.first_name, ''), t.bytes, t.file_count
