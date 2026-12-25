@@ -5,7 +5,7 @@ on:
       version:
         description: Release tag
         required: true
-        default: v0.1.15
+        default: v0.1.16
 permissions:
   contents: read
 concurrency:
@@ -103,4 +103,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ github.sha }}
-        run: gh release create "$VERSION" release/* --target "$COMMIT" --title "OperaGram $VERSION" --notes 'Include the web client with a separate Collectibles section in the emoji status picker.'
+        run: gh release create "$VERSION" release/* --target "$COMMIT" --title "OperaGram $VERSION" --notes 'Show the Premium mini app remaining time from the end date and include the web client that draws every collectible cell.'

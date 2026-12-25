@@ -23,6 +23,22 @@
   }
   function stars(n) { return n + ' ' + STARS; }
   function planLabel(p) { return p.label || ui.plural(p.months, 'month', 'months'); }
+  /* The subscription can outlive any single purchased or granted period (stacked periods, or a
+     grant), so what is left is read from the end date rather than from the latest plan's length. */
+  function remainingLabel(until) {
+    if (!until) return '';
+    var diff = until - Math.floor(Date.now() / 1000);
+    if (diff <= 0) return '';
+    var days = Math.floor(diff / 86400);
+    if (days < 1) return 'Less than a day';
+    if (days < 30) return ui.plural(days, 'day', 'days');
+    if (days < 365) return ui.plural(Math.round(days / 30), 'month', 'months');
+    var years = Math.floor(days / 365);
+    var months = Math.floor((days - years * 365) / 30);
+    return months > 0
+      ? ui.plural(years, 'year', 'years') + ' ' + ui.plural(months, 'month', 'months')
+      : ui.plural(years, 'year', 'years');
+  }
 
   /* ---------- artwork (our own, drawn here) ---------- */
 
@@ -92,9 +108,10 @@
       ]));
       if (active) {
         var latest = (s.history || []).filter(function (e) { return e.status === 'active'; })[0];
+        var remaining = remainingLabel(s.premium.until) || (latest ? ui.plural(latest.months, 'month', 'months') : '');
         root.appendChild(ui.list([ui.row({
           avatar: h('span', { class: 'tile-icon g-violet' }, ui.icon('star', '')),
-          title: 'Subscription', value: latest ? ui.plural(latest.months, 'month', 'months') : '', chevron: true,
+          title: 'Subscription', value: remaining, chevron: true,
           onclick: function () { ui.push(subscription, {}); }
         })]));
       } else {
@@ -176,8 +193,9 @@
     var s = state;
     if (!s) { ui.replace(home, {}); return; }
     var latest = (s.history || []).filter(function (e) { return e.status === 'active'; })[0];
+    var remaining = s.premium.active ? remainingLabel(s.premium.until) : '';
     root.appendChild(starArt());
-    root.appendChild(ui.hero(null, latest ? ui.plural(latest.months, 'month', 'months') + ' of Premium' : PREMIUM,
+    root.appendChild(ui.hero(null, remaining ? remaining + ' of Premium' : (latest ? ui.plural(latest.months, 'month', 'months') + ' of Premium' : PREMIUM),
       s.premium.active ? 'Valid until ' + ui.formatDate(s.premium.until) + '.' : 'Premium is not active.'));
     root.appendChild(h('p', { class: 'hero-sub center', text: 'Manage your subscription in the chat with @' + BOT + ': /status, /history, /premium.' }));
     ui.mainButton('Extend Premium', function () { ui.push(plans, {}); });
